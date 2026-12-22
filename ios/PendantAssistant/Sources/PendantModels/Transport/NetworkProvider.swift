@@ -118,6 +118,21 @@ public struct NetworkModelProvider: ModelProvider {
         var log = transport.entry(model: original.model, feature: setup ? "setup" : original.feature.rawValue,
                                   purpose: setup ? .setup : .feature, background: original.background,
                                   passageCount: original.passageCount)
+        let path = switch wire {
+        case .anthropicMessages: AnthropicMessagesWire.messagesPath
+        case .openAIChatCompletions: OpenAIChatWire.chatPath
+        }
+        // Take the policy snapshot before fitting the prompt or reserving usage. A refusal
+        // must reach the router even when the request also exceeds the model's context.
+        // The first attempt reuses this snapshot and checks its revision again before sending.
+        let snapshot = await transport.verdicts(for: path, purpose: purpose)
+        let upFront = await transport.refusal(snapshot)
+        if let refusal = upFront.refusal {
+            log.background = original.background || !upFront.foreground
+            await transport.record(log, outcome: .blocked(refusal))
+            throw ModelError.blocked(refusal)
+        }
+
         let model = spec.model(original.model)
         let request: ModelRequest
         if spec.usesLocalContextBudget {
@@ -141,18 +156,6 @@ public struct NetworkModelProvider: ModelProvider {
         case .openAIChatCompletions:
             wireRequest = OpenAIChatWire.chatRequest(request, headers: headers, maxTokensField: spec.maxTokensField)
             decoder = OpenAIStreamDecoder()
-        }
-
-        // The gate before anything is reserved, so a refused request reserves nothing. One snapshot
-        // of the policy for this exact address gives the verdicts for both scene states, and the first
-        // attempt reuses it, so the switches are read once for both. A refusal is logged with the
-        // scene state its decision read.
-        let snapshot = await transport.verdicts(for: wireRequest, purpose: purpose)
-        let upFront = await transport.refusal(snapshot)
-        if let refusal = upFront.refusal {
-            log.background = request.background || !upFront.foreground
-            await transport.record(log, outcome: .blocked(refusal))
-            throw ModelError.blocked(refusal)
         }
 
         guard let outputCap = wireRequest.outputCap else {
@@ -257,7 +260,9 @@ public struct NetworkModelProvider: ModelProvider {
     /// first and then shorten the current user text from the front to keep the final question.
     /// Requests with tool messages are sent whole or refused so their structure stays valid.
     private static func fit(_ original: ModelRequest, context: Int) -> ModelRequest? {
+        guard context > 0 else { return nil }
         let inputBudget = context - max(1, original.maxOutputTokens)
+        guard inputBudget > 0 else { return nil }
         if UsageLedger.inputTokenCeiling(original) <= inputBudget { return original }
         guard original.tools.isEmpty, let last = original.messages.last, last.role == .user,
               original.messages.allSatisfy({ message in
@@ -341,8 +346,8 @@ struct ProviderTransport: Sendable {
 
     /// One snapshot of the gate for this exact request: its verdicts in both scene states, from the
     /// switches, model list and Private marks read once, with the policy revision they were read at.
-    func verdicts(for wire: WireRequest, purpose: OutboundGate.Purpose) async -> OutboundGate.Verdicts {
-        guard let url = url(for: wire.path) else {
+    func verdicts(for path: String, purpose: OutboundGate.Purpose) async -> OutboundGate.Verdicts {
+        guard let url = url(for: path) else {
             return OutboundGate.Verdicts(foreground: .hostNotInConfig, background: .hostNotInConfig, revision: environment.gate.revision(),
                                          holds: environment.gate.holds())
         }

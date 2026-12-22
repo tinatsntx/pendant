@@ -33,6 +33,27 @@ import Testing
         #expect(rig.server.requests.count == 1)
     }
 
+    @Test(arguments: [OutboundRefusal.privateMaterial, .insecureScheme])
+    func macGateRefusalTakesPrecedenceOverAnOversizedGuard(expected: OutboundRefusal) async throws {
+        let host = expected == .insecureScheme ? "[fd7a:115c:a1e0::9]" : uniqueHost("local")
+        let rig = Rig(host: host, replies: [], marks: FixedPrivacyMarks(privateIDs: ["private-synthetic"]))
+        let user = #"{"schema":1,"providers":[{"id":"mac","baseURL":"http://\#(host):11434/v1"}]}"#
+        let catalog = try ModelCatalog.resolveShippedDefaults(user: Data(user.utf8), discovered: [
+            "mac": [ModelEntry(id: "chat-model")]
+        ])
+        let spec = try #require(catalog.provider("mac"))
+        let sources: TextSources = expected == .privateMaterial ? .recordings(["private-synthetic"]) : .ownerTextOnly
+        var request = askRequest(model: "chat-model", sources: sources)
+        request.system = String(repeating: markerSystem, count: 100)
+
+        let (_, error) = await drain(rig.provider(spec).send(request))
+
+        #expect(error as? ModelError == .blocked(expected))
+        #expect(rig.server.requests.isEmpty)
+        #expect(await rig.ledger.openReservationCount == 0)
+        #expect(await rig.activity.entries().last?.outcome == .blocked(expected))
+    }
+
     @Test func unknownOrEmptySourcesCountAsPrivate() async throws {
         for sources in [TextSources.unknown, .recordings([])] {
             let (error, rig) = try await refused(askRequest(sources: sources))

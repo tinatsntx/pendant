@@ -266,7 +266,8 @@ private func text(_ events: [ModelEvent]) -> String {
             "mac": [ModelEntry(id: "chat-model")]
         ])
         let spec = try #require(catalog.provider("mac"))
-        var original = askRequest(model: "chat-model")
+        let outputDefault = try #require(spec.model("chat-model")?.capabilities.maxOutputTokens)
+        var original = askRequest(model: "chat-model", maxOutput: outputDefault)
         let question = "What happened in the synthetic recording?"
         let userText = String(repeating: "🪁", count: 2_000) + "\n" + question
         original.messages = [.user("old question"), .assistant("old answer"), .user(userText)]
@@ -290,6 +291,62 @@ private func text(_ events: [ModelEvent]) -> String {
         let outputTokens = try #require(sent["max_tokens"]?.intValue)
         #expect(outputTokens == original.maxOutputTokens)
         #expect(inputTokens + outputTokens <= 4_096)
+    }
+
+    @Test func aConfiguredMacContextKeepsTextThatWouldExceedTheDefaultContext() async throws {
+        let host = uniqueHost("local")
+        let rig = Rig(host: host, replies: [.sse(try fixture("openai-text.sse"))])
+        let user = #"{"schema":1,"providers":[{"id":"mac","baseURL":"http://\#(host):11434/v1","models":[{"id":"chat-model","context":8192}]}]}"#
+        let catalog = try ModelCatalog.resolveShippedDefaults(user: Data(user.utf8))
+        let spec = try #require(catalog.provider("mac"))
+        let userText = String(repeating: "🪁", count: 1_000)
+        var request = askRequest(model: "chat-model")
+        request.messages = [.user(userText)]
+        #expect(UsageLedger.inputTokenCeiling(request) + request.maxOutputTokens > 4_096)
+
+        let (_, error) = await drain(rig.provider(spec).send(request))
+
+        #expect(error == nil)
+        let messages = try #require(rig.server.requests.first?.json?["messages"]?.arrayValue)
+        #expect(messages.first?["content"] == .string(markerSystem))
+        #expect(messages.last?["content"] == .string(userText))
+    }
+
+    enum UnfittablePrompt: CaseIterable {
+        case oversizedGuard, outputFillsContext, outputExceedsContext, invalidContext, hasTools, trailingAssistant
+    }
+
+    @Test(arguments: UnfittablePrompt.allCases)
+    func unfittableMacRequestsSendNothing(_ scenario: UnfittablePrompt) async throws {
+        let host = uniqueHost("local")
+        let rig = Rig(host: host, replies: [])
+        var spec = try openAISpec(id: "mac", baseURL: "http://\(host):11434/v1", auth: "none",
+                                  providerPrice: #"{ "in": 0, "out": 0 }"#, modelPrice: nil)
+        spec.models[0].capabilities.contextTokens = 4_096
+        var request = askRequest(model: "chat-model")
+        let oversizedText = String(repeating: markerPrompt, count: 100)
+        switch scenario {
+        case .oversizedGuard:
+            request.system = oversizedText
+        case .outputFillsContext:
+            request.maxOutputTokens = 4_096
+        case .outputExceedsContext:
+            request.maxOutputTokens = Int.max
+        case .invalidContext:
+            spec.models[0].capabilities.contextTokens = Int.min
+        case .hasTools:
+            request.tools = [ToolSpec(name: "synthetic", description: "Synthetic tool", inputSchema: .object([:]))]
+            request.messages = [.user(oversizedText)]
+        case .trailingAssistant:
+            request.messages = [.user(markerPrompt), .assistant(oversizedText)]
+        }
+
+        let (_, error) = await drain(rig.provider(spec).send(request))
+
+        #expect(error as? ModelError == .contextTooLong)
+        #expect(rig.server.requests.isEmpty)
+        #expect(await rig.ledger.openReservationCount == 0)
+        #expect(await rig.activity.entries().last?.outcome == .failed(.contextTooLong, httpStatus: nil))
     }
 
     @Test func aStreamThatStopsWithoutDoneOrFinishIsInvalid() async throws {

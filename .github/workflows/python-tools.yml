@@ -8,10 +8,17 @@ on:
       - 'tests/**'
       - 'requirements-test.txt'
       - '.github/workflows/python-tools.yml'
+      - '.github/workflows/pendant-core.yml'
+      - 'docs/m4-gated-ack-plan.md'
+      - 'ios/PendantCore/Sources/PendantCore/ReceiptKeyStore.swift'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: python-tools-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:

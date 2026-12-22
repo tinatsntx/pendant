@@ -568,10 +568,11 @@ enum ConfigRules {
                                     message: "Model \"\(entry.id)/\(model.id)\" lists \(json.rawValue) output, but this version checks \(jsonLimit.rawValue) output only."))
                 json = jsonLimit
             }
+            let outputDefault = spec.usesLocalContextBudget ? min(defaultMaxOutput, max(1, context / 4)) : defaultMaxOutput
             let capabilities = ModelCapabilities(
                 streaming: model.streaming ?? true, tools: model.tools ?? false, embeddings: model.embeddings ?? false,
                 json: json, contextTokens: context,
-                maxOutputTokens: min(model.maxOutput ?? defaultMaxOutput, context))
+                maxOutputTokens: min(model.maxOutput ?? outputDefault, context))
             // On-device models cost nothing, whatever the config says.
             let price = onDevice ? nil : model.price ?? entry.price
             spec.models.append(ModelSpec(id: model.id, name: model.name ?? model.id, capabilities: capabilities,
