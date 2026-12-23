@@ -124,8 +124,292 @@ private final class PhoneRig {
     }
 }
 
+/// The phone's two clocks, moved by hand.
+private final class AgingClock: @unchecked Sendable {
+    var wall = Date(timeIntervalSince1970: 1_800_000_000)
+    var uptime: TimeInterval = 500_000
+    var phone: PhoneClock { PhoneClock(date: { self.wall }, uptime: { self.uptime }) }
+    func pass(hours: Double) { wall += hours * 3_600; uptime += hours * 3_600 }
+}
+
+/// An archived backlog of sealed pages starting at 1, with no real recorder behind it.
+private final class BacklogRig {
+    let directory: URL
+    let archive: Archive
+    let clock: AgingClock
+    let scope: PageScope
+    let connection = UUID()
+    let newest: UInt32
+    private let ownsDirectory: Bool
+
+    init(newest: UInt32 = 110, directory explicit: URL? = nil, clock: AgingClock = AgingClock()) throws {
+        directory = explicit ?? FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        ownsDirectory = explicit == nil
+        self.newest = newest
+        self.clock = clock
+        scope = try PageScope(device: "synthetic", session: 7, epoch: "keeper")
+        archive = try Archive(root: directory.appending(path: "archive"), backupRoot: nil)
+        archive.phoneClock = clock.phone
+    }
+
+    deinit {
+        archive.close()
+        if ownsDirectory { try? FileManager.default.removeItem(at: directory) }
+    }
+
+    func capture(_ pages: ClosedRange<UInt32>) throws {
+        for index in pages { try archive.capture(storageBuffer: synthetic(index), scope: scope, index: index, day: "2026-12-02") }
+    }
+
+    func plan() throws -> Archive.BacklogFreeingPlan {
+        try archive.prepareBacklogFreeing(device: scope.device, epoch: scope.epoch, sessionLimit: 7, range: 1...(newest - 64))
+    }
+
+    @discardableResult func check() throws -> Archive.BacklogAgeCheck {
+        let plan = try plan()
+        return try archive.checkBacklogAges(plan: plan, in: 1...XCTUnwrap(plan.eligibleUpTo))
+    }
+
+    /// Submits to a closure only. Returns what the encoded request would free through.
+    @discardableResult func submit(through: UInt32) throws -> UInt32 {
+        let storage = Wire.integer(1, 1) + Wire.integer(2, UInt64(newest)) + Wire.integer(3, 7)
+            + Wire.integer(4, 1_024 - UInt64(newest)) + Wire.integer(5, 1_024)
+        let reply = Wire.bytes(5, Wire.bytes(5, storage) + Wire.integer(6, 0)) + Wire.bytes(6, Wire.integer(1, 42))
+        let status = try StorageFreeingStatus(backlogPayload: reply, scope: scope, connection: connection, requestID: 42)
+        var freed: UInt32?
+        try archive.authorizeBacklogAck(status: status, plan: plan(), through: through) { token in
+            try CommandPolicy.ack(token, scope: scope, connection: connection, index: 1) { _ in freed = token.upTo }
+        }
+        return try XCTUnwrap(freed)
+    }
+
+    func raw(_ index: UInt32) throws -> URL {
+        archive.root.appending(path: try XCTUnwrap(archive.committedEntry(scope: scope, index: index)).rawPath)
+    }
+
+    func stamp(_ index: UInt32) -> URL {
+        archive.root.appending(path: "storage-freeing/ages/\(scope.directoryName)/\(index).json")
+    }
+
+    func assertRefused(through: UInt32, _ expected: StorageFreeingError? = .noLongerEligible, message: String = "",
+                       file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertThrowsError(try submit(through: through), message, file: file, line: line) { error in
+            if let expected { XCTAssertEqual(error as? StorageFreeingError, expected, message, file: file, line: line) }
+        }
+    }
+}
+
 @MainActor
 final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
+    func testBacklogCopyMustBeADayOldBeforeAnyWrite() async throws {
+        let r = try BacklogRig()
+        try r.capture(1...r.newest)
+        r.assertRefused(through: 32, message: "a copy without a recorded age is never eligible")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: r.stamp(1).path), "authorizing must not start a wait")
+        XCTAssertEqual(try r.check(), .init(readyThrough: nil, hold: .tooYoung(1, wait: 86_400)))
+
+        r.clock.pass(hours: 23)
+        XCTAssertEqual(try r.check(), .init(readyThrough: nil, hold: .tooYoung(1, wait: 3_600)))
+        r.assertRefused(through: 1)
+        r.assertRefused(through: 32)
+
+        r.clock.pass(hours: 2)
+        XCTAssertEqual(try r.check(), .init(readyThrough: 46, hold: nil))
+        XCTAssertEqual(try r.submit(through: 46), 46)
+        r.assertRefused(through: 47, .changedWindow, message: "the newest 64 pages stay")
+    }
+
+    func testClockChangesAndRebootsNeverShortenTheBacklogWait() async throws {
+        let cases: [(wall: TimeInterval, rebooted: Bool)] = [(172_800, false), (-172_800, false), (172_800, true),
+                                                             (0, true), (-172_800, true)]
+        let r = try BacklogRig()
+        try r.capture(1...r.newest)
+        let ages = r.archive.root.appending(path: "storage-freeing/ages")
+        for (wall, rebooted) in cases {
+            try? FileManager.default.removeItem(at: ages)
+            r.clock.uptime = 500_000
+            try r.check()
+            r.clock.pass(hours: 1)
+            r.clock.wall += wall
+            if rebooted { r.clock.uptime = 60 }
+            let name = "wall \(wall), rebooted \(rebooted)"
+            r.assertRefused(through: 32, message: name)
+            XCTAssertNil(try r.check().readyThrough, name)
+            r.clock.pass(hours: 22)
+            r.assertRefused(through: 32, message: "\(name), 23 hours on")
+            // Whatever the clocks did, the wait ends once both have shown a full day.
+            r.clock.pass(hours: 50)
+            XCTAssertEqual(try r.check().readyThrough, 46, name)
+            XCTAssertEqual(try r.submit(through: 32), 32, name)
+        }
+        // An unreadable uptime proves nothing.
+        try FileManager.default.removeItem(at: ages)
+        try r.check()
+        r.clock.pass(hours: 30)
+        r.clock.uptime = 0
+        r.assertRefused(through: 32)
+    }
+
+    func testDamagedBacklogCopyBlocksItsPageAndEverythingAfter() async throws {
+        enum Damage: CaseIterable { case hash, truncated, missing, directory, symlink, unnoticed }
+        let manager = FileManager.default
+        let r = try BacklogRig()
+        try r.capture(1...r.newest)
+        try r.check()
+        r.clock.pass(hours: 25)
+        for damage in Damage.allCases {
+            XCTAssertEqual(try r.submit(through: 32), 32)
+            let file = try r.raw(20)
+            let original = try Data(contentsOf: file)
+            var flipped = original
+            flipped[flipped.count - 1] ^= 1
+            switch damage {
+            case .hash: try flipped.write(to: file)
+            case .truncated: try original.dropLast().write(to: file)
+            case .missing: try manager.removeItem(at: file)
+            case .directory:
+                try manager.removeItem(at: file)
+                try manager.createDirectory(at: file, withIntermediateDirectories: false)
+            case .symlink:
+                let moved = r.directory.appending(path: "moved.page")
+                try manager.moveItem(at: file, to: moved)
+                try manager.createSymbolicLink(at: file, withDestinationURL: moved)
+            case .unnoticed:
+                // Damage no file date reveals: give the changed file a mature age record of its own.
+                try flipped.write(to: file)
+                let old = try JSONDecoder().decode(PhoneAge.self, from: Data(contentsOf: r.stamp(20)))
+                let forged = try PhoneAge(primary: .init(file), backup: nil, hash: old.hash, verified: old.verified, uptime: old.uptime)
+                try JSONEncoder().encode(forged).write(to: r.stamp(20))
+            }
+            if damage != .unnoticed {
+                XCTAssertEqual(try r.check(), .init(readyThrough: 19, hold: .damaged(20)), "\(damage)")
+            }
+            for through in [UInt32(20), 21, 46] { r.assertRefused(through: through, nil, message: "\(damage) through \(through)") }
+            XCTAssertEqual(try r.submit(through: 19), 19, "\(damage)")
+
+            // A good copy put back starts its own day.
+            try? manager.removeItem(at: file)
+            try original.write(to: file)
+            XCTAssertEqual(try r.check(), .init(readyThrough: 19, hold: .tooYoung(20, wait: 86_400)), "\(damage)")
+            r.assertRefused(through: 20)
+            r.clock.pass(hours: 24)
+            XCTAssertEqual(try r.submit(through: 46), 46, "\(damage)")
+        }
+    }
+
+    func testOffloadedPageWithoutLocalCopyBlocksBacklogFreeing() async throws {
+        let r = try BacklogRig()
+        try r.capture(1...r.newest)
+        try r.check()
+        r.clock.pass(hours: 25)
+        let entry = try XCTUnwrap(r.archive.committedEntry(scope: r.scope, index: 20))
+        let bytes = try Data(contentsOf: r.raw(20))
+        let receipt = OffloadedPage(entry: entry, byteCount: bytes.count, classification: .audio, strictClassification: .audio,
+                                    decodeVerified: true, timestampMilliseconds: nil, packetCount: 1, packetTOCs: [])
+        try LocalFiles().writeOnce(JSONEncoder().encode(receipt),
+                                   to: r.archive.root.appending(path: "offload-index/" + entry.rawPath + ".json"))
+        try FileManager.default.removeItem(at: r.raw(20))
+        XCTAssertEqual(try r.check(), .init(readyThrough: 19, hold: .offloaded(20)))
+        XCTAssertThrowsError(try r.submit(through: 20)) { XCTAssertEqual($0 as? ArchiveOffloadError, .phoneCopyRequired(20)) }
+        XCTAssertEqual(try r.submit(through: 19), 19)
+    }
+
+    func testYoungPageInAnOldBacklogStopsTheWriteBeforeIt() async throws {
+        let r = try BacklogRig(newest: 200)
+        try r.capture(1...r.newest)
+        try r.check()
+        r.clock.pass(hours: 25)
+        // Page 41's copy is replaced by an identical one, so its day starts now. Its neighbours stay old.
+        let file = try r.raw(41)
+        let bytes = try Data(contentsOf: file)
+        try FileManager.default.removeItem(at: file)
+        try bytes.write(to: file)
+        XCTAssertEqual(try r.check(), .init(readyThrough: 40, hold: .tooYoung(41, wait: 86_400)))
+        for through in [UInt32(41), 42, 136] { r.assertRefused(through: through) }
+        XCTAssertEqual(try r.submit(through: 40), 40)
+
+        // With fewer stored pages the 64-page margin ends the run first.
+        let small = try BacklogRig(newest: 100)
+        try small.capture(1...100)
+        try small.check()
+        small.clock.pass(hours: 25)
+        XCTAssertEqual(try small.check().readyThrough, 36)
+        small.assertRefused(through: 40, .changedWindow)
+    }
+
+    func testPagesArchivedLaterWaitTheirOwnDay() async throws {
+        let r = try BacklogRig(newest: 200)
+        try r.capture(1...40)
+        try r.check()
+        r.clock.pass(hours: 20)
+        try r.capture(41...r.newest)
+        // The first young page is reported, but every page behind it starts its wait now too.
+        XCTAssertEqual(try r.check(), .init(readyThrough: nil, hold: .tooYoung(1, wait: 4 * 3_600)))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: r.stamp(136).path))
+        r.clock.pass(hours: 5)
+        XCTAssertEqual(try r.check(), .init(readyThrough: 40, hold: .tooYoung(41, wait: 19 * 3_600)))
+        XCTAssertEqual(try r.submit(through: 40), 40)
+        r.assertRefused(through: 41)
+        r.clock.pass(hours: 19)
+        XCTAssertEqual(try r.submit(through: 136), 136)
+    }
+
+    func testBacklogAgeSurvivesRelaunchButNotRestoreOrADamagedRecord() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appending(path: UUID().uuidString)
+        let restored = manager.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { for folder in [directory, restored] { try? manager.removeItem(at: folder) } }
+        let clock = AgingClock()
+        do {
+            let r = try BacklogRig(directory: directory, clock: clock)
+            try r.capture(1...r.newest)
+            try r.check()
+        }
+        clock.pass(hours: 25)
+        do {
+            let r = try BacklogRig(directory: directory, clock: clock)
+            XCTAssertEqual(try r.submit(through: 32), 32, "a relaunch keeps the age")
+        }
+        // Even a restore that brings the age records along makes new files, which start a new day.
+        try manager.copyItem(at: directory, to: restored)
+        do {
+            let r = try BacklogRig(directory: restored, clock: clock)
+            XCTAssertTrue(manager.fileExists(atPath: r.stamp(1).path))
+            r.assertRefused(through: 1)
+            XCTAssertEqual(try r.check(), .init(readyThrough: nil, hold: .tooYoung(1, wait: 86_400)))
+            clock.pass(hours: 23)
+            r.assertRefused(through: 1)
+            clock.pass(hours: 1)
+            // Every outdated record was replaced by that one check, not only the first.
+            XCTAssertEqual(try r.submit(through: 46), 46)
+        }
+        let r = try BacklogRig(directory: directory, clock: clock)
+        for bytes in [Data(), Data("{".utf8), Data("{}".utf8)] {
+            try bytes.write(to: r.stamp(5))
+            r.assertRefused(through: 5)
+            XCTAssertEqual(try r.submit(through: 4), 4)
+            XCTAssertEqual(try r.check(), .init(readyThrough: 4, hold: .tooYoung(5, wait: 86_400)))
+            clock.pass(hours: 24)
+            XCTAssertEqual(try r.submit(through: 5), 5)
+        }
+    }
+
+    func testBacklogAgeCheckRefusesChangedArchiveEvidenceAndForeignRange() async throws {
+        let r = try BacklogRig()
+        try r.capture(1...r.newest)
+        let plan = try r.plan()
+        XCTAssertThrowsError(try r.archive.checkBacklogAges(plan: plan, in: 0...10))
+        XCTAssertThrowsError(try r.archive.checkBacklogAges(plan: plan, in: 1...47))
+        try r.capture(111...111)
+        XCTAssertThrowsError(try r.archive.checkBacklogAges(plan: plan, in: 1...46))
+        let fresh = try r.plan()
+        try r.archive.preserveUnverifiedCapture(Data([1]), index: 1, conflictingReplay: true)
+        XCTAssertThrowsError(try r.archive.checkBacklogAges(plan: fresh, in: 1...46)) {
+            XCTAssertEqual($0 as? StorageFreeingError, .evidence)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: r.stamp(1).path))
+    }
+
     func testQualificationFollowsRecorderAndEpochAcrossRecordingSessions() async throws {
         let r = try PhoneRig()
         try await r.finish(r.plan())
@@ -1076,6 +1360,8 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         }
         let archive = try Archive(root: root, backupRoot: nil)
         defer { archive.close() }
+        let clock = AgingClock()
+        archive.phoneClock = clock.phone
         let folder = root.appending(path: "recovery/pending")
         let files = try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
         XCTAssertEqual(files.count, 3)
@@ -1100,6 +1386,10 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
                                                                 range: 1000...1000, completedSyncStatusCopies: [1000: raw]))
         let verified = try plan([1000: raw])
         XCTAssertEqual(verified.verifiedPendingCount, 3)
+        // The copy must also be a day old. This test is about the interrupted files, so age it first.
+        XCTAssertThrowsError(try submit(verified)) { XCTAssertEqual($0 as? StorageFreeingError, .noLongerEligible) }
+        XCTAssertEqual(try archive.checkBacklogAges(plan: verified, in: 1000...1000).hold, .tooYoung(1000, wait: 86_400))
+        clock.pass(hours: 24)
         try submit(verified)
         XCTAssertEqual(writes, 1)
         XCTAssertEqual(Set(try files.map { try Data(contentsOf: $0) }), Set(originals))
@@ -1135,6 +1425,10 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         }
         try manager.removeItem(at: item)
         try saved.write(to: item)
+        // The hard link above changed the copy's own file record, so its day starts again.
+        XCTAssertThrowsError(try submit(verified)) { XCTAssertEqual($0 as? StorageFreeingError, .noLongerEligible) }
+        XCTAssertEqual(try archive.checkBacklogAges(plan: verified, in: 1000...1000).hold, .tooYoung(1000, wait: 86_400))
+        clock.pass(hours: 24)
         try submit(verified)
         XCTAssertEqual(writes, 2)
         let extra = folder.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)")
@@ -1217,6 +1511,15 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
                                                      sessionLimit: 3, range: 1000...1035)
         XCTAssertEqual(plan.eligibleUpTo, 1035)
         XCTAssertEqual(plan.eligibleCount, 36)
+        // Copies must be a day old. Age them all, so each refusal below has its own cause.
+        let clock = AgingClock()
+        archive.phoneClock = clock.phone
+        func age() throws {
+            let all = try archive.prepareBacklogFreeing(device: "real-pendant", epoch: "keeper", sessionLimit: 3, range: 1000...1099)
+            _ = try archive.checkBacklogAges(plan: all, in: 1000...XCTUnwrap(all.eligibleUpTo))
+            clock.pass(hours: 24)
+        }
+        try age()
 
         // Probe 32-page ACK succeeds and encodes exact msg 7 through CommandPolicy.ack; token is revoked afterwards.
         var encoded: Data?
@@ -1257,6 +1560,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
             XCTFail("the phone copy must still exist")
         })
         try original.write(to: raw)
+        try age()
 
         // A gap stops eligibleUpTo right before the missing index.
         let gapped = try archive.prepareBacklogFreeing(device: "real-pendant", epoch: "keeper",

@@ -127,14 +127,16 @@ The Pendant holds [about 38 hours](pendant.md#how-much-it-holds). Copying record
 - **Free space on Pendant** (in **Archive**) clears older recordings once, when you ask.
 - **Auto-free Pendant space** (in **Sync** or **Archive**) does it after each complete sync. It is off until you turn it on.
 
-Both work from the oldest page forward. Before each group, Keeper reads its copy on this iPhone again and checks it. It stops at a gap or a copy it can't verify, and always keeps at least the newest 64 pages, about a minute and a half, on the Pendant. If the phone locks first, Auto-free checks again after you unlock it with the Pendant nearby.
+Both work from the oldest page forward, and only on pages whose checked copy has been on this iPhone for at least 24 hours. Before each group, Keeper reads its copy on this iPhone again and checks it. It stops at a gap or a copy it can't verify, and always keeps at least the newest 64 pages, about a minute and a half, on the Pendant. If the phone locks first, Auto-free checks again after you unlock it with the Pendant nearby.
 
 [Skipped files](#when-something-goes-wrong) can hold freeing back. Which kind you have is under **Archive → Review skipped files**:
 
 - **Unverified packets, differing copies or quarantined files** stop both kinds of freeing until they are dealt with.
 - **Interrupted writes** are leftovers from a save that was cut short. Auto-free compares each one with your saved recordings, and carries on if it finds an identical copy of every one. You don't need to delete them. **Free space on Pendant** doesn't make that comparison, so it won't run while any are there.
 
-There is no waiting period yet between copying a recording and freeing it, and Keeper cannot tell whether an iCloud backup has finished. If you want a second copy first, check your last iPhone backup or save one to Files before you free space. A 24-hour wait is on the [roadmap](../ROADMAP.md).
+The 24 hours start when Keeper first checks a saved copy for freeing: with Auto-free, right after the sync that saved it. Until then Keeper says **Waiting until copies are a day old**, and a later sync frees them. Changing the iPhone's clock can't shorten the wait. Restarting the iPhone can make it longer, and restoring a backup starts it again.
+
+The wait gives an iPhone backup time to run, but Keeper cannot tell whether an iCloud backup has finished. If you want a second copy first, check your last iPhone backup or save one to Files before you free space.
 
 ## Taking a meeting to another app
 

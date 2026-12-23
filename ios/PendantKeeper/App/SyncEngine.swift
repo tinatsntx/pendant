@@ -124,6 +124,14 @@ final class SyncEngine {
     private var activeAutoFree: AutoFreeRetry?
     private var lockedDuringSync = false
     private var backlogWriteUnconfirmed = false
+    /// Every copy in the last checked range already has its wait, and the oldest is ready at `until`. Only spares a
+    /// repeat check of an unchanged Pendant. Core alone decides what is old enough, whatever this says.
+    private var autoFreeAgeWait: (recorder: UUID, until: Date)?
+    private func autoFreeIsAging(_ recorder: UUID) -> Bool {
+        guard let wait = autoFreeAgeWait, wait.recorder == recorder else { return false }
+        // A clock set back must not stretch the pause beyond the day it stands for.
+        return (0...86_400).contains(wait.until.timeIntervalSince(now()))
+    }
     var autoFreeWaitingForUnlock: Bool { waitingAutoFree != nil }
 
     struct Progress: Equatable {
@@ -1997,7 +2005,7 @@ final class SyncEngine {
         do {
             try saveAutoFree(enabled, retry: nil)
             storageFreeingNotice = enabled
-                ? "Auto-free is on. Keeper checks the saved copies on this iPhone and keeps at least the newest 64 pages on your Pendant."
+                ? "Auto-free is on. Keeper frees pages once their checked copies on this iPhone are a day old, and keeps at least the newest 64 pages on your Pendant."
                 : "Automatic storage freeing is off."
         } catch {
             storageFreeingNotice = "Automatic storage freeing setting could not be saved: \(error.localizedDescription)"
@@ -2240,6 +2248,64 @@ final class SyncEngine {
         return notice
     }
 
+    /// One short slice, so the archive lock is released and a lock, a stop or a lost link ends the check promptly.
+    private func checkBacklogAges(_ plan: KeeperBacklogPlan, from start: UInt32, through last: UInt32,
+                                  library: KeeperArchive, on link: KeeperFreeingConnection) async throws
+        -> (ages: KeeperBacklogAges, rest: UInt32?) {
+        try checkBacklogReservation(link)
+        let end = start + min(last - start, 63)
+        let ages: KeeperBacklogAges = try await withCheckedThrowingContinuation { waiter in
+            work.submit({ try KeeperFreeing.checkBacklogAges(archive: library.archive, plan: plan, in: start...end) }) {
+                waiter.resume(with: $0)
+            }
+        }
+        try checkBacklogReservation(link)
+        return (ages, end < last ? end + 1 : nil)
+    }
+
+    /// Verify and start the day's wait for the remaining copies, so the whole backlog ages together. This frees
+    /// nothing. If it is cut short, a later check carries on with the copies that still have no wait.
+    private func startBacklogWaits(_ plan: KeeperBacklogPlan, from first: UInt32?, through last: UInt32,
+                                   hold: KeeperBacklogAges.Hold?, target: UUID, library: KeeperArchive,
+                                   on link: KeeperFreeingConnection) async {
+        // A page that needs attention blocks everything after it, so there is nothing to prepare.
+        guard case .tooYoung(let wait) = hold else { return }
+        if first != nil { message = "Checking the newer copies on this iPhone…" }
+        do {
+            var unchecked = first
+            while let start = unchecked {
+                let next = try await checkBacklogAges(plan, from: start, through: last, library: library, on: link)
+                switch next.ages.hold {
+                case .offloaded, .damaged:
+                    recordBluetoothDiagnostic(detail: "Backlog copies stopped aging: \(Self.backlogHoldDetail(next.ages.hold))")
+                    return
+                case .tooYoung, nil: unchecked = next.rest
+                }
+            }
+            if backlogAutomatic { autoFreeAgeWait = (target, now().addingTimeInterval(wait)) }
+        } catch {
+            recordBluetoothDiagnostic(detail: "Backlog copies not all checked: \(error)")
+        }
+    }
+
+    private static func backlogHoldNotice(_ hold: KeeperBacklogAges.Hold?) -> String {
+        switch hold {
+        case .tooYoung: "Waiting until copies are a day old. A later sync or check can free them."
+        case .offloaded(let index): "Page \(index.formatted()) is only in iCloud Drive. Keeper needs a checked copy on this iPhone to go further."
+        case .damaged(let index): "Keeper couldn’t verify its saved copy of page \(index.formatted()), so it can’t go further."
+        case nil: "Keeper couldn’t check the saved copies."
+        }
+    }
+
+    private static func backlogHoldDetail(_ hold: KeeperBacklogAges.Hold?) -> String {
+        switch hold {
+        case .tooYoung(let wait): "copies under a day old, next in \(Int(min(max(0, wait), 1e9))) s"
+        case .offloaded(let index): "page \(index) only in iCloud Drive"
+        case .damaged(let index): "page \(index) failed verification"
+        case nil: "no copy checked"
+        }
+    }
+
     private func runBacklogFreeing(_ link: KeeperFreeingConnection, target: UUID, library: KeeperArchive) {
         let keepMargin: UInt32 = 64
         message = backlogSessionFreed > 0
@@ -2323,7 +2389,7 @@ final class SyncEngine {
                     self.recordBluetoothDiagnostic(detail: "Auto-free verified \(plan.verifiedPendingCount) interrupted writes against local copies")
                 }
 
-                guard let eligibleUpTo = plan.eligibleUpTo, plan.eligibleCount > 0 else {
+                guard let archivedUpTo = plan.eligibleUpTo, plan.eligibleCount > 0 else {
                     let totalSlots = max(1, currentStatus.state.totalPages)
                     let percentFree = Int((Double(currentStatus.state.freePages) / Double(totalSlots) * 100.0).rounded())
                     finalMessage = self.backlogSessionFreed > 0
@@ -2333,6 +2399,30 @@ final class SyncEngine {
                     if self.reserved === link { self.end(finalMessage) }
                     return
                 }
+
+                // Only copies that are a day old may be freed. Find where that run ends before asking for anything.
+                self.autoFreeAgeWait = nil
+                var ages = KeeperBacklogAges(readyThrough: nil, hold: nil)
+                var unchecked: UInt32? = initialStored.lowerBound
+                while let start = unchecked, ages.hold == nil {
+                    let next = try await self.checkBacklogAges(plan, from: start, through: archivedUpTo,
+                                                               library: library, on: link)
+                    ages = KeeperBacklogAges(readyThrough: next.ages.readyThrough ?? ages.readyThrough, hold: next.ages.hold)
+                    unchecked = next.rest
+                }
+                guard let eligibleUpTo = ages.readyThrough else {
+                    finalMessage = self.backlogSessionFreed > 0
+                        ? "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(Self.backlogHoldNotice(ages.hold))"
+                        : "\(Self.backlogHoldNotice(ages.hold)) Nothing was cleared."
+                    self.recordBluetoothDiagnostic(detail: "Backlog free waiting (\(self.backlogAutomatic ? "auto" : "manual")): oldest=\(initialStored.lowerBound), \(Self.backlogHoldDetail(ages.hold))")
+                    self.storageFreeingNotice = finalMessage
+                    await self.startBacklogWaits(plan, from: unchecked, through: archivedUpTo, hold: ages.hold,
+                                                 target: target, library: library, on: link)
+                    finalMessage = self.formatBacklogFinalMessage(finalMessage)
+                    if self.reserved === link { self.end(finalMessage) }
+                    return
+                }
+                let eligibleCount = Int(eligibleUpTo - initialStored.lowerBound) + 1
 
                 if let startOldest = self.backlogInitialOldest, initialStored.lowerBound > startOldest {
                     let observedFreed = Int(initialStored.lowerBound - startOldest)
@@ -2345,12 +2435,12 @@ final class SyncEngine {
                 }
 
                 if self.backlogSessionTarget == nil {
-                    self.backlogSessionTarget = plan.eligibleCount
+                    self.backlogSessionTarget = eligibleCount
                 }
-                let sessionTarget = max(self.backlogSessionTarget ?? plan.eligibleCount, self.backlogSessionFreed + plan.eligibleCount)
+                let sessionTarget = max(self.backlogSessionTarget ?? eligibleCount, self.backlogSessionFreed + eligibleCount)
                 self.backlogSessionTarget = sessionTarget
                 let initialPercentFree = Int((Double(currentStatus.state.freePages) / Double(max(1, currentStatus.state.totalPages)) * 100.0).rounded())
-                self.recordBluetoothDiagnostic(detail: "Backlog free start: oldest=\(initialStored.lowerBound), newest=\(currentStatus.state.newest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages), targetUpTo=\(eligibleUpTo) (\(plan.eligibleCount) pages, maxChunk=\(self.backlogMaxChunk))")
+                self.recordBluetoothDiagnostic(detail: "Backlog free start: oldest=\(initialStored.lowerBound), newest=\(currentStatus.state.newest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages), targetUpTo=\(eligibleUpTo) (\(eligibleCount) pages, maxChunk=\(self.backlogMaxChunk))")
                 self.backlogFreeingProgress = BacklogFreeingProgress(freed: self.backlogSessionFreed, target: sessionTarget, percentFree: initialPercentFree)
                 self.message = "Freeing archived pages on Pendant (\(self.backlogSessionFreed.formatted()) of \(sessionTarget.formatted()) · \(initialPercentFree)% free)…"
 
@@ -2461,7 +2551,7 @@ final class SyncEngine {
                 let percentFree = Int((Double(currentStatus.state.freePages) / Double(totalSlots) * 100.0).rounded())
                 let verb = self.backlogAutomatic ? "Auto-freed" : "Freed"
                 self.recordBluetoothDiagnostic(detail: "Backlog free finished (\(self.backlogAutomatic ? "auto" : "manual")): freed=\(self.backlogSessionFreed), oldest=\(currentStatus.state.oldest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages)")
-                let noticeText: String
+                var noticeText: String
                 if let haltNotice {
                     noticeText = self.backlogSessionFreed > 0
                         ? "\(verb) \(self.backlogSessionFreed.formatted()) pages. \(haltNotice)"
@@ -2470,11 +2560,14 @@ final class SyncEngine {
                     noticeText = "\(verb) \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(remainingStored.formatted()) pages remain (\(percentFree)% free)."
                 }
                 self.storageFreeingNotice = noticeText
-                if let prefix = self.autoBacklogFreePrefix, !prefix.isEmpty {
-                    finalMessage = "\(prefix) \(noticeText)"
-                } else {
-                    finalMessage = noticeText
+                if haltNotice == nil, let hold = ages.hold {
+                    noticeText += " " + Self.backlogHoldNotice(hold)
+                    self.storageFreeingNotice = noticeText
+                    self.recordBluetoothDiagnostic(detail: "Backlog free held after \(eligibleUpTo): \(Self.backlogHoldDetail(hold))")
+                    await self.startBacklogWaits(plan, from: unchecked, through: archivedUpTo, hold: hold,
+                                                 target: target, library: library, on: link)
                 }
+                finalMessage = self.formatBacklogFinalMessage(noticeText)
             } catch is CancellationError {
                 finalMessage = self.backlogSessionFreed > 0
                     ? "Stopped after freeing \(self.backlogSessionFreed.formatted()) pages on Pendant."
@@ -3283,7 +3376,7 @@ final class SyncEngine {
         }
         checkedSnapshot = snapshot
         if attempt == .automatic, automation?.recentlyVerified(snapshot, recorder: target, now: now()) == true {
-            if clockAttempt != connection, usesBacklogAutoFree, archiveReady, protectedDataAvailable, !maintainingStorage, !exporting, !storagePending,
+            if clockAttempt != connection, usesBacklogAutoFree, !autoFreeIsAging(target), archiveReady, protectedDataAvailable, !maintainingStorage, !exporting, !storagePending,
                !snapshot.isEmpty, let state = try? StorageState(snapshot: snapshot),
                let liveScope = try? PageScope(device: target.uuidString, session: state.session, epoch: KeeperArchive.epoch),
                let status = try? StorageFreeingStatus(backlogPayload: data, scope: liveScope, connection: connection, requestID: request),

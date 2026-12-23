@@ -437,6 +437,7 @@ private struct Harness {
             library = try existing ?? KeeperArchive(root: archiveRoot, protectedDataAvailable: true, policy: policy, now: { clock.date })
             openArchive = nil
         }
+        library?.archive.phoneClock = PhoneClock(date: { clock.date }, uptime: { clock.date.timeIntervalSince1970 })
         let journalStore = SyncJournalStore(directory: base.appending(path: "Support"), policy: policy, now: { clock.date })
         journalStore.afterCommit = afterJournalWrite
         store = journalStore
@@ -450,6 +451,16 @@ private struct Harness {
     var archiveRoot: URL { root.appending(path: "Support/Archive") }
 
     func close() { engine.library?.archive.close() }
+
+    /// Let a day pass over the archived copies of these pages, as if an earlier check had started their wait.
+    func ageCopies(_ pages: ClosedRange<UInt32>) throws {
+        let archive = try XCTUnwrap(engine.library).archive
+        let plan = try archive.prepareBacklogFreeing(device: device.uuidString, epoch: KeeperArchive.epoch,
+                                                     sessionLimit: .max, range: pages)
+        XCTAssertEqual(plan.eligibleUpTo, pages.upperBound)
+        _ = try archive.checkBacklogAges(plan: plan, in: pages)
+        clock.date += 86_400
+    }
 }
 
 private let device = UUID(uuidString: "6F1C2A90-1D7B-4C1E-9E55-3B7A2C9D0E11")!
@@ -12692,6 +12703,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         h.engine.reloadJournal()
         h.engine.refreshSummary()
         XCTAssertEqual(h.engine.summary.pages, 400)
+        try h.ageCopies(1000...1399)
         XCTAssertTrue(h.engine.canFreeArchivedBacklog)
         h.engine.setAutoFreeAfterSync(true)
 
@@ -12802,6 +12814,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         for i in UInt32(1000)...1099 {
             _ = try library.ingest(testPage(i), device: device)
         }
+        try h.ageCopies(1000...1099)
         try h.store.remember(.init(id: device, name: "Real Pendant"))
         h.engine.reloadJournal()
         h.engine.refreshSummary()
@@ -12971,6 +12984,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         for i in UInt32(1000)...1599 {
             _ = try library.ingest(testPage(i), device: device)
         }
+        try h.ageCopies(1000...1599)
         try h.store.remember(.init(id: device, name: "Real Pendant"))
         h.engine.reloadJournal()
         h.engine.refreshSummary()
@@ -13117,6 +13131,161 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         try await runAutoFree(.legacyHint, interrupted: .statusOnly)
     }
 
+    /// A simulated Pendant holding 1000...1099, with 1100 still open, whose pages were just downloaded.
+    @MainActor
+    private final class AgingPendant {
+        let h: Harness
+        let services = AutomationSpy()
+        var oldest: UInt32 = 1000
+        var acks: [UInt32] = []
+
+        init() throws {
+            h = try Harness(services: services)
+            h.engine.setStorageForeground(true)
+            try h.store.remember(.init(id: device, name: "Synthetic Pendant"))
+            h.engine.reloadJournal()
+            h.engine.refreshSummary()
+            h.engine.setAutoFreeAfterSync(true)
+            h.radio.storageWriter = { [weak self] token in
+                guard let self else { return }
+                try CommandPolicy.ack(token, scope: token.scope, connection: XCTUnwrap(h.radio.generation),
+                                      index: UInt32(acks.count + 1)) { _ in
+                    acks.append(token.upTo)
+                    oldest = token.upTo + 1
+                }
+            }
+        }
+
+        func page(_ index: UInt32) -> Data {
+            let frame = Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39)
+            let chunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
+            // The recorder's own date is years old. It must never count as the copy's age.
+            let body = scalar(1, 1_600_000_000_000 + UInt64(index) * 1_000) + message(3, chunk)
+            return scalar(2, 50) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
+        }
+
+        func reply() {
+            h.radio.send(.payload(status(oldest: oldest, newest: 1100, request: h.radio.lastRequest,
+                                         free: 1000 - UInt64(1100 - oldest), total: 1000, session: 50)))
+        }
+
+        func connect() {
+            h.radio.send(.found(device, "Synthetic Pendant"))
+            h.radio.ready()
+            reply()
+        }
+
+        /// Downloads everything stored, then answers every status request until Keeper is idle.
+        func sync() async {
+            h.engine.syncNow()
+            connect()
+            h.radio.send(.payload(notification((oldest...1099).map(page))))
+            XCTAssertEqual(h.engine.phase, .stopping)
+            h.radio.send(.wrote(.stopBatch))
+            reply()
+            await settle()
+        }
+
+        func settle() async {
+            var answered = h.radio.commands.count
+            var written = acks.count
+            for _ in 0..<2_000 where h.engine.phase != .idle {
+                if acks.count > written {
+                    written = acks.count
+                    h.radio.send(.storageFreeWritten)
+                }
+                if h.radio.commands.count > answered, h.radio.commands.last == .status {
+                    answered = h.radio.commands.count
+                    h.radio.send(.statusWritten(h.radio.lastRequest))
+                    reply()
+                }
+                await Task.yield()
+            }
+            XCTAssertEqual(h.engine.phase, .idle, h.engine.message)
+        }
+
+        func stamped(_ index: UInt32) throws -> Bool {
+            let scope = try PageScope(device: device.uuidString, session: 50, epoch: KeeperArchive.epoch)
+            return FileManager.default.fileExists(atPath: h.archiveRoot.appending(
+                path: "storage-freeing/ages/\(scope.directoryName)/\(index).json").path)
+        }
+        func diagnosed(_ text: String) -> Int {
+            KeeperDiagnosticReport.build(engine: h.engine).components(separatedBy: text).count - 1
+        }
+        func close() { h.close(); try? FileManager.default.removeItem(at: h.root) }
+    }
+
+    @MainActor
+    func testAutoFreeWaitsADaySaysWhyAndDoesNotKeepTrying() async throws {
+        let p = try AgingPendant()
+        defer { p.close() }
+        await p.sync()
+        XCTAssertEqual(p.h.engine.lastOutcome?.result, .complete)
+        XCTAssertTrue(p.acks.isEmpty)
+        let notice = p.h.engine.storageFreeingNotice ?? ""
+        XCTAssertTrue(notice.contains("Waiting until copies are a day old") && notice.contains("Nothing was cleared"), notice)
+        XCTAssertEqual(p.diagnosed("copies under a day old, next in 86400 s"), 1)
+        XCTAssertTrue(try p.stamped(1000) && p.stamped(1035), "the whole eligible run starts its day together")
+        XCTAssertFalse(try p.stamped(1036), "the newest 64 pages are not candidates")
+
+        // Nothing reconnects or schedules a retry by itself.
+        XCTAssertFalse(p.h.engine.autoFreeWaitingForUnlock)
+        let lookups = p.h.radio.lookups.count
+        for _ in 0..<50 { await Task.yield() }
+        XCTAssertEqual(p.h.engine.phase, .idle)
+        XCTAssertEqual(p.h.radio.lookups.count, lookups)
+
+        // An automatic check that finds the same Pendant minutes later does no more storage work.
+        p.h.clock.date += 60
+        p.h.radio.onConnection?(device, .returned)
+        p.connect()
+        XCTAssertFalse(p.h.engine.isFreeingBacklog)
+        XCTAssertEqual(p.h.engine.phase, .idle)
+        XCTAssertEqual(p.diagnosed("Backlog free waiting"), 1)
+
+        // 23 hours: still too young. A day after the first check, the same pages go.
+        p.h.clock.date += 23 * 3_600 - 60
+        await p.sync()
+        XCTAssertTrue(p.acks.isEmpty)
+        XCTAssertEqual(p.diagnosed("copies under a day old, next in 3600 s"), 1)
+        p.h.clock.date += 3_600
+        await p.sync()
+        XCTAssertEqual(p.acks, [1031, 1035])
+        XCTAssertTrue(p.h.engine.storageFreeingNotice?.contains("Auto-freed 36 archived pages") == true)
+        XCTAssertFalse(p.h.engine.storageFreeingNotice?.contains("Waiting until") == true)
+    }
+
+    @MainActor
+    func testFreeingStopsAtTheFirstYoungOrDamagedCopyAndSaysSo() async throws {
+        for (damaged, automatic) in [(false, true), (false, false), (true, false)] {
+            let p = try AgingPendant()
+            defer { p.close() }
+            await p.sync()
+            p.h.clock.date += 86_400
+            let library = try XCTUnwrap(p.h.engine.library)
+            let scope = try PageScope(device: device.uuidString, session: 50, epoch: KeeperArchive.epoch)
+            let entry = try XCTUnwrap(library.archive.committedEntry(scope: scope, index: 1010))
+            let file = p.h.archiveRoot.appending(path: entry.rawPath)
+            let original = try Data(contentsOf: file)
+            // Even an identical replacement is a new file, so its day starts now.
+            try FileManager.default.removeItem(at: file)
+            try (damaged ? original.dropLast() : original).write(to: file)
+
+            if automatic {
+                await p.sync()
+            } else {
+                p.h.engine.freeArchivedPendantStorage()
+                p.h.radio.send(.found(device, "Synthetic Pendant"))
+                p.h.radio.ready()
+                await p.settle()
+            }
+            XCTAssertEqual(p.acks, [1009], "damaged \(damaged), automatic \(automatic)")
+            let notice = p.h.engine.storageFreeingNotice ?? ""
+            XCTAssertTrue(notice.contains("reed 10 archived pages"), notice)
+            XCTAssertTrue(notice.contains(damaged ? "saved copy of page 1,010" : "Waiting until copies are a day old"), notice)
+        }
+    }
+
     private enum InterruptedCopies { case duplicates, different, statusOnly }
 
     private enum AutoFreeCase {
@@ -13156,6 +13325,14 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             let body = scalar(1, 1_700_000_000_000 + UInt64(index) * 1_000) + message(3, chunk)
             return scalar(2, UInt64(session)) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
         }
+
+        // An earlier sync saved these pages a day ago. This one replays them, so their copies may be freed.
+        let aged = try XCTUnwrap(h.engine.library)
+        for index in UInt32(1000)...1099 {
+            _ = try aged.ingest(makePage(index, session: index < 1050 ? 50 : 51), device: device)
+        }
+        try h.ageCopies(1000...1099)
+        h.engine.refreshSummary()
 
         var originals: [URL: Data] = [:]
         if let interrupted, interrupted != .statusOnly {
@@ -13312,10 +13489,14 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                         XCTAssertEqual(hint.removeValue(forKey: "completedBatch") as? Bool, true)
                         setting["retry"] = hint
                         try JSONSerialization.data(withJSONObject: setting).write(to: file)
+                        let date = h.clock.date
                         h = try Harness(root: root, reusing: library)
+                        h.clock.date = date
                     } else {
+                        let date = h.clock.date
                         h.close()
                         h = try Harness(root: root)
+                        h.clock.date = date
                     }
                     h.radio.storageWriter = writer
                     XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
@@ -13655,6 +13836,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         for i in UInt32(1000)...1089 {
             _ = try library.ingest(makePage(i, session: 50), device: device)
         }
+        try h.ageCopies(1000...1089)
         h.engine.refreshSummary()
         h.engine.setAutoFreeAfterSync(true)
         XCTAssertTrue(h.engine.autoFreeAfterSync)

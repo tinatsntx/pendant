@@ -31,6 +31,8 @@ public final class Archive {
     // Storage offload shares capture's writer lock, path validation and durable file policy.
     let lock = NSRecursiveLock()
     var offloadStore: (any ArchiveCloudStore)?
+    /// Ages phone copies before backlog freeing. Internal, so only tests can replace it. The app cannot.
+    var phoneClock = PhoneClock.system
     private var writer: ArchiveWriterLock?
     private var ledger: Ledger?
     private var closed = false
@@ -1578,12 +1580,8 @@ extension Archive {
     private func verifyPhonePage(_ entry: LedgerEntry, policy: PhoneStoragePolicy, establishAge: Bool,
                                  date: () -> Date, uptime: () -> TimeInterval,
                                  decode: (FlashPage) -> Bool) throws -> Bool {
-        let file = try rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index)
         if try offloadedPage(entry) != nil { throw StorageFreeingError.missingPage(entry.index) }
-        let primary = try PhoneAge.FileIdentity(file)
-        let backup = try backupRoot.map { directory in
-            try PhoneAge.FileIdentity(rawURL(entry.rawPath, in: directory, scope: entry.scope, index: entry.index))
-        }
+        let copies = try phoneCopies(entry)
         let bytes = try readVerified(entry, in: root, using: local)
         let page = FlashPage(storageBuffer: bytes)
         guard entry.verified, entry.ackable, entry.classification == .audio, page.classification == .audio,
@@ -1593,25 +1591,52 @@ extension Archive {
         if backupRoot != nil, try !secondCopyVerified(entry, final: true) {
             throw StorageFreeingError.unsafePage(entry.index)
         }
-        let stamp = root.appending(path: "storage-freeing/ages/\(entry.scope.directoryName)/\(entry.index).json")
-        if try LocalFiles.exists(stamp) {
-            let age = try JSONDecoder().decode(PhoneAge.self, from: local.read(stamp))
-            if age.primary == primary, age.backup == backup, age.hash == entry.sha256 {
-                return age.isOldEnough(at: date(), uptime: uptime(), minimum: policy.minimumAge)
-            }
+        if let age = try savedAge(entry, copies: copies) {
+            return age.isOldEnough(at: date(), uptime: uptime(), minimum: policy.minimumAge)
         }
         guard establishAge else { throw StorageFreeingError.noLongerEligible }
         guard decode(page) else { throw StorageFreeingError.unsafePage(entry.index) }
+        try startAge(entry, copies: copies, bytes: bytes, date: date, uptime: uptime)
+        return false
+    }
+
+    private typealias PhoneCopies = (primary: PhoneAge.FileIdentity, backup: PhoneAge.FileIdentity?)
+
+    /// Read these before the bytes they vouch for, so a later replacement can never inherit the age.
+    private func phoneCopies(_ entry: LedgerEntry) throws -> PhoneCopies {
+        let primary = try PhoneAge.FileIdentity(rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index))
+        let backup = try backupRoot.map { directory in
+            try PhoneAge.FileIdentity(rawURL(entry.rawPath, in: directory, scope: entry.scope, index: entry.index))
+        }
+        return (primary, backup)
+    }
+
+    private func ageStamp(_ entry: LedgerEntry) -> URL {
+        root.appending(path: "storage-freeing/ages/\(entry.scope.directoryName)/\(entry.index).json")
+    }
+
+    /// The recorded age, only if it belongs to these exact file incarnations and bytes.
+    private func savedAge(_ entry: LedgerEntry, copies: PhoneCopies) throws -> PhoneAge? {
+        let stamp = ageStamp(entry)
+        guard try LocalFiles.exists(stamp) else { return nil }
+        let age = try JSONDecoder().decode(PhoneAge.self, from: local.read(stamp))
+        return age.primary == copies.primary && age.backup == copies.backup && age.hash == entry.sha256 ? age : nil
+    }
+
+    /// Call only with bytes just read from the primary and checked against the ledger hash.
+    private func startAge(_ entry: LedgerEntry, copies: PhoneCopies, bytes: Data,
+                          date: () -> Date, uptime: () -> TimeInterval) throws {
         // Prove durability on upgrade even for files written by an older Keeper.
-        try local.writeOnce(bytes, to: file)
+        try local.writeOnce(bytes, to: rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index))
         if let backupRoot {
             let copy = try rawURL(entry.rawPath, in: backupRoot, scope: entry.scope, index: entry.index)
             try local.writeOnce(bytes, to: copy)
         }
-        let age = PhoneAge(primary: primary, backup: backup, hash: entry.sha256, verified: date(), uptime: uptime())
+        let age = PhoneAge(primary: copies.primary, backup: copies.backup, hash: entry.sha256,
+                           verified: date(), uptime: uptime())
+        let stamp = ageStamp(entry)
         try LocalFiles.directory(stamp.deletingLastPathComponent())
         try DurableReplacement.write(JSONEncoder().encode(age), to: stamp, protection: .completeFileProtection)
-        return false
     }
 
     /// Re-read the deletion prefix and retained margin under the capture writer lock. The callback
@@ -1828,9 +1853,112 @@ extension Archive {
                                   pending: pending, statusCopies: completedSyncStatusCopies ?? [:])
     }
 
+    /// Backlog freeing waits as long as phone-storage freeing: a verified copy must be a day old.
+    private static let backlogMinimumAge = PhoneStoragePolicy().minimumAge
+
+    /// Why a backlog check stopped before the end of its range.
+    @_spi(KeeperStorageFreeing)
+    public enum BacklogHold: Equatable, Sendable {
+        /// The copy is sound, but was verified too recently. `wait` only helps choose when to look again.
+        case tooYoung(UInt32, wait: TimeInterval)
+        /// The only copy is in iCloud Drive.
+        case offloaded(UInt32)
+        /// The copy is missing, unreadable or does not match the ledger.
+        case damaged(UInt32)
+    }
+
+    @_spi(KeeperStorageFreeing)
+    public struct BacklogAgeCheck: Equatable, Sendable {
+        /// The last page of the unbroken run, from the start of the range, whose copies are old enough.
+        public let readyThrough: UInt32?
+        /// The first page that is not ready.
+        public let hold: BacklogHold?
+    }
+
+    /// Finds how far into `range` the plan's copies are old enough, and starts the wait for each copy that has none.
+    /// It plans work only: `authorizeBacklogAck` checks the bytes and the age of every page again. Pass a small range,
+    /// because the archive stays locked throughout and each new wait reads, verifies and syncs its page.
+    @_spi(KeeperStorageFreeing)
+    public func checkBacklogAges(plan: BacklogFreeingPlan, in range: ClosedRange<UInt32>) throws -> BacklogAgeCheck {
+        lock.lock()
+        defer { lock.unlock() }
+        try requireBacklogArchiveHealthy(plan: plan)
+        guard let ledger, ledger.writerID == plan.writerID, ledger.entryCount == plan.entryCount,
+              range.lowerBound >= plan.firstIndex, let last = plan.eligibleUpTo, range.upperBound <= last else {
+            throw StorageFreeingError.changedWindow
+        }
+        var ready: UInt32?
+        var hold: BacklogHold?
+        for index in range {
+            do {
+                guard let entry = plan.entries[index] else { throw StorageFreeingError.missingPage(index) }
+                // Keep going behind a young page. Otherwise, after a restore, copies would age one at a time.
+                if let wait = try backlogWait(entry, ledger: ledger) {
+                    if hold == nil { hold = .tooYoung(index, wait: wait) }
+                } else if hold == nil { ready = index }
+            } catch ArchiveOffloadError.phoneCopyRequired {
+                hold = hold ?? .offloaded(index)
+                break
+            } catch where Self.isDamagedCopy(error) {
+                hold = hold ?? .damaged(index)
+                break
+            }
+        }
+        return BacklogAgeCheck(readyThrough: ready, hold: hold)
+    }
+
+    /// Nil once the copy is old enough. Starts the wait, after verifying the copy, if these files have none.
+    private func backlogWait(_ entry: LedgerEntry, ledger: Ledger) throws -> TimeInterval? {
+        if try offloadedPage(entry) != nil { throw ArchiveOffloadError.phoneCopyRequired(entry.index) }
+        let copies = try phoneCopies(entry)
+        if let age = try backlogAge(entry, copies: copies) {
+            let now = (date: phoneClock.date(), uptime: phoneClock.uptime())
+            if age.isOldEnough(at: now.date, uptime: now.uptime, minimum: Self.backlogMinimumAge) { return nil }
+            return age.remaining(at: now.date, uptime: now.uptime, minimum: Self.backlogMinimumAge)
+        }
+        let bytes = try verifiedBacklogCopy(entry, ledger: ledger).bytes
+        try startAge(entry, copies: copies, bytes: bytes, date: phoneClock.date, uptime: phoneClock.uptime)
+        return Self.backlogMinimumAge
+    }
+
+    /// An unreadable record proves nothing, so it counts as no record and the wait starts again.
+    private func backlogAge(_ entry: LedgerEntry, copies: PhoneCopies) throws -> PhoneAge? {
+        do { return try savedAge(entry, copies: copies) } catch is DecodingError { return nil }
+    }
+
+    /// Re-reads the ledger record and the bytes. A capture-time flag, a lookup file or a cloud receipt alone
+    /// cannot prove this.
+    private func verifiedBacklogCopy(_ entry: LedgerEntry, ledger: Ledger) throws -> (bytes: Data, page: FlashPage) {
+        guard try ledger.entry(entry.scope, entry.index) == entry else {
+            throw StorageFreeingError.missingPage(entry.index)
+        }
+        let bytes = try readVerified(entry, in: root, using: local)
+        let page = FlashPage(storageBuffer: bytes)
+        guard entry.verified, page.index == entry.index, page.session == entry.scope.session,
+              page.classification == entry.classification,
+              page.classification == .audio || page.classification == .unverified else {
+            throw StorageFreeingError.unsafePage(entry.index)
+        }
+        if backupRoot != nil, try !secondCopyVerified(entry, final: true) {
+            throw StorageFreeingError.unsafePage(entry.index)
+        }
+        return (bytes, page)
+    }
+
+    /// Faults of one page's copy. Anything else, such as a locked phone or a full disk, stops the whole check.
+    private static func isDamagedCopy(_ error: Error) -> Bool {
+        switch error {
+        case CoreError.corruptLedger, CoreError.unsafePath, CoreError.conflict: return true
+        case StorageFreeingError.missingPage, StorageFreeingError.unsafePage: return true
+        default:
+            let error = error as NSError
+            return error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT)
+        }
+    }
+
     /// Verifies that every page in `stored.lowerBound...through` has a verified ledger lookup and
-    /// hash-matching local copy on this iPhone while keeping at least the newest 64 stored pages,
-    /// then mints a single-use scoped `AckBoundary.Token` and synchronously submits it under the writer lock.
+    /// hash-matching local copy on this iPhone, a day old by the phone's own clocks, while keeping at least
+    /// the newest 64 stored pages, then mints a single-use scoped `AckBoundary.Token` and synchronously submits it under the writer lock.
     @_spi(KeeperStorageFreeing)
     public func authorizeBacklogAck(status: StorageFreeingStatus, plan: BacklogFreeingPlan,
                                     through: UInt32, keepMargin: UInt32 = 64,
@@ -1861,21 +1989,17 @@ extension Archive {
                   entry.verified, entry.classification != .malformed else {
                 throw StorageFreeingError.missingPage(index)
             }
-            // Re-read the ledger record and bytes under the same lock as submission.
-            // A capture-time flag, a lookup file or a cloud receipt alone cannot prove this.
-            guard try ledger.entry(entry.scope, index) == entry else {
-                throw StorageFreeingError.missingPage(index)
-            }
-            let bytes = try readVerified(entry, in: root, using: local)
-            let page = FlashPage(storageBuffer: bytes)
-            guard page.index == index, page.session == entry.scope.session,
-                  page.classification == entry.classification,
-                  page.classification == .audio || page.classification == .unverified,
-                  !page.frames.isEmpty || (plan.statusCopies[index] == bytes && page.isStrictDeviceStatus) else {
+            // Everything about this copy is proved again under the same lock as submission.
+            if try offloadedPage(entry) != nil { throw ArchiveOffloadError.phoneCopyRequired(index) }
+            let copies = try phoneCopies(entry)
+            let (bytes, page) = try verifiedBacklogCopy(entry, ledger: ledger)
+            guard !page.frames.isEmpty || (plan.statusCopies[index] == bytes && page.isStrictDeviceStatus) else {
                 throw StorageFreeingError.unsafePage(index)
             }
-            if backupRoot != nil, try !secondCopyVerified(entry, final: true) {
-                throw StorageFreeingError.unsafePage(index)
+            // Never starts or renews a wait here. No proof of a full day means no write.
+            guard let age = try backlogAge(entry, copies: copies),
+                  age.isOldEnough(at: phoneClock.date(), uptime: phoneClock.uptime(), minimum: Self.backlogMinimumAge) else {
+                throw StorageFreeingError.noLongerEligible
             }
             return nil
         }
