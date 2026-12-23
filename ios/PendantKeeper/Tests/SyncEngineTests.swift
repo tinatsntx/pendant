@@ -5173,7 +5173,7 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
                 h.clock.date += 400
             }
             if let problem {
-                XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, retrying: true, other: false))
+                XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, other: false))
                 h.radio.onConnection?(UUID(), .pairingFailed(problem))
             }
             h.radio.onConnection?(device, .returned)
@@ -5244,6 +5244,7 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
                             if point == .statusReply { drop(h, problem) } else {
                                 h.radio.send(.payload(status(oldest: 1030, newest: 1100, request: h.radio.lastRequest,
                                                              free: 930, total: 1000, session: 53)))
+                                for _ in 0..<50 { await Task.yield() }
                                 XCTAssertNil(h.engine.pairingTrouble, "the storage check's reply is an answer")
                             }
                         }
@@ -5288,52 +5289,62 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
     /// Review finding (PR #105): iPhone Settings can list two entries the owner can't tell apart, so forgetting must
     /// depend on being sure, in the step itself.
     func testForgettingAPendantDependsOnBeingSureWhichOneItIs() async throws {
-        for retrying in [true, false] {
-            let help = KeeperPairingHelp(.removedByPendant, retrying: retrying, other: false)
-            let step = try XCTUnwrap(help.steps.first)
-            let condition = try XCTUnwrap(step.range(of: "Only if you’re sure which entry is this Pendant"), step)
-            let action = try XCTUnwrap(step.range(of: "Forget This Device"), step)
-            XCTAssertLessThan(condition.lowerBound, action.lowerBound, "the condition comes first")
-            XCTAssertTrue(step.contains("If more than one entry could be it, or you aren’t sure, don’t forget any."), step)
-            XCTAssertTrue(step.contains("Send a diagnostic report"), step)
-            XCTAssertEqual(help.steps.filter { $0.localizedCaseInsensitiveContains("forget") }, [step], "no other step says to forget")
-            XCTAssertTrue(help.steps[2].contains("If a pairing request appears, accept it."))
-        }
+        let help = KeeperPairingHelp(.removedByPendant, other: false)
+        let step = try XCTUnwrap(help.steps.first)
+        let condition = try XCTUnwrap(step.range(of: "Only if you’re sure which entry is this Pendant"), step)
+        let action = try XCTUnwrap(step.range(of: "Forget This Device"), step)
+        XCTAssertLessThan(condition.lowerBound, action.lowerBound, "the condition comes first")
+        XCTAssertTrue(step.contains("If more than one entry could be it, or you aren’t sure, don’t forget any."), step)
+        XCTAssertTrue(step.contains("Send a diagnostic report"), step)
+        XCTAssertEqual(help.steps.filter { $0.localizedCaseInsensitiveContains("forget") }, [step], "no other step says to forget")
+        XCTAssertTrue(help.steps[2].contains("If a pairing request appears, accept it."))
     }
 
     func testEveryOtherVersionNeverSuggestsForgetting() async {
         for problem in KeeperPairingProblem.allCases {
-            for retrying in [true, false] {
-                for other in [true, false] {
-                    let help = KeeperPairingHelp(problem, retrying: retrying, other: other)
-                    let notice = KeeperPairingHelp.notice(retrying: retrying, other: other)
-                    let text = ([help.title, help.explanation, help.warning, notice] + help.steps).joined(separator: "\n")
-                    if problem != .removedByPendant || other {
-                        XCTAssertFalse(help.steps.contains { $0.localizedCaseInsensitiveContains("forget") }, text)
-                        XCTAssertTrue(help.steps[0].contains("closer"), text)
-                        XCTAssertTrue(help.steps[2].contains("Restart this iPhone"), text)
-                    }
-                    XCTAssertTrue(help.warning.contains("Don’t factory-reset \(other ? "either" : "the") Pendant. That may erase recordings"), text)
-                    XCTAssertTrue(help.warning.contains("Don’t delete Keeper."), text)
-                    XCTAssertTrue(text.contains("tap Sync now"), text)
-                    XCTAssertTrue(text.contains("Turn Bluetooth off, then on."), text)
-                    XCTAssertEqual(help.steps.last, KeeperPairingHelp.report)
-                    XCTAssertEqual(help.explanation.contains("Keeper will keep trying."), retrying, text)
-                    XCTAssertEqual(help.explanation.contains("Tap Sync now to try again."), !retrying, text)
-                    XCTAssertEqual(notice.contains("Keeper will keep trying."), retrying, text)
-                    XCTAssertEqual(notice.contains("with a different Pendant"), other, text)
-                    if other {
-                        XCTAssertFalse(text.localizedCaseInsensitiveContains("your Pendant"), text)
-                        XCTAssertTrue(help.explanation.hasPrefix("This is a Pendant you used earlier, not the one selected now."), text)
-                        XCTAssertTrue(help.warning.contains("Don’t forget any Pendant in iPhone Settings if you can’t tell which one it is."), text)
-                    }
-                    for word in ["unpair", "USB", "CBError", "CBATT", "stopped", "less often", "6 hours", "refused the connection"] {
-                        XCTAssertFalse(text.contains(word), "\(word): \(text)")
-                    }
+            for other in [true, false] {
+                let help = KeeperPairingHelp(problem, other: other)
+                let text = ([help.title, help.explanation, help.warning, KeeperPairingHelp.notice(other: other)] + help.steps)
+                    .joined(separator: "\n")
+                if problem != .removedByPendant || other {
+                    XCTAssertFalse(help.steps.contains { $0.localizedCaseInsensitiveContains("forget") }, text)
+                    XCTAssertTrue(help.steps[0].contains("closer"), text)
+                    XCTAssertTrue(help.steps[2].contains("Restart this iPhone"), text)
+                }
+                XCTAssertTrue(help.warning.contains("Don’t factory-reset \(other ? "either" : "the") Pendant. That may erase recordings"), text)
+                XCTAssertTrue(help.warning.contains("Don’t delete Keeper."), text)
+                XCTAssertTrue(text.contains("tap Sync now"), text)
+                XCTAssertTrue(text.contains("Turn Bluetooth off, then on."), text)
+                XCTAssertEqual(help.steps.last, KeeperPairingHelp.report)
+                if other {
+                    XCTAssertFalse(text.localizedCaseInsensitiveContains("your Pendant"), text)
+                    XCTAssertTrue(help.explanation.hasPrefix("This is a Pendant you used earlier, not the one selected now."), text)
+                    XCTAssertTrue(help.warning.contains("Don’t forget any Pendant in iPhone Settings if you can’t tell which one it is."), text)
+                }
+                for word in ["unpair", "USB", "CBError", "CBATT", "stopped", "less often", "6 hours", "refused the connection"] {
+                    XCTAssertFalse(text.contains(word), "\(word): \(text)")
                 }
             }
         }
-        XCTAssertTrue(KeeperPairingHelp(.tooManyDevices, retrying: true, other: false).title.contains("Too many"))
+        XCTAssertTrue(KeeperPairingHelp(.tooManyDevices, other: false).title.contains("Too many"))
+    }
+
+    /// Review finding (PR #105): the help said Keeper would keep trying when nothing would.
+    func testTheHelpPromisesNothingAboutTryingAgain() async {
+        for problem in KeeperPairingProblem.allCases {
+            for other in [true, false] {
+                let help = KeeperPairingHelp(problem, other: other)
+                XCTAssertTrue(help.explanation.hasSuffix(". If this continues, try these steps."), help.explanation)
+                let text = ([help.title, help.explanation, help.warning, KeeperPairingHelp.notice(other: other)] + help.steps)
+                    .joined(separator: "\n")
+                for promise in ["Keeper will", "keep trying", "try again", "retry", "automatically"] {
+                    XCTAssertFalse(text.localizedCaseInsensitiveContains(promise), "\(promise): \(text)")
+                }
+            }
+        }
+        XCTAssertEqual(KeeperPairingHelp.notice(other: false), "Bluetooth pairing problem. Open Pendant › Sync for steps.")
+        XCTAssertEqual(KeeperPairingHelp.notice(other: true),
+                       "Bluetooth pairing problem with a different Pendant. Open Pendant › Sync for steps.")
     }
 
     func testEveryPathShowsTheHelpTheTodayLineAndTheReportLine() async throws {
@@ -5344,11 +5355,8 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
                 defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
                 XCTAssertTrue(KeeperDiagnosticReport.build(engine: h.engine).contains("Bluetooth pairing problem: none"))
                 failAutomatic(h, problem, on: path)
-                // As on `main`, a download with no saved page, or one the owner stopped, waits for the owner.
-                let retrying = h.engine.automaticExpectation != "After recovery"
-                XCTAssertEqual(retrying, ![.clockWrite, .startWrite, .stopWrite].contains(path), label)
-                XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, retrying: retrying, other: false), label)
-                XCTAssertEqual(h.engine.syncInterruptionNotice, KeeperPairingHelp.notice(retrying: retrying, other: false), label)
+                XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, other: false), label)
+                XCTAssertEqual(h.engine.syncInterruptionNotice, KeeperPairingHelp.notice(other: false), label)
                 let lines = KeeperDiagnosticReport.build(engine: h.engine).split(separator: "\n").filter { $0.contains("pairing problem") }
                 XCTAssertEqual(lines.count, 1, label)
                 XCTAssertTrue(lines[0].contains("Error \(code) ") && lines[0].contains("firstSeen=") && lines[0].contains("lastSeen="), label)
@@ -5356,23 +5364,85 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    func testTheWordingFollowsWhetherKeeperRetries() async throws {
+    func testTheHelpHidesWhileKeeperTriesAndTheLatestErrorDecides() async throws {
         let h = try qualified()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         failAutomatic(h, .removedByPendant)
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, retrying: true, other: false))
-        let retry = try XCTUnwrap(h.scheduler.live)
-        h.clock.date += retry.seconds
-        h.scheduler.fire()
-        XCTAssertEqual(h.engine.phase, .finding, "it does keep trying")
-        XCTAssertNil(h.engine.pairingHelp, "hidden while trying")
-        refuseWhileFinding(h, .removedByPendant)
-        h.engine.setAutomaticEnabled(false)
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, retrying: false, other: false))
-        XCTAssertNil(h.scheduler.live, "and nothing tries again while automatic sync is off")
+        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, other: false))
         XCTAssertEqual(h.engine.syncNow(), .running)
+        XCTAssertNil(h.engine.pairingHelp, "hidden while trying")
         refuseWhileFinding(h, .notEncrypted)
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.notEncrypted, retrying: false, other: false), "the latest error decides")
+        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.notEncrypted, other: false))
+    }
+
+    /// Review finding (PR #105): with the archive stopped, the pairing help replaced the message that mattered.
+    /// Each archive is broken before a relaunch whose STOP then meets a pairing error.
+    func testArchiveProblemsComeBeforeThePairingHelp() async throws {
+        struct Case { let name: String; let fault: String?; let blocker: String?; let recovers: Bool }
+        for c in [Case(name: "full", fault: "diskFull", blocker: nil, recovers: true),
+                  Case(name: "I/O fault", fault: "io", blocker: nil, recovers: true),
+                  Case(name: "can't open", fault: nil, blocker: "unverified", recovers: true),
+                  Case(name: "integrity", fault: "integrity", blocker: nil, recovers: false),
+                  Case(name: "earlier writer", fault: "legacyWriter", blocker: nil, recovers: false),
+                  Case(name: "conflicting replay", fault: "conflictingReplay", blocker: nil, recovers: false)] {
+            func run(_ problem: KeeperPairingProblem?) throws -> [String] {
+                let services = AutomationSpy()
+                let seed = try qualified(services)
+                defer { try? FileManager.default.removeItem(at: seed.root) }
+                failAutomatic(seed, nil, on: .transferDrop)
+                XCTAssertTrue(seed.engine.recoveryNeeded)
+                seed.close()
+                if let fault = c.fault { try Data(fault.utf8).write(to: seed.archiveRoot.appending(path: ".fault")) }
+                let blocker = c.blocker.map { seed.archiveRoot.appending(path: $0) }
+                if let blocker {
+                    try? FileManager.default.removeItem(at: blocker)
+                    try Data([0]).write(to: blocker)
+                }
+                let h = try Harness(root: seed.root, services: services, cold: true)
+                defer { h.close() }
+                h.engine.launch()
+                refuseWhileFinding(h, problem)
+                XCTAssertFalse(h.engine.archiveReady, c.name)
+                XCTAssertEqual(h.engine.archiveStoppedForProtection, !c.recovers, c.name)
+                XCTAssertNil(h.engine.pairingHelp, c.name)
+                let shown = [h.engine.syncInterruptionNotice ?? "-", h.engine.syncStatusMessage, h.engine.archiveSetupMessage ?? "-",
+                             h.engine.archiveRetryLabel ?? "-"]
+                if let problem {
+                    XCTAssertEqual(h.engine.pairingTrouble?.problem, problem, "\(c.name): kept")
+                    XCTAssertTrue(KeeperDiagnosticReport.build(engine: h.engine).contains("Bluetooth pairing problem: \(problem.code)"), c.name)
+                }
+                if c.recovers {
+                    if let blocker { try FileManager.default.removeItem(at: blocker) }
+                    h.engine.retryArchivePreparation()
+                    refuseWhileFinding(h, problem)
+                    XCTAssertTrue(h.engine.archiveReady, c.name)
+                    XCTAssertEqual(h.engine.pairingHelp, problem.map { KeeperPairingHelp($0, other: false) }, "\(c.name): shows after recovery")
+                    if problem != nil { XCTAssertEqual(h.engine.syncInterruptionNotice, KeeperPairingHelp.notice(other: false), c.name) }
+                }
+                return shown
+            }
+            XCTAssertEqual(try run(.removedByPendant), try run(nil), "\(c.name): the messages without a pairing problem")
+        }
+    }
+
+    func testAJournalProblemComesBeforeThePairingHelp() async throws {
+        let h = try qualified()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        failAutomatic(h, .removedByPendant)
+        // Something that can't be read, unlike a damaged journal, which Keeper replaces.
+        let journal = try Data(contentsOf: h.engine.journalURL)
+        try FileManager.default.removeItem(at: h.engine.journalURL)
+        try FileManager.default.createDirectory(at: h.engine.journalURL, withIntermediateDirectories: false)
+        h.engine.reloadJournal()
+        XCTAssertNotNil(h.engine.journalProblem)
+        XCTAssertNil(h.engine.pairingHelp)
+        XCTAssertEqual(h.engine.syncInterruptionNotice, "Sync paused. Open Pendant › Sync for details.")
+        XCTAssertTrue(KeeperDiagnosticReport.build(engine: h.engine).contains("Bluetooth pairing problem: CBError 14"))
+        try FileManager.default.removeItem(at: h.engine.journalURL)
+        try journal.write(to: h.engine.journalURL)
+        h.engine.reloadJournal()
+        XCTAssertNil(h.engine.journalProblem)
+        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, other: false))
     }
 
     func testARelaunchForgetsTheProblemUntilItIsReportedAgain() async throws {
@@ -5414,7 +5484,7 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         h.radio.send(.found(device, "Synthetic"))
         h.engine.choose(device)
         h.radio.send(.unreachable("The Pendant didn’t answer the connection request."))
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, retrying: true, other: false))
+        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, other: false))
     }
 
     /// An interrupted batch can belong to a recorder other than the selected Pendant. The next connection goes to it.
@@ -5423,7 +5493,7 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         failAutomatic(h, .removedByPendant, on: .transferDrop)
         XCTAssertTrue(h.engine.recoveryNeeded)
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, retrying: true, other: false))
+        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, other: false))
         try h.store.remember(.init(id: UUID(), name: "Selected"))
         h.engine.reloadJournal()
         let help = try XCTUnwrap(h.engine.pairingHelp)
@@ -5502,9 +5572,9 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(h.engine.recoveryNeeded)
     }
 
-    func testOnlyAnAcceptedStorageReplyClearsTheProblem() async throws {
+    /// A manual storage check that has asked for its first status after an attempt met a pairing error.
+    private func backlogCheckAfterAnError() async throws -> Harness {
         let h = try Harness(services: AutomationSpy())
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         h.engine.setStorageForeground(true)
         let library = try XCTUnwrap(h.engine.library)
         for i in UInt32(1000)...1099 { _ = try library.ingest(page(i), device: device) }
@@ -5519,17 +5589,196 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         h.radio.send(.found(device, "Synthetic"))
         h.radio.ready()
         await waitForStatusRequest(h, after: 0)
-        let request = h.radio.lastRequest
+        return h
+    }
+
+    /// Core Bluetooth can deliver the reply before or after the callback for the request's own write.
+    private func answer(_ h: Harness, _ payload: Data, request: UInt32, replyFirst: Bool) {
+        if replyFirst { h.radio.send(.payload(payload)) }
         h.radio.send(.statusWritten(request))
-        h.radio.send(.payload(status(oldest: 5000, newest: 5001, request: request &+ 40)))
-        XCTAssertNotNil(h.engine.pairingTrouble)
-        h.radio.send(.payload(status(oldest: 5000, newest: 5001, request: request)))
-        XCTAssertNil(h.engine.pairingTrouble)
+        if !replyFirst { h.radio.send(.payload(payload)) }
+    }
+
+    private func settle() async { for _ in 0..<200 { await Task.yield() } }
+
+    /// Review finding (PR #105): a reply that came before `.statusWritten` was accepted but left the help up.
+    func testAnAcceptedStorageStatusClearsTheProblemInEitherOrder() async throws {
+        for replyFirst in [false, true] {
+            let h = try await backlogCheckAfterAnError()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            let request = h.radio.lastRequest
+            h.radio.send(.payload(status(oldest: 5000, newest: 5001, request: request &+ 40)))
+            await settle()
+            XCTAssertNotNil(h.engine.pairingTrouble, "another request's reply")
+            answer(h, status(oldest: 5000, newest: 5001, request: request), request: request, replyFirst: replyFirst)
+            await settle()
+            XCTAssertNil(h.engine.pairingTrouble, "reply first \(replyFirst)")
+            XCTAssertTrue(h.engine.storageFreeingNotice?.contains("only has 2 stored pages") == true, h.engine.storageFreeingNotice ?? "-")
+        }
+    }
+
+    func testARejectedOrOutlivedStorageStatusDoesNotClearTheProblem() async throws {
+        for replyFirst in [false, true] {
+            for (label, mode, free) in [("downloads on", UInt64(1), UInt64?.none), ("contradictory", 0, 10)] {
+                let h = try await backlogCheckAfterAnError()
+                defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+                let request = h.radio.lastRequest
+                answer(h, status(oldest: 5000, newest: 5001, request: request, mode: mode, free: free), request: request, replyFirst: replyFirst)
+                await settle()
+                XCTAssertNotNil(h.engine.pairingTrouble, "\(label), reply first \(replyFirst)")
+            }
+            // Accepted, but the connection meets a new error before the storage check resumes.
+            let h = try await backlogCheckAfterAnError()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            let request = h.radio.lastRequest
+            answer(h, status(oldest: 5000, newest: 5001, request: request), request: request, replyFirst: replyFirst)
+            drop(h, .notEncrypted)
+            await settle()
+            XCTAssertEqual(h.engine.pairingTrouble?.problem, .notEncrypted, "reply first \(replyFirst)")
+        }
+    }
+
+    /// The check of a pending storage-free request, whichever way it settles.
+    func testAnAcceptedStatusForAPendingRequestClearsTheProblemInEitherOrder() async throws {
+        for replyFirst in [false, true] {
+            // Trial: pages freed (it goes on to a follow-up batch) or not freed. Automatic: freed as asked.
+            for (label, trial, settledOldest) in [("trial freed", true, UInt32(33)), ("trial not freed", true, 1), ("automatic freed", false, 37)] {
+                let f = try StorageSyncFixture(services: AutomationSpy())
+                let h = f.h
+                defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+                if trial { try await f.initialSync() } else {
+                    try await f.passFirstTrial()
+                    h.engine.setAutomaticStorageFreeing(true)
+                    h.engine.setAutomaticEnabled(true)
+                    if h.engine.phase != .idle { h.engine.cancel() }
+                    try await f.until("idle") { h.engine.phase == .idle }
+                    h.clock.date += 601
+                }
+                let oldest: UInt32 = trial ? 1 : 33
+                let pre = try await f.reachPrewrite(oldest: oldest, trial: trial)
+                h.radio.send(.statusWritten(pre))
+                f.reply(oldest: oldest)
+                try await f.until("pending request") { h.engine.storagePending }
+                drop(h, .removedByPendant)
+                try await f.until("storage job relinquished the connection") { h.engine.canSync || h.engine.phase == .finding }
+                if h.engine.phase == .finding { h.engine.cancel() }
+                XCTAssertTrue(h.engine.storagePending, label)
+                XCTAssertNotNil(h.engine.pairingTrouble, label)
+                h.engine.syncNow()
+                let count = h.radio.commands.count
+                f.connect()
+                let request = try await f.waitForGET(after: count)
+                XCTAssertNotNil(h.engine.pairingTrouble, "\(label): a new connection alone proves nothing")
+                let reply = status(oldest: settledOldest, newest: f.high, request: request,
+                                   free: 1024 - UInt64(f.high - settledOldest + 1), total: 1024)
+                answer(h, reply, request: request, replyFirst: replyFirst)
+                try await f.until("\(label), reply first \(replyFirst)") { h.engine.pairingTrouble == nil }
+                try await f.until("settled") { h.engine.phase == .idle || h.engine.phase == .receiving }
+                XCTAssertEqual(h.engine.phase == .receiving, label == "trial freed", label)
+            }
+        }
+    }
+
+    func testARejectedStatusForAPendingRequestDoesNotClearTheProblem() async throws {
+        for replyFirst in [false, true] {
+            let f = try StorageSyncFixture(services: AutomationSpy())
+            let h = f.h
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            try await f.initialSync()
+            let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+            h.radio.send(.statusWritten(pre))
+            f.reply(oldest: 1)
+            try await f.until("pending request") { h.engine.storagePending }
+            drop(h, .removedByPendant)
+            try await f.until("storage job relinquished the connection") { h.engine.canSync || h.engine.phase == .finding }
+            if h.engine.phase == .finding { h.engine.cancel() }
+            h.engine.syncNow()
+            let count = h.radio.commands.count
+            f.connect()
+            let request = try await f.waitForGET(after: count)
+            answer(h, status(oldest: 33, newest: f.high, request: request, mode: 1, free: 956, total: 1024), request: request, replyFirst: replyFirst)
+            try await f.until("rejected") { h.engine.phase == .idle }
+            await settle()
+            XCTAssertNotNil(h.engine.pairingTrouble, "reply first \(replyFirst)")
+        }
+    }
+
+    /// Review finding (PR #105): the help cleared before the status was checked for a contradiction.
+    func testAContradictoryStatusDoesNotClearTheProblem() async throws {
+        for manual in [false, true] {
+            let h = try qualified()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            failAutomatic(h, .removedByPendant)
+            if manual { h.engine.syncNow() } else {
+                h.clock.date += 7200
+                h.engine.wakeAutomatic(.foreground)
+            }
+            h.radio.send(.found(device, "Synthetic"))
+            h.radio.ready()
+            h.radio.send(.payload(status(oldest: 100, newest: 98, request: h.radio.lastRequest, free: 98, total: 100)))
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertTrue(h.engine.message.contains("don't agree"), h.engine.message)
+            XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, other: false), "manual \(manual)")
+        }
+    }
+
+    /// Each way a sync can finish on its first accepted status, without a download.
+    func testEveryEarlyFinishWithAnAcceptedStatusClearsTheProblem() async throws {
+        // No stored pages.
+        var h = try qualified()
+        failAutomatic(h, .removedByPendant)
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 100, newest: 98, request: h.radio.lastRequest, free: 100, total: 100)))
+        XCTAssertTrue(h.engine.message.contains("no stored pages"), h.engine.message)
+        XCTAssertNil(h.engine.pairingTrouble, "no stored pages")
+        h.close()
+        try? FileManager.default.removeItem(at: h.root)
+
+        // Verified in the last ten minutes, then covered by a download in the last hour.
+        for (label, delay, expected) in [("recently verified", TimeInterval(60), "range is unchanged"), ("up to date", 1200, "Up to date.")] {
+            h = try Harness(services: AutomationSpy())
+            h.engine.launch()
+            let window = { status(oldest: 1, newest: 6, request: h.radio.lastRequest) }
+            startSync(h, oldest: 1, newest: 6)
+            deliver(h, Array(1...6))
+            h.radio.send(.wrote(.stopBatch))
+            h.radio.send(.payload(window()))
+            XCTAssertEqual(h.engine.lastOutcome?.result, .complete, label)
+            h.clock.date += delay
+            h.radio.onConnection?(device, .pairingFailed(.removedByPendant))
+            XCTAssertNotNil(h.engine.pairingTrouble, label)
+            h.radio.onConnection?(device, .returned)
+            h.radio.send(.found(device, "Synthetic"))
+            h.radio.ready()
+            h.radio.send(.payload(window()))
+            XCTAssertTrue(h.engine.message.contains(expected), "\(label): \(h.engine.message)")
+            XCTAssertNil(h.engine.pairingTrouble, label)
+            h.close()
+            try? FileManager.default.removeItem(at: h.root)
+        }
+
+        // Verified recently, with archived pages to free on the same connection.
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        try await f.initialSync()
+        f.h.engine.setAutoFreeAfterSync(true)
+        f.h.clock.date -= 86_401 - 60
+        f.h.radio.onConnection?(device, .pairingFailed(.removedByPendant))
+        f.h.radio.onConnection?(device, .returned)
+        f.connect()
+        XCTAssertNotNil(f.h.engine.pairingTrouble)
+        f.reply(oldest: 1)
+        XCTAssertTrue(f.h.engine.isFreeingBacklog)
+        XCTAssertNil(f.h.engine.pairingTrouble, "backlog freeing")
+        f.h.engine.cancel()
+        try await f.until("backlog exit") { f.h.engine.phase == .idle }
     }
 
     /// A download that is running although an earlier write on this connection met a pairing error.
-    private func receivingAfterAnError(_ work: any ArchiveWork = ImmediateWork()) throws -> Harness {
-        let h = try Harness(work: work, services: AutomationSpy())
+    private func receivingAfterAnError() throws -> Harness {
+        let h = try Harness(services: AutomationSpy())
         h.engine.launch()
         h.radio.clockResponse = .held
         h.engine.syncNow()
@@ -5545,66 +5794,31 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         return h
     }
 
-    /// Review finding (PR #105): one saved page cleared the help even if the rest of its notification failed.
-    func testOnlyACleanNotificationClearsTheProblem() async throws {
+    /// Review finding (PR #105): pages cleared the help even if damaged, or if the phone's clock had moved. They only
+    /// arrive after an accepted status on the same connection, so they no longer count at all.
+    func testPagesNeverClearTheProblem() async throws {
         var truncated = notification([page(3)])
         truncated.append(contentsOf: [0x12, 0x7f])
-        for (label, bytes) in [("then an unverified page", notification([page(3), Data([0xff, 0xff])])),
-                               ("then a conflicting page", notification([page(3), page(3, stamp: 1_767_000_000_000)])),
+        for (label, bytes) in [("new", notification([page(3)])), ("outside the window", notification([page(50)])),
+                               ("then an unverified page", notification([page(3), Data([0xff, 0xff])])),
                                ("then a cut-off page", truncated)] {
             let h = try receivingAfterAnError()
             defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            h.radio.send(.payload(bytes))
-            XCTAssertEqual(h.engine.progress?.received, 1, "one page was saved, \(label)")
-            XCTAssertNotNil(h.engine.pairingTrouble, "one saved page, \(label)")
+            for turn in ["first", "again"] {
+                h.radio.send(.payload(bytes))
+                XCTAssertNotNil(h.engine.pairingTrouble, "\(label), \(turn)")
+                h.clock.date += 1
+            }
         }
-        // Clean ones do, including a page that was already saved and one outside the window.
-        for (label, index) in [("new", UInt32(3)), ("outside the window", 50)] {
-            let h = try receivingAfterAnError()
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            deliver(h, [index])
-            XCTAssertNil(h.engine.pairingTrouble, label)
-            report(.removedByPendant, h)
-            XCTAssertNotNil(h.engine.pairingTrouble, label)
-            h.clock.date += 1
-            deliver(h, [index])
-            XCTAssertNil(h.engine.pairingTrouble, "\(label), again")
-        }
-    }
-
-    func testAPageFromBeforeTheLatestErrorDoesNotClearIt() async throws {
-        for late in [false, true] {
-            let work = BufferedWork()
-            let h = try receivingAfterAnError(work)
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            work.hold = true
-            deliver(h, [1, 2])
-            XCTAssertNotNil(h.engine.pairingTrouble, "the archive has not accepted the page yet")
-            h.clock.date += 1
-            if late { report(.removedByPendant, h) }
-            work.drain()
-            XCTAssertEqual(h.engine.progress?.received, 2)
-            XCTAssertEqual(h.engine.pairingTrouble != nil, late)
-            h.clock.date += 1
-            deliver(h, [3])
-            XCTAssertNil(h.engine.pairingTrouble)
-        }
-        // A page held until START is confirmed keeps the time it arrived.
-        let h = try qualified()
+        // The confirmed STOP after them does.
+        let h = try receivingAfterAnError()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        h.radio.startResponse = .held
-        h.engine.syncNow()
-        h.radio.send(.found(device, "Synthetic"))
-        h.radio.ready()
-        accept(h)
-        XCTAssertEqual(h.radio.commands.last, .startBatch)
-        deliver(h, [2])
-        h.clock.date += 1
-        report(.removedByPendant, h)
-        h.clock.date += 1
-        h.radio.respondToStart(.success)
-        XCTAssertEqual(h.engine.progress?.received, 1, "the held page was saved")
+        deliver(h, Array(1...6))
+        XCTAssertEqual(h.engine.phase, .stopping)
         XCTAssertNotNil(h.engine.pairingTrouble)
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertNil(h.engine.pairingTrouble)
     }
 }
 

@@ -136,8 +136,8 @@ enum KeeperPairingProblem: CaseIterable {
     }
 }
 
-/// One recorder's pairing problem, from its first report until Keeper accepts an answer from that recorder.
-/// Display only, and kept in memory only: Keeper keeps trying, so one that still exists is reported again.
+/// One recorder's pairing problem, from its first report until Keeper accepts a status from that recorder.
+/// Display only, and kept in memory only: an attempt that still meets it reports it again.
 struct KeeperPairingTrouble {
     let problem: KeeperPairingProblem
     let firstSeen: Date
@@ -154,16 +154,15 @@ struct KeeperPairingHelp: Equatable {
 
     static let report = "If it still doesn’t connect, send a diagnostic report from Pendant › Archive › Diagnostics."
 
-    /// One line on Today. The parameters are those of `init`.
-    static func notice(retrying: Bool, other: Bool) -> String {
-        "Bluetooth pairing problem\(other ? " with a different Pendant" : ""). "
-            + (retrying ? "Keeper will keep trying. " : "") + "Open Pendant › Sync for steps."
+    /// One line on Today. `other` is that of `init`.
+    static func notice(other: Bool) -> String {
+        "Bluetooth pairing problem\(other ? " with a different Pendant" : ""). Open Pendant › Sync for steps."
     }
 
-    /// `retrying`: automatic sync will try again without the owner.
+    /// Says nothing about when Keeper tries again, which depends on more than the pairing problem.
     /// `other`: the problem is with a recorder that isn't the selected Pendant. Keeper keeps only the selected one's
     /// name, so the owner can't be told which Bluetooth entry it is, and must not be sent to forget one.
-    init(_ problem: KeeperPairingProblem, retrying: Bool, other: Bool) {
+    init(_ problem: KeeperPairingProblem, other: Bool) {
         let subject = other ? "A different Pendant" : "Your Pendant"
         let its = other ? "that Pendant" : "your Pendant"
         let reason: String
@@ -188,8 +187,7 @@ struct KeeperPairingHelp: Equatable {
             reason = "It said the Bluetooth connection isn’t encrypted."
         }
         explanation = (other ? "This is a Pendant you used earlier, not the one selected now. Keeper still has unfinished work with it. " : "")
-            + reason + (retrying ? " Keeper will keep trying." : " Tap Sync now to try again.")
-            + " If this continues, try these steps."
+            + reason + " If this continues, try these steps."
         let doNotDelete = " That may erase recordings that haven’t been copied yet. Don’t delete Keeper."
         if problem == .removedByPendant, !other {
             // The condition is part of the step: forgetting the wrong entry could cost a Pendant that works.

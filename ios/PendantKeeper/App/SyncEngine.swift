@@ -438,8 +438,6 @@ final class SyncEngine {
     private var linked = false
     /// Unresolved pairing problems, by recorder. Display only: nothing decides when to connect, wait or retry from these.
     private var pairingTroubles: [UUID: KeeperPairingTrouble] = [:]
-    /// The latest status request written on this connection, so a storage check's reply can clear a problem.
-    private var writtenStatusRequest: UInt32?
     private var requestedCharging = false
     private var autoTimer: (any SyncTimer)?
     private var lastCancellation: Date?
@@ -682,9 +680,7 @@ final class SyncEngine {
             if interruptedSyncMessage != nil { return "Download interrupted. Reconnecting to your Pendant…" }
             return nil
         }
-        if journalProblem == nil, !diskFull, !ioFaulted, pairingTrouble != nil {
-            return KeeperPairingHelp.notice(retrying: retriesAutomatically, other: nextRecorder != pendant?.id)
-        }
+        if pairingTrouble != nil, !archiveComesFirst { return KeeperPairingHelp.notice(other: nextRecorder != pendant?.id) }
         if journalProblem != nil || diskFull || ioFaulted || (recoveryNeeded && !waitingForReturn) {
             return "Sync paused. Open Pendant › Sync for details."
         }
@@ -699,8 +695,14 @@ final class SyncEngine {
 
     /// Steps for a pairing problem, shown between attempts until the Pendant answers.
     var pairingHelp: KeeperPairingHelp? {
-        guard phase == .idle, let pairingTrouble else { return nil }
-        return KeeperPairingHelp(pairingTrouble.problem, retrying: retriesAutomatically, other: nextRecorder != pendant?.id)
+        guard phase == .idle, !archiveComesFirst, let pairingTrouble else { return nil }
+        return KeeperPairingHelp(pairingTrouble.problem, other: nextRecorder != pendant?.id)
+    }
+
+    /// Nothing can sync until the journal or archive is usable, so their own messages show instead of the pairing help.
+    /// The pairing problem is kept, and its help shows once they are.
+    private var archiveComesFirst: Bool {
+        journalProblem != nil || archiveStoppedForProtection || archiveRetryLabel != nil || (protectedDataAvailable && !archiveReady)
     }
 
     var pairingTrouble: KeeperPairingTrouble? { nextRecorder.flatMap { pairingTroubles[$0] } }
@@ -713,22 +715,22 @@ final class SyncEngine {
         return pendant?.id
     }
 
-    private var retriesAutomatically: Bool {
-        automation?.state.enabled == true && journalProblem == nil && !diskFull && !ioFaulted && (!recoveryNeeded || waitingForReturn)
-    }
-
     private func notePairing(_ problem: KeeperPairingProblem, on recorder: UUID?) {
         guard let recorder else { return }
         let known = pairingTroubles[recorder].flatMap { $0.problem == problem ? $0 : nil }
         pairingTroubles[recorder] = KeeperPairingTrouble(problem: problem, firstSeen: known?.firstSeen ?? now(), lastSeen: now())
     }
 
-    /// Keeper accepted a reply or page, so it got past pairing. Discovery and notifications can succeed first and the
-    /// first write still be refused. A page reaches here late, so its arrival must be after the latest error.
-    private func pairingAnswered(receivedAt: Date? = nil) {
-        guard let target, let trouble = pairingTroubles[target] else { return }
-        if let receivedAt, receivedAt <= trouble.lastSeen { return }
-        pairingTroubles[target] = nil
+    /// Keeper accepted a status, so it got past pairing. Discovery and notifications can succeed first and the first
+    /// write still be refused.
+    private func pairingAnswered() {
+        if let target { pairingTroubles[target] = nil }
+    }
+
+    /// The same for a status a storage check accepted. Its job can resume after the connection has ended or changed.
+    private func pairingAnswered(on link: KeeperFreeingConnection) {
+        guard reserved === link, link.generation == connection, link.scope.device == target?.uuidString else { return }
+        pairingAnswered()
     }
 
     var todayTransferStatus: String? {
@@ -2509,6 +2511,7 @@ final class SyncEngine {
             do {
                 try self.checkBacklogReservation(link)
                 var currentStatus = try await link.readStatus()
+                self.pairingAnswered(on: link)
                 try self.checkBacklogReservation(link)
                 self.automation?.observeStorage(freePages: currentStatus.state.freePages, totalPages: currentStatus.state.totalPages, at: self.now())
 
@@ -2602,6 +2605,7 @@ final class SyncEngine {
                     try self.checkBacklogReservation(link)
                     if currentStatus.isOlderThan(.seconds(2)) {
                         currentStatus = try await link.readStatus()
+                        self.pairingAnswered(on: link)
                         try self.checkBacklogReservation(link)
                         guard currentStatus.storedRange.map({ $0.lowerBound <= eligibleUpTo }) == true else { break }
                     }
@@ -2630,12 +2634,14 @@ final class SyncEngine {
                     }
 
                     var after = try await link.readStatus()
+                    self.pairingAnswered(on: link)
                     var polls = 0
                     while after.state.oldest == beforeOldest && polls < 3 {
                         try self.checkBacklogReservation(link)
                         try await self.pauseScheduler(seconds: 0.5)
                         try self.checkBacklogReservation(link)
                         after = try await link.readStatus()
+                        self.pairingAnswered(on: link)
                         polls += 1
                     }
                     try self.checkBacklogReservation(link)
@@ -3102,7 +3108,6 @@ final class SyncEngine {
         cancelClockCheck()
         let generation = UUID()
         connection = generation
-        writtenStatusRequest = nil
         radioClosed = false
         radio.event = { [weak self] event in
             guard let self, self.connection == generation else { return }
@@ -3289,11 +3294,20 @@ final class SyncEngine {
                     }
                     let link = reserve(scope)
                     runFreeing(link) {
-                        try await freeing.reconcile(on: link, confirm: {
-                            try self.requireResolvedFragments(at: "the pending write's settlement")
-                        }, observe: { after in
-                            try await self.observeFollowingBatch(after, on: link)
-                        })
+                        do {
+                            try await freeing.reconcile(on: link, confirm: {
+                                self.pairingAnswered(on: link)
+                                try self.requireResolvedFragments(at: "the pending write's settlement")
+                            }, observe: { after in
+                                self.pairingAnswered(on: link)
+                                return try await self.observeFollowingBatch(after, on: link)
+                            })
+                        } catch {
+                            // Settled against the request although the connection itself is sound: the recorder's
+                            // status was accepted and showed the pages weren't freed as asked.
+                            if link.failure == nil, freeing.pendingScope == nil { self.pairingAnswered(on: link) }
+                            throw error
+                        }
                     }
                 case .sync:
                     try requestPreflightStatus()
@@ -3321,10 +3335,7 @@ final class SyncEngine {
                 }
             case let .payload(data):
                 switch phase {
-                case .freeing:
-                    try reserved?.receive(data)
-                    if let request = writtenStatusRequest,
-                       (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) == true { pairingAnswered() }
+                case .freeing: try reserved?.receive(data)
                 case .checkingStatus: try preflight(data)
                 case .receiving: capture(data, receivedAt: receivedAt ?? now())
                 case .stopping:
@@ -3333,9 +3344,7 @@ final class SyncEngine {
                 case .stoppingInterrupted: try confirmStop(data)
                 default: break
                 }
-            case let .statusWritten(id):
-                writtenStatusRequest = id
-                reserved?.didWriteStatus(id)
+            case let .statusWritten(id): reserved?.didWriteStatus(id)
             case .clockWritten:
                 clockWritten = true
                 if clockRequest == nil { finishClockCheck() }
@@ -3514,7 +3523,11 @@ final class SyncEngine {
         preflightRequest = nil
         cancelTimer()
         guard let target else { throw JournalError.wrongRecorder }
-        pairingAnswered()
+        // A contradictory or unreadable range is rejected further down, so it is not an answer. Checked here because
+        // some accepted statuses finish before that.
+        if snapshot.isEmpty ? snapshot.freePages == snapshot.totalPages : (try? StorageState(snapshot: snapshot)) != nil {
+            pairingAnswered()
+        }
         // Display only. Don't infer that audio was received from the mode.
         observedRecording = TrialStorageSnapshot.recordingMode(data, requestID: request).map {
             RecordingObservation(pendantID: target, mode: $0, observed: receivedAt)
@@ -3957,10 +3970,6 @@ final class SyncEngine {
             guard let self, self.journal.active?.id == record.id else { return }
             switch response {
             case let .success((results, error, invalidated)):
-                // Every page in the notification must be saved without an error, not just one of them.
-                if error == nil, parsed.complete, !results.isEmpty, results.allSatisfy({
-                    switch $0 { case .stored, .replay, .restored: true; case .conflict, .unverified: false }
-                }) { self.pairingAnswered(receivedAt: receivedAt) }
                 self.didCapture(results, malformed: !parsed.complete, failure: error, invalidated: invalidated)
             case let .failure(error): self.didCapture([], malformed: !parsed.complete, failure: error.localizedDescription)
             }
@@ -4338,9 +4347,15 @@ final class SyncEngine {
                     // Also run with the fresh pre-write status, before Core saves its intent.
                     try self.requireResolvedFragments(at: "the storage-free write")
                 }, confirm: {
+                    self.pairingAnswered(on: link)
                     try self.requireResolvedFragments(at: supervised ? "the trial pass" : "the confirmed storage-free write")
-                }, submitted: self.refreshFreeingState, observe: { after in
-                    try await self.observeFollowingBatch(after, on: link)
+                }, submitted: {
+                    // Only a fresh accepted status permits the write.
+                    self.pairingAnswered(on: link)
+                    self.refreshFreeingState()
+                }, observe: { after in
+                    self.pairingAnswered(on: link)
+                    return try await self.observeFollowingBatch(after, on: link)
                 })
                 if !performed && supervised {
                     self.storageFreeingNotice = "No eligible pages yet. Keep at least 64 pages and allow 24 hours after verification."
