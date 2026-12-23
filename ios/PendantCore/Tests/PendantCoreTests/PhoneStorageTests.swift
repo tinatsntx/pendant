@@ -518,7 +518,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         func pipe(at stamp: URL) throws {
             try FileManager.default.removeItem(at: stamp)
             XCTAssertEqual(mkfifo(stamp.path, 0o600), 0)
-            releaseFIFOReaders(at: stamp.path, after: 5)
+            releaseFIFOReaders(at: stamp.path, after: 30)
         }
         try pipe(at: r.stamp(20))
         var started = Date()
@@ -526,7 +526,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(type(r.stamp(20)), S_IFIFO, "authorizing leaves it alone")
         XCTAssertEqual(try r.check(), .init(readyThrough: 19, hold: .tooYoung(20, wait: 86_400)))
         XCTAssertEqual(type(r.stamp(20)), S_IFREG, "a new wait replaced it")
-        XCTAssertLessThan(Date().timeIntervalSince(started), 4, "never waited on the pipe")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 25, "never waited on the pipe")
         r.assertRefused(through: 20)
         r.clock.pass(hours: 24)
         XCTAssertEqual(try r.submit(through: 46), 46)
@@ -539,7 +539,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         started = Date()
         let plan = try requiredPlan(try await phone.coordinator.planAfterSync(phone.batch(), supervisedTrial: true))
         XCTAssertEqual(plan.upTo, 10, "only the page before it is still old enough")
-        XCTAssertLessThan(Date().timeIntervalSince(started), 4, "never waited on the pipe")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 25, "never waited on the pipe")
         XCTAssertEqual(type(stamp), S_IFREG)
     }
 

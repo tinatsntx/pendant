@@ -13426,17 +13426,16 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         try p.save(1000...1199)
         work.hold = true
         await p.startManual()
-        await p.until {
-            if work.pendingCount > 0 { work.runNext() }
-            return (try? p.stamped(1000)) == true
-        }
         await p.until { work.pendingCount == 1 }
-        let notice = try XCTUnwrap(p.h.engine.storageFreeingNotice)
+        // Bad traffic ends the session while its first archive job is queued. The job's end is not a Stop.
         p.h.radio.send(.invalidPayload(Data([1]), "synthetic fragment"))
+        let notice = p.h.engine.storageFreeingNotice
         work.drain()
         await p.settle()
         for _ in 0..<100 { await Task.yield() }
         XCTAssertEqual(p.h.engine.storageFreeingNotice, notice)
+        XCTAssertNotEqual(p.h.engine.storageFreeingNotice, "Stopped.")
+        XCTAssertFalse(try p.stamped(1000))
         XCTAssertTrue(p.acks.isEmpty)
     }
 
