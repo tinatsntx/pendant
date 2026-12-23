@@ -60,6 +60,9 @@ enum KeeperRadioEvent {
     case notified(Int)
     /// The system ended a connect request before the physical link because the recorder never answered.
     case unreachable(String)
+    /// The error behind the next event is a pairing or encryption error. Information only: the event that ends the
+    /// connection still follows, unchanged.
+    case pairing(KeeperPairingProblem)
 }
 
 /// Why the system ended a connect request before the physical link.
@@ -84,8 +87,136 @@ enum KeeperConnectFailure: Equatable {
     }
 }
 
+/// A Bluetooth error that says pairing or encryption failed, rather than that the link dropped or never formed.
+/// The two domains reuse the same numbers (ATT 14 is "unlikely error"), so both must match. The values are those of
+/// Apple's `CBError.Code` and `CBATTError.Code`; the SwiftPM build has no CoreBluetooth to name them.
+// UNVERIFIED: none of these has been seen from the owner's Pendant.
+enum KeeperPairingProblem: CaseIterable {
+    /// `CBError.peerRemovedPairingInformation`: the Pendant no longer has this iPhone's pairing.
+    case removedByPendant
+    /// `CBError.encryptionTimedOut`.
+    case encryptionTimedOut
+    /// `CBError.tooManyLEPairedDevices`.
+    case tooManyDevices
+    /// `CBATTError.insufficientAuthentication`.
+    case notAuthenticated
+    /// `CBATTError.insufficientEncryptionKeySize`.
+    case keyTooShort
+    /// `CBATTError.insufficientEncryption`.
+    case notEncrypted
+
+    init?(domain: String, code: Int) {
+        switch (domain, code) {
+        case (KeeperConnectFailure.coreBluetoothDomain, 14): self = .removedByPendant
+        case (KeeperConnectFailure.coreBluetoothDomain, 15): self = .encryptionTimedOut
+        case (KeeperConnectFailure.coreBluetoothDomain, 16): self = .tooManyDevices
+        case ("CBATTErrorDomain", 5): self = .notAuthenticated
+        case ("CBATTErrorDomain", 12): self = .keyTooShort
+        case ("CBATTErrorDomain", 15): self = .notEncrypted
+        default: return nil
+        }
+    }
+
+    init?(_ error: Error?) {
+        guard let error else { return nil }
+        let ns = error as NSError
+        self.init(domain: ns.domain, code: ns.code)
+    }
+
+    /// For Diagnostics only.
+    var code: String {
+        switch self {
+        case .removedByPendant: return "CBError 14 peerRemovedPairingInformation"
+        case .encryptionTimedOut: return "CBError 15 encryptionTimedOut"
+        case .tooManyDevices: return "CBError 16 tooManyLEPairedDevices"
+        case .notAuthenticated: return "CBATTError 5 insufficientAuthentication"
+        case .keyTooShort: return "CBATTError 12 insufficientEncryptionKeySize"
+        case .notEncrypted: return "CBATTError 15 insufficientEncryption"
+        }
+    }
+}
+
+/// One recorder's pairing problem, from its first report until Keeper accepts a status from that recorder.
+/// Display only, and kept in memory only: an attempt that still meets it reports it again.
+struct KeeperPairingTrouble {
+    let problem: KeeperPairingProblem
+    let firstSeen: Date
+    let lastSeen: Date
+}
+
+/// What the owner sees in Pendant › Sync. Only what is known: no promise that a step works, and nothing that could
+/// cost recordings or the pairing the Pendant may still hold.
+struct KeeperPairingHelp: Equatable {
+    let title: String
+    let explanation: String
+    let steps: [String]
+    let warning: String
+
+    static let report = "If it still doesn’t connect, send a diagnostic report from Pendant › Archive › Diagnostics."
+
+    /// One line on Today. `other` is that of `init`.
+    static func notice(other: Bool) -> String {
+        "Bluetooth pairing problem\(other ? " with a different Pendant" : ""). Open Pendant › Sync for steps."
+    }
+
+    /// Says nothing about when Keeper tries again, which depends on more than the pairing problem.
+    /// `other`: the problem is with a recorder that isn't the selected Pendant. Keeper keeps only the selected one's
+    /// name, so the owner can't be told which Bluetooth entry it is, and must not be sent to forget one.
+    init(_ problem: KeeperPairingProblem, other: Bool) {
+        let subject = other ? "A different Pendant" : "Your Pendant"
+        let its = other ? "that Pendant" : "your Pendant"
+        let reason: String
+        switch problem {
+        case .removedByPendant:
+            title = "\(subject) no longer has this iPhone’s pairing"
+            reason = "The iPhone needs to pair with it again."
+        case .encryptionTimedOut:
+            title = "Bluetooth couldn’t secure the connection\(other ? " to a different Pendant" : "")"
+            reason = "Setting up encryption with \(its) took too long."
+        case .tooManyDevices:
+            title = "Too many Bluetooth devices are paired"
+            reason = "iOS reported this when Keeper tried to connect to \(its)."
+        case .notAuthenticated:
+            title = "\(subject) refused Keeper’s request"
+            reason = "It said the Bluetooth connection isn’t authenticated."
+        case .keyTooShort:
+            title = "\(subject) refused Keeper’s request"
+            reason = "It said the Bluetooth encryption key is too short."
+        case .notEncrypted:
+            title = "\(subject) refused Keeper’s request"
+            reason = "It said the Bluetooth connection isn’t encrypted."
+        }
+        explanation = (other ? "This is a Pendant you used earlier, not the one selected now. Keeper still has unfinished work with it. " : "")
+            + reason + " If this continues, try these steps."
+        let doNotDelete = " That may erase recordings that haven’t been copied yet. Don’t delete Keeper."
+        if problem == .removedByPendant, !other {
+            // The condition is part of the step: forgetting the wrong entry could cost a Pendant that works.
+            steps = ["Open iPhone Settings › Bluetooth. Only if you’re sure which entry is this Pendant, tap its info button, then "
+                        + "Forget This Device. If more than one entry could be it, or you aren’t sure, don’t forget any. "
+                        + "Send a diagnostic report from Pendant › Archive › Diagnostics instead.",
+                     "Turn Bluetooth off, then on.",
+                     "Open Keeper near the Pendant and tap Sync now. If a pairing request appears, accept it.",
+                     Self.report]
+            warning = "Don’t factory-reset the Pendant." + doNotDelete
+        } else {
+            let pendant = other ? "that Pendant" : "the Pendant"
+            steps = ["Move \(pendant) closer to this iPhone.",
+                     "Open iPhone Settings › Bluetooth. Turn Bluetooth off, then on.",
+                     "Restart this iPhone.",
+                     "Open Keeper near \(pendant) and tap Sync now.",
+                     Self.report]
+            warning = other
+                ? "Don’t forget any Pendant in iPhone Settings if you can’t tell which one it is. Don’t factory-reset either Pendant." + doNotDelete
+                : "Don’t factory-reset the Pendant." + doNotDelete
+                    + " Leave the Pendant in your iPhone’s Bluetooth list. It may not accept a new pairing."
+        }
+    }
+}
+
 /// How the standing connection to the saved recorder became ready.
 enum KeeperStandbyLink: Equatable {
+    /// It failed or dropped with a pairing error. Information only: the radio keeps trying as for any other error.
+    case pairingFailed(KeeperPairingProblem)
     /// The link was already connected when standby was armed. Nothing changed in range.
     case adopted
     /// A pending standby connect completed.
@@ -197,6 +328,11 @@ protocol KeeperRadio: AnyObject {
 }
 
 extension KeeperRadio {
+    /// Called on every error path, just before the event that ends the connection.
+    func reportPairing(_ error: Error?) {
+        if let problem = KeeperPairingProblem(error) { event?(.pairing(problem)) }
+    }
+
     /// Only an established, powered link needs a didDisconnect handshake. A cancelled
     /// connection attempt or an unavailable central may never deliver that callback.
     func closeLink(poweredOn: Bool, connecting: Bool, connected: Bool, reason: String? = nil,
@@ -325,6 +461,9 @@ enum KeeperDiagnosticReport {
                 lines.append("  \(ts(event.date)) [background] \(event.detail)")
             }
         }
+        lines.append("Bluetooth pairing problem: " + (engine.pairingTrouble.map {
+            "\($0.problem.code) firstSeen=\(ts($0.firstSeen)) lastSeen=\(ts($0.lastSeen))"
+        } ?? "none"))
         if engine.archiveOpening && engine.library == nil {
             lines.append("Archive counts unavailable while opening the archive.")
         } else {

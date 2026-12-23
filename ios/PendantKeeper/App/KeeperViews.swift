@@ -10,6 +10,17 @@ struct SyncTab: View {
         NavigationStack {
             List {
                 PendantSectionPickerSection()
+                if let help = engine.pairingHelp {
+                    Section {
+                        Label(help.title, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(help.explanation).font(.callout)
+                        ForEach(Array(help.steps.enumerated()), id: \.offset) { index, step in
+                            Text("\(index + 1). \(step)").font(.callout)
+                        }
+                        Text(help.warning).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 if let recovery = engine.interruptedSyncMessage {
                     Section {
                         if engine.phase == .idle {
@@ -21,9 +32,12 @@ struct SyncTab: View {
                                 Button("Retry sync now") { engine.syncNow() }.disabled(!engine.canSync)
                                 Button("Stop interrupted sync") { engine.stopInterruptedSync() }
                                 Button("Check connection") { engine.checkOnFreshConnection() }
-                                Text("Keep your Pendant paired. A factory reset erases recordings that haven’t synced.")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
+                                // The pairing steps above can say otherwise about pairing, and already cover a reset.
+                                if engine.pairingHelp == nil {
+                                    Text("Keep your Pendant paired. A factory reset erases recordings that haven’t synced.")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         } else {
                             HStack {

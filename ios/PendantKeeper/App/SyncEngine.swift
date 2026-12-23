@@ -436,6 +436,8 @@ final class SyncEngine {
     private var outOfRange: OutOfRange?
     /// The radio confirmed the physical connection. A later timeout is a real failure.
     private var linked = false
+    /// Unresolved pairing problems, by recorder. Display only: nothing decides when to connect, wait or retry from these.
+    private var pairingTroubles: [UUID: KeeperPairingTrouble] = [:]
     private var requestedCharging = false
     private var autoTimer: (any SyncTimer)?
     private var lastCancellation: Date?
@@ -678,6 +680,7 @@ final class SyncEngine {
             if interruptedSyncMessage != nil { return "Download interrupted. Reconnecting to your Pendant…" }
             return nil
         }
+        if pairingTrouble != nil, !archiveComesFirst { return KeeperPairingHelp.notice(other: nextRecorder != pendant?.id) }
         if journalProblem != nil || diskFull || ioFaulted || (recoveryNeeded && !waitingForReturn) {
             return "Sync paused. Open Pendant › Sync for details."
         }
@@ -688,6 +691,46 @@ final class SyncEngine {
             return "Download interrupted. Automatic retry after \(retry.formatted())."
         }
         return "Download interrupted. Keeper will retry automatically when your Pendant is available."
+    }
+
+    /// Steps for a pairing problem, shown between attempts until the Pendant answers.
+    var pairingHelp: KeeperPairingHelp? {
+        guard phase == .idle, !archiveComesFirst, let pairingTrouble else { return nil }
+        return KeeperPairingHelp(pairingTrouble.problem, other: nextRecorder != pendant?.id)
+    }
+
+    /// Nothing can sync until the journal or archive is usable, so their own messages show instead of the pairing help.
+    /// The pairing problem is kept, and its help shows once they are.
+    private var archiveComesFirst: Bool {
+        journalProblem != nil || archiveStoppedForProtection || archiveRetryLabel != nil || (protectedDataAvailable && !archiveReady)
+    }
+
+    var pairingTrouble: KeeperPairingTrouble? { nextRecorder.flatMap { pairingTroubles[$0] } }
+
+    /// The recorder the next connection without the owner's choice would go to: an interrupted batch's first, then a
+    /// pending storage check's, then the current Pendant. The first two can belong to a different recorder.
+    private var nextRecorder: UUID? {
+        if recoveryNeeded { return journal.active?.peripheral }
+        if storagePending, !reconciliationBlocked, let pending = freeing?.pendingScope { return UUID(uuidString: pending.device) }
+        return pendant?.id
+    }
+
+    private func notePairing(_ problem: KeeperPairingProblem, on recorder: UUID?) {
+        guard let recorder else { return }
+        let known = pairingTroubles[recorder].flatMap { $0.problem == problem ? $0 : nil }
+        pairingTroubles[recorder] = KeeperPairingTrouble(problem: problem, firstSeen: known?.firstSeen ?? now(), lastSeen: now())
+    }
+
+    /// Keeper accepted a status, so it got past pairing. Discovery and notifications can succeed first and the first
+    /// write still be refused.
+    private func pairingAnswered() {
+        if let target { pairingTroubles[target] = nil }
+    }
+
+    /// The same for a status a storage check accepted. Its job can resume after the connection has ended or changed.
+    private func pairingAnswered(on link: KeeperFreeingConnection) {
+        guard reserved === link, link.generation == connection, link.scope.device == target?.uuidString else { return }
+        pairingAnswered()
     }
 
     var todayTransferStatus: String? {
@@ -1358,6 +1401,7 @@ final class SyncEngine {
         standbyGeneration = generation
         radio.standby(id) { [weak self] recorder, link in
             guard let self, self.standbyGeneration == generation, recorder == id, !self.isBusy else { return }
+            if case let .pairingFailed(problem) = link { self.notePairing(problem, on: recorder); return }
             // Re-arming after an unreachable attempt clears the radio's loss flag. A pending connect that then
             // completes is still the recorder's return, however soon, and the idle link gives no later wake.
             // A link that was already up when re-armed is not a return, so it cannot restart the attempt.
@@ -2467,6 +2511,7 @@ final class SyncEngine {
             do {
                 try self.checkBacklogReservation(link)
                 var currentStatus = try await link.readStatus()
+                self.pairingAnswered(on: link)
                 try self.checkBacklogReservation(link)
                 self.automation?.observeStorage(freePages: currentStatus.state.freePages, totalPages: currentStatus.state.totalPages, at: self.now())
 
@@ -2560,6 +2605,7 @@ final class SyncEngine {
                     try self.checkBacklogReservation(link)
                     if currentStatus.isOlderThan(.seconds(2)) {
                         currentStatus = try await link.readStatus()
+                        self.pairingAnswered(on: link)
                         try self.checkBacklogReservation(link)
                         guard currentStatus.storedRange.map({ $0.lowerBound <= eligibleUpTo }) == true else { break }
                     }
@@ -2588,12 +2634,14 @@ final class SyncEngine {
                     }
 
                     var after = try await link.readStatus()
+                    self.pairingAnswered(on: link)
                     var polls = 0
                     while after.state.oldest == beforeOldest && polls < 3 {
                         try self.checkBacklogReservation(link)
                         try await self.pauseScheduler(seconds: 0.5)
                         try self.checkBacklogReservation(link)
                         after = try await link.readStatus()
+                        self.pairingAnswered(on: link)
                         polls += 1
                     }
                     try self.checkBacklogReservation(link)
@@ -3109,6 +3157,8 @@ final class SyncEngine {
 
     private func receive(_ event: KeeperRadioEvent, heldEvidence: EnvelopeEvidence? = nil, receivedAt: Date? = nil) {
         guard phase != .idle else { return }
+        // Information only. The event that ends the connection follows and is handled as always.
+        if case let .pairing(problem) = event { notePairing(problem, on: target); return }
         // A timed-out reply may still arrive before START's write response.
         // Exempt exactly one matching response alone, never mixed traffic.
         if case .payload(let bytes) = event, let request = clockRequest,
@@ -3221,7 +3271,7 @@ final class SyncEngine {
         }
         do {
             switch event {
-            case .invalidPayload, .notified: break // Handled before the phase-specific routing.
+            case .invalidPayload, .notified, .pairing: break // Handled before the phase-specific routing.
             case let .found(id, name):
                 if phase == .choosing { candidates[id] = name }
                 else if phase == .finding, id == target { connect() }
@@ -3244,11 +3294,20 @@ final class SyncEngine {
                     }
                     let link = reserve(scope)
                     runFreeing(link) {
-                        try await freeing.reconcile(on: link, confirm: {
-                            try self.requireResolvedFragments(at: "the pending write's settlement")
-                        }, observe: { after in
-                            try await self.observeFollowingBatch(after, on: link)
-                        })
+                        do {
+                            try await freeing.reconcile(on: link, confirm: {
+                                self.pairingAnswered(on: link)
+                                try self.requireResolvedFragments(at: "the pending write's settlement")
+                            }, observe: { after in
+                                self.pairingAnswered(on: link)
+                                return try await self.observeFollowingBatch(after, on: link)
+                            })
+                        } catch {
+                            // Settled against the request although the connection itself is sound: the recorder's
+                            // status was accepted and showed the pages weren't freed as asked.
+                            if link.failure == nil, freeing.pendingScope == nil { self.pairingAnswered(on: link) }
+                            throw error
+                        }
                     }
                 case .sync:
                     try requestPreflightStatus()
@@ -3464,6 +3523,11 @@ final class SyncEngine {
         preflightRequest = nil
         cancelTimer()
         guard let target else { throw JournalError.wrongRecorder }
+        // A contradictory or unreadable range is rejected further down, so it is not an answer. Checked here because
+        // some accepted statuses finish before that.
+        if snapshot.isEmpty ? snapshot.freePages == snapshot.totalPages : (try? StorageState(snapshot: snapshot)) != nil {
+            pairingAnswered()
+        }
         // Display only. Don't infer that audio was received from the mode.
         observedRecording = TrialStorageSnapshot.recordingMode(data, requestID: request).map {
             RecordingObservation(pendantID: target, mode: $0, observed: receivedAt)
@@ -4071,6 +4135,7 @@ final class SyncEngine {
         // Only a batch this attempt confirmed may wait for its own release; cleanup never does.
         try settleHold(record, "its batch was confirmed off", releaseQueued: phase == .stopping)
         try store.clearGate(peripheral: target, requestID: request, fresh: purpose == .freshStatus)
+        pairingAnswered()
         stopStatusRequest = nil
         recoveryNeeded = false
         if phase == .stopping {
@@ -4282,9 +4347,15 @@ final class SyncEngine {
                     // Also run with the fresh pre-write status, before Core saves its intent.
                     try self.requireResolvedFragments(at: "the storage-free write")
                 }, confirm: {
+                    self.pairingAnswered(on: link)
                     try self.requireResolvedFragments(at: supervised ? "the trial pass" : "the confirmed storage-free write")
-                }, submitted: self.refreshFreeingState, observe: { after in
-                    try await self.observeFollowingBatch(after, on: link)
+                }, submitted: {
+                    // Only a fresh accepted status permits the write.
+                    self.pairingAnswered(on: link)
+                    self.refreshFreeingState()
+                }, observe: { after in
+                    self.pairingAnswered(on: link)
+                    return try await self.observeFollowingBatch(after, on: link)
                 })
                 if !performed && supervised {
                     self.storageFreeingNotice = "No eligible pages yet. Keep at least 64 pages and allow 24 hours after verification."
