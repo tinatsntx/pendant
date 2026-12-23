@@ -208,7 +208,7 @@ final class SyncEngine {
 
     private(set) var phase = Phase.idle {
         didSet {
-            if phase != .idle { dateSlice?.cancel() }
+            if phase != .idle { cancelDateSlice() }
             notifyKeepScreenAwakeIfNeeded()
         }
     }
@@ -267,6 +267,8 @@ final class SyncEngine {
     private(set) var libraryProblem: String?
     private(set) var diskFull = false
     private(set) var ioFaulted = false
+    private(set) var archiveProtectionReason: String?
+    var archiveStoppedForProtection: Bool { archiveProtectionReason != nil }
     private(set) var archivePausedUnlocked = false
     private(set) var lastFaultDetail: String?
     private(set) var recoveringArchive = false { didSet { notifyKeepScreenAwakeIfNeeded() } }
@@ -652,6 +654,10 @@ final class SyncEngine {
         if archiveOpening {
             return library == nil ? "Opening the recording archive…" : "Preparing archive files and backup settings…"
         }
+        if let archiveProtectionReason { return archiveProtectionReason }
+        if diskFull { return "Free space on this iPhone, then retry opening the archive." }
+        if ioFaulted { return "The archive stopped after a storage error." }
+        if archivePausedUnlocked { return "Archive paused." }
         if !archiveReady && summary.state == String(describing: ArchiveState.ready) {
             return "Checking the recording archive…"
         }
@@ -816,7 +822,7 @@ final class SyncEngine {
         // Either background task can deliver its expiration after the scene became active again.
         guard !foreground else { return }
         datesSuspended = true
-        dateSlice?.cancel()
+        cancelDateSlice()
         if !recordingDates.complete && !archiveOpening { finishReaders(.failure(KeeperArchiveError.notIndexed)) }
     }
 
@@ -825,14 +831,20 @@ final class SyncEngine {
         continueRecordingUpdate()
     }
 
-    private func updateRecordingDates(_ progress: (done: Int, total: Int, complete: Bool), failed: Bool = false) {
+    private func cancelDateSlice() {
+        dateSlice?.cancel()
+        if !recordingDates.complete { updateRecordingDates(recordingDates, forceDisplay: true) }
+    }
+
+    private func updateRecordingDates(_ progress: (done: Int, total: Int, complete: Bool), forceDisplay: Bool = false) {
         recordingDates = progress
         if recordingDatesComplete != progress.complete { recordingDatesComplete = progress.complete }
         let counts = (done: progress.done, total: progress.total)
         guard displayedRecordingDates != counts else { return }
         let time = now()
-        let due = lastDatePublish.map { time.timeIntervalSince($0) >= 0.25 } ?? true
-        if due || failed || progress.complete || progress.done == progress.total || progress.done == 0 {
+        let due = lastDatePublish.map { time < $0 || time.timeIntervalSince($0) >= 0.25 } ?? true
+        if due || forceDisplay || progress.complete || progress.done == progress.total || progress.done == 0
+            || recordingUpdatePause != nil {
             displayedRecordingDates = counts
             lastDatePublish = time
         }
@@ -857,7 +869,7 @@ final class SyncEngine {
             guard let self else { return }
             self.dateSlice = nil
             guard case let .success((progress, failure)) = result else { return }
-            self.updateRecordingDates(progress, failed: failure != nil)
+            self.updateRecordingDates(progress, forceDisplay: failure != nil || slice.isCancelled)
             if let failure, !slice.isCancelled {
                 self.lastRecordingUpdateError = failure
                 self.recordingUpdateError = failure
@@ -1380,6 +1392,7 @@ final class SyncEngine {
 
     func returnToForeground(protectedDataAvailable available: Bool) {
         datesSuspended = false
+        if diskFull || ioFaulted { libraryProblem = nil }
         defer { continueRecordingUpdate() }
         // A scene can become active without any change to file protection. Reapplying it in that
         // case tells the archive's consumers to cancel and restart their recording scans.
@@ -1410,7 +1423,7 @@ final class SyncEngine {
                reserved?.failure == nil, radio.unfinishedMessages.isEmpty, let activeAutoFree {
                 deferAutoFree(activeAutoFree)
             }
-            dateSlice?.cancel()
+            cancelDateSlice()
             if !archiveOpening { finishReaders(.failure(KeeperArchiveError.notIndexed)) }
             library?.archive.markProtectedDataUnavailable()
             cancelHistoryCheck()
@@ -1491,35 +1504,83 @@ final class SyncEngine {
         recordBluetoothDiagnostic(detail: detail)
     }
 
+    var archiveRetryLabel: String? {
+        if archiveStoppedForProtection { return nil }
+        if diskFull { return "Retry after freeing iPhone space" }
+        if ioFaulted { return "Recover library" }
+        return libraryProblem != nil || archivePausedUnlocked ? "Retry opening library" : nil
+    }
+
     func retryArchivePreparation() {
-        guard phase == .idle, protectedDataAvailable, !archiveOpening,
-              libraryProblem != nil || archivePausedUnlocked else { return }
-        guard library != nil else { launch(); return }
+        guard phase == .idle, protectedDataAvailable, !archiveOpening, !recoveringArchive,
+              archiveRetryLabel != nil else { return }
+        if diskFull { retryAfterFreeingSpace(); return }
+        if ioFaulted { retryAfterIOFault(); return }
         libraryProblem = nil
+        guard library != nil else { launch(); return }
         setProtectedDataAvailable(protectedDataAvailable, preparingArchive: true)
     }
 
+    // The fault may already have cleared before indexing throws. Capture readiness
+    // on the archive queue so the next tap doesn't retry a fault that no longer exists.
+    private struct ArchiveRetryFailure: Error {
+        let cause: Error
+        let state: ArchiveState
+        let indexed: Bool
+    }
+
+    private func archiveRetryFailed(_ error: Error) {
+        freeingAvailable = false
+        let failure = error as? ArchiveRetryFailure
+        let cause = (failure?.cause ?? error) as NSError
+        let underlying = cause.userInfo[NSUnderlyingErrorKey] as? NSError ?? cause
+        let problem: String
+        if (cause.domain == NSCocoaErrorDomain && cause.code == NSFileWriteOutOfSpaceError)
+            || (underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOSPC)) {
+            problem = "There still isn’t enough free space on this iPhone. Free more space, then retry."
+        } else {
+            problem = "Archive recovery failed: \(cause.localizedDescription)"
+        }
+        if let failure {
+            updateArchiveReadiness(state: failure.state, indexed: failure.indexed, retryProblem: problem)
+        } else {
+            libraryProblem = problem
+        }
+    }
+
     func retryAfterFreeingSpace() {
-        guard phase == .idle, let library else { return }
+        guard phase == .idle, diskFull, !recoveringArchive, protectedDataAvailable, let library else { return }
+        recoveringArchive = true
         archiveReady = false
+        libraryProblem = nil
         work.submit({
-            try library.retryAfterFreeingSpace()
-            return (state: library.state, lastFault: library.archive.lastFaultDetail)
+            do { try library.retryAfterFreeingSpace() }
+            catch { throw ArchiveRetryFailure(cause: error, state: library.state, indexed: library.indexed) }
+            return (state: library.state, indexed: library.indexed, lastFault: library.archive.lastFaultDetail,
+                    dates: library.archive.recordingTimeProgress)
         }) { [weak self] result in
             guard let self else { return }
+            self.recoveringArchive = false
             switch result {
             case .success(let readiness) where readiness.state == .ready && self.protectedDataAvailable:
+                self.libraryProblem = nil
                 self.lastFaultDetail = readiness.lastFault
                 let hadFreeing = self.freeing != nil
                 self.installFreeing(for: library)
                 if hadFreeing, self.storageLockOutstanding { _ = self.applyPendingStorageLock() }
                 self.freeingAvailable = self.freeing != nil
+                self.updateArchiveReadiness(state: readiness.state, indexed: readiness.indexed)
+                self.updateRecordingDates(readiness.dates)
+                if self.archiveReady && !self.archiveOpening && self.recordingDates.complete {
+                    library.notifyConsumers()
+                    self.onArchiveNeedsScheduling?(library)
+                }
             case .success(let readiness):
                 self.lastFaultDetail = readiness.lastFault
                 self.freeingAvailable = false
+                self.updateArchiveReadiness(state: readiness.state, indexed: readiness.indexed)
             case .failure(let error):
-                self.freeingAvailable = false
-                self.message = error.localizedDescription
+                self.archiveRetryFailed(error)
             }
             self.refreshSummary()
         }
@@ -1532,7 +1593,8 @@ final class SyncEngine {
         libraryProblem = nil
         recordBluetoothDiagnostic(detail: "Retrying archive open after I/O fault")
         work.submit({
-            try library.retryAfterIOFault()
+            do { try library.retryAfterIOFault() }
+            catch { throw ArchiveRetryFailure(cause: error, state: library.state, indexed: library.indexed) }
             return (state: library.state, indexed: library.indexed, lastFault: library.archive.lastFaultDetail,
                     dates: library.archive.recordingTimeProgress)
         }) { [weak self] result in
@@ -1559,20 +1621,33 @@ final class SyncEngine {
                 self.updateArchiveReadiness(state: readiness.state, indexed: readiness.indexed)
                 self.recordBluetoothDiagnostic(detail: "Archive recovery ended in state: \(readiness.state)")
             case .failure(let error):
-                self.freeingAvailable = false
-                self.libraryProblem = "Archive recovery failed: \(error.localizedDescription)"
-                self.message = self.libraryProblem ?? ""
+                self.archiveRetryFailed(error)
                 self.recordBluetoothDiagnostic(detail: "Archive recovery failed: \(error)")
             }
             self.refreshSummary()
         }
     }
 
-    private func updateArchiveReadiness(state: ArchiveState, indexed: Bool) {
+    private func updateArchiveReadiness(state: ArchiveState, indexed: Bool, retryProblem: String? = nil) {
+        if let retryProblem {
+            libraryProblem = retryProblem
+        } else if (diskFull && state != .faulted(.diskFull)) || (ioFaulted && state != .faulted(.io)) {
+            libraryProblem = nil
+        }
         archiveReady = state == .ready && indexed && protectedDataAvailable && libraryProblem == nil
         lockedCaptureReady = indexed && (state == .ready || state == .paused) && libraryProblem == nil
         diskFull = state == .faulted(.diskFull)
         ioFaulted = state == .faulted(.io)
+        switch state {
+        case .faulted(.integrity):
+            archiveProtectionReason = "Keeper could not verify the archive."
+        case .faulted(.legacyWriter):
+            archiveProtectionReason = "An earlier version left a lock that Keeper cannot safely clear."
+        case .faulted(.conflictingReplay):
+            archiveProtectionReason = "Keeper found conflicting data or files in the archive’s quarantine folder."
+        default:
+            archiveProtectionReason = nil
+        }
         archivePausedUnlocked = state == .paused && protectedDataAvailable && libraryProblem == nil
     }
 

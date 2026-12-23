@@ -186,6 +186,35 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertTrue(published.isEmpty, "no clock writes on the second launch")
     }
 
+    func testFailedBackfillMarkerRemovesOnlyItsOwnPendingFile() throws {
+        var f = try Fixture(self)
+        f.archive.close()
+        let files = FileManager.default
+        let marker = RecordingTime.backfillMarker(in: f.root)
+        try files.removeItem(at: marker)
+        var block = true
+        let local = LocalFiles(beforePublish: { url in
+            if url == marker && block { XCTAssertTrue(files.createFile(atPath: url.path, contents: Data([9]))) }
+        })
+        f.archive = try Archive(root: f.root, backupRoot: nil, local: local)
+        defer { f.archive.close() }
+        let directory = marker.deletingLastPathComponent()
+        let other = directory.appending(path: ".pending-" + UUID().uuidString)
+        try Data([7]).write(to: other)
+        XCTAssertThrowsError(try f.archive.finishDates()) {
+            XCTAssertEqual(($0 as NSError).code, CocoaError.fileWriteFileExists.rawValue)
+        }
+        XCTAssertFalse(f.archive.recordingTimeProgress.complete)
+        XCTAssertEqual(try Data(contentsOf: marker), Data([9]))
+        XCTAssertEqual(try Data(contentsOf: other), Data([7]))
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix(".pending-") },
+                       [other.lastPathComponent])
+        block = false
+        try files.removeItem(at: marker)
+        try f.archive.finishDates()
+        XCTAssertTrue(try RecordingTime.backfillComplete(in: f.root))
+    }
+
     func testFailedBackfillPublicationRemovesOnlyItsOwnPendingFile() throws {
         let f = try Fixture(self)
         defer { f.archive.close() }

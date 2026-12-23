@@ -422,23 +422,31 @@ struct KeeperLibraryUnavailable: View {
     @Environment(KeeperAutomation.self) private var automation
 
     var body: some View {
-        if engine.ioFaulted && !engine.recoveringArchive {
+        if engine.recoveringArchive {
+            ProgressView("Recovering recording archive…")
+        } else if engine.ioFaulted {
             ContentUnavailableView {
                 Label("Archive Needs Recovery", systemImage: "exclamationmark.triangle")
             } description: {
-                Text("The archive stopped after an earlier storage error. Tap Recover archive to verify and reopen your recordings.")
+                Text(engine.libraryProblem ?? "The archive stopped after an earlier storage error. Tap Recover archive to verify and reopen your recordings.")
             } actions: {
-                Button("Recover archive") { engine.retryAfterIOFault() }
+                Button("Recover archive") { engine.retryArchivePreparation() }
                     .buttonStyle(.borderedProminent)
             }
         } else if engine.diskFull {
             ContentUnavailableView {
                 Label("iPhone Storage Full", systemImage: "externaldrive.badge.exclamationmark")
             } description: {
-                Text("Free space on this iPhone, then retry opening your recording archive.")
+                Text(engine.libraryProblem ?? "Free space on this iPhone, then retry opening your recording archive.")
             } actions: {
-                Button("Retry after freeing space") { engine.retryAfterFreeingSpace() }
+                Button("Retry after freeing space") { engine.retryArchivePreparation() }
                     .buttonStyle(.borderedProminent)
+            }
+        } else if engine.archiveStoppedForProtection {
+            ContentUnavailableView {
+                Label("Archive Stopped", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text("The archive stopped to protect your recordings. Do not delete Keeper. Open Pendant → Archive for details.")
             }
         } else if engine.archivePausedUnlocked {
             ContentUnavailableView {
@@ -449,15 +457,14 @@ struct KeeperLibraryUnavailable: View {
                 Button("Retry opening archive") { engine.retryArchivePreparation() }
                     .buttonStyle(.borderedProminent)
             }
-        } else if let problem = automation.problem ?? engine.libraryProblem {
+        } else if let problem = engine.libraryProblem ?? automation.problem {
             ContentUnavailableView {
                 Label("Library Unavailable", systemImage: "exclamationmark.circle")
             } description: {
                 Text(problem)
             } actions: {
                 Button("Retry") {
-                    if engine.ioFaulted { engine.retryAfterIOFault() }
-                    else if engine.libraryProblem != nil || engine.archivePausedUnlocked { engine.retryArchivePreparation() }
+                    if engine.archiveRetryLabel != nil { engine.retryArchivePreparation() }
                     else if let library = engine.library { automation.schedule(in: library) }
                 }
             }
