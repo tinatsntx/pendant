@@ -1591,12 +1591,19 @@ extension Archive {
         if backupRoot != nil, try !secondCopyVerified(entry, final: true) {
             throw StorageFreeingError.unsafePage(entry.index)
         }
-        if let age = try savedAge(entry, copies: copies) {
+        if var age = try savedAge(entry, copies: copies) {
+            if !age.isDecoded {
+                // The day already served still counts, but this path also needs audio that decodes.
+                guard establishAge else { throw StorageFreeingError.noLongerEligible }
+                guard decode(page) else { throw StorageFreeingError.unsafePage(entry.index) }
+                age.decoded = true
+                try saveAge(age, entry)
+            }
             return age.isOldEnough(at: date(), uptime: uptime(), minimum: policy.minimumAge)
         }
         guard establishAge else { throw StorageFreeingError.noLongerEligible }
         guard decode(page) else { throw StorageFreeingError.unsafePage(entry.index) }
-        try startAge(entry, copies: copies, bytes: bytes, date: date, uptime: uptime)
+        try startAge(entry, copies: copies, bytes: bytes, decoded: true, date: date, uptime: uptime)
         return false
     }
 
@@ -1617,14 +1624,14 @@ extension Archive {
 
     /// The recorded age, only if it belongs to these exact file incarnations and bytes.
     private func savedAge(_ entry: LedgerEntry, copies: PhoneCopies) throws -> PhoneAge? {
-        let stamp = ageStamp(entry)
-        guard try LocalFiles.exists(stamp) else { return nil }
-        let age = try JSONDecoder().decode(PhoneAge.self, from: local.read(stamp))
+        // A record is a few hundred bytes. A longer file is cut off, so it fails to decode.
+        guard let bytes = try LocalFiles.readRegular(ageStamp(entry), upTo: 4_096) else { return nil }
+        let age = try JSONDecoder().decode(PhoneAge.self, from: bytes)
         return age.primary == copies.primary && age.backup == copies.backup && age.hash == entry.sha256 ? age : nil
     }
 
     /// Call only with bytes just read from the primary and checked against the ledger hash.
-    private func startAge(_ entry: LedgerEntry, copies: PhoneCopies, bytes: Data,
+    private func startAge(_ entry: LedgerEntry, copies: PhoneCopies, bytes: Data, decoded: Bool,
                           date: () -> Date, uptime: () -> TimeInterval) throws {
         // Prove durability on upgrade even for files written by an older Keeper.
         try local.writeOnce(bytes, to: rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index))
@@ -1633,7 +1640,11 @@ extension Archive {
             try local.writeOnce(bytes, to: copy)
         }
         let age = PhoneAge(primary: copies.primary, backup: copies.backup, hash: entry.sha256,
-                           verified: date(), uptime: uptime())
+                           verified: date(), uptime: uptime(), decoded: decoded)
+        try saveAge(age, entry)
+    }
+
+    private func saveAge(_ age: PhoneAge, _ entry: LedgerEntry) throws {
         let stamp = ageStamp(entry)
         try LocalFiles.directory(stamp.deletingLastPathComponent())
         try DurableReplacement.write(JSONEncoder().encode(age), to: stamp, protection: .completeFileProtection)
@@ -1927,10 +1938,13 @@ extension Archive {
                 // Without a working uptime a new record would prove nothing either.
                 guard try runningWait(entry, copies: copies) == nil, phoneClock.uptime() > 0 else { return nil }
                 let bytes = try verifiedBacklogCopy(entry, ledger: ledger).bytes
+                // A restarted wait keeps what an earlier decode proved about these same files.
+                let decoded = (try? savedAge(entry, copies: copies))?.isDecoded ?? false
                 started += 1
                 do {
                     try clearBlockedStamp(entry)
-                    try startAge(entry, copies: copies, bytes: bytes, date: phoneClock.date, uptime: phoneClock.uptime)
+                    try startAge(entry, copies: copies, bytes: bytes, decoded: decoded,
+                                 date: phoneClock.date, uptime: phoneClock.uptime)
                 } catch where !Self.isAccessError(error as NSError) && error as? CoreError != .conflict {
                     return .unrecorded(index)
                 }
@@ -1946,6 +1960,7 @@ extension Archive {
     /// Deletes the age records of planned pages from `from` up to, never including, the oldest page that `status`
     /// confirms is still on the Pendant. Both freeing paths read ages only for pages the Pendant still holds, and
     /// iCloud offload never reads them. If a page did come back, its missing record would only start a new wait.
+    /// `status` speaks for its own recording session only, so records of the plan's earlier sessions stay.
     /// Returns where to continue.
     @_spi(KeeperStorageFreeing)
     public func pruneBacklogAges(plan: BacklogFreeingPlan, from: UInt32, confirmedBy status: StorageFreeingStatus) throws -> UInt32 {
@@ -1958,8 +1973,7 @@ extension Archive {
         guard from < status.state.oldest else { return from }
         let end = from + min(status.state.oldest - from, 256)
         for index in from..<end {
-            // The plan names the exact recording session, so the same index in another one keeps its record.
-            guard let entry = plan.entries[index] else { continue }
+            guard let entry = plan.entries[index], entry.scope == status.scope else { continue }
             let stamp = ageStamp(entry)
             try LocalFiles.checkPath(stamp.deletingLastPathComponent())
             guard unlink(stamp.path) == 0 || errno == ENOENT else { throw LocalFiles.posixError() }
@@ -2000,7 +2014,7 @@ extension Archive {
         } catch where !Self.isAccessError(error as NSError) { return nil }
     }
 
-    /// A new record replaces a damaged file or link, but not a directory. Removes one only if it is empty.
+    /// A new record replaces a damaged file, link or pipe, but not a directory. Removes one only if it is empty.
     private func clearBlockedStamp(_ entry: LedgerEntry) throws {
         let stamp = ageStamp(entry)
         try LocalFiles.checkPath(stamp.deletingLastPathComponent())

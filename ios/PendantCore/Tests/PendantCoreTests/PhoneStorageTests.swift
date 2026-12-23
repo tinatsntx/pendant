@@ -504,6 +504,120 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try r.submit(through: 46), 46)
     }
 
+    func testPipeAtARecordsPathNeverBlocksAndProvesNothing() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try BacklogRig(directory: directory)
+        try r.capture(1...r.newest)
+        try r.check()
+        r.clock.pass(hours: 25)
+        func type(_ url: URL) -> mode_t {
+            var info = stat()
+            return lstat(url.path, &info) == 0 ? info.st_mode & S_IFMT : 0
+        }
+        func pipe(at stamp: URL) throws {
+            try FileManager.default.removeItem(at: stamp)
+            XCTAssertEqual(mkfifo(stamp.path, 0o600), 0)
+            releaseFIFOReaders(at: stamp.path, after: 5)
+        }
+        try pipe(at: r.stamp(20))
+        var started = Date()
+        r.assertRefused(through: 20)
+        XCTAssertEqual(type(r.stamp(20)), S_IFIFO, "authorizing leaves it alone")
+        XCTAssertEqual(try r.check(), .init(readyThrough: 19, hold: .tooYoung(20, wait: 86_400)))
+        XCTAssertEqual(type(r.stamp(20)), S_IFREG, "a new wait replaced it")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4, "never waited on the pipe")
+        r.assertRefused(through: 20)
+        r.clock.pass(hours: 24)
+        XCTAssertEqual(try r.submit(through: 46), 46)
+
+        // The supervised path starts that page's day again too.
+        let phone = try PhoneRig(directory: directory.appending(path: "phone"))
+        _ = try await phone.plan()
+        let stamp = phone.root.appending(path: "storage-freeing/ages/\(phone.scope.directoryName)/11.json")
+        try pipe(at: stamp)
+        started = Date()
+        let plan = try requiredPlan(try await phone.coordinator.planAfterSync(phone.batch(), supervisedTrial: true))
+        XCTAssertEqual(plan.upTo, 10, "only the page before it is still old enough")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4, "never waited on the pipe")
+        XCTAssertEqual(type(stamp), S_IFREG)
+    }
+
+    func testRecordFromBacklogFreeingNeverReplacesTheAudioCheck() async throws {
+        func rig() throws -> (PhoneRig, AgingClock, (UInt32) throws -> PhoneAge) {
+            let r = try PhoneRig()
+            let clock = AgingClock()
+            clock.wall = Date(timeIntervalSince1970: 1_700_000_000)
+            clock.uptime = 1_000
+            r.archive.phoneClock = clock.phone
+            return (r, clock, { index in
+                let stamp = r.root.appending(path: "storage-freeing/ages/\(r.scope.directoryName)/\(index).json")
+                return try JSONDecoder().decode(PhoneAge.self, from: Data(contentsOf: stamp))
+            })
+        }
+        func backlog(_ r: PhoneRig) throws -> Archive.BacklogFreeingPlan {
+            try r.archive.prepareBacklogFreeing(device: r.scope.device, epoch: r.scope.epoch, sessionLimit: 7, range: 10...13)
+        }
+        // The backlog path starts the day without decoding, and says so.
+        let (bad, _, badAge) = try rig()
+        XCTAssertEqual(try bad.archive.startBacklogWaits(plan: backlog(bad), in: 10...13), .init(checkedThrough: 13, problem: nil))
+        XCTAssertEqual(try badAge(10).decoded, false)
+        bad.elapsed = 86_400
+        bad.decodeAllowed = false
+        do {
+            _ = try await bad.coordinator.planAfterSync(bad.batch(), supervisedTrial: true)
+            XCTFail("audio that does not decode was accepted")
+        } catch { XCTAssertEqual(error as? StorageFreeingError, .unsafePage(10)) }
+        XCTAssertEqual(try badAge(10).decoded, false)
+
+        // Audio that decodes passes and keeps the day already served.
+        let (good, clock, age) = try rig()
+        _ = try good.archive.startBacklogWaits(plan: backlog(good), in: 10...13)
+        let before = try age(10)
+        good.elapsed = 86_400
+        let plan = try requiredPlan(try await good.coordinator.planAfterSync(good.batch(), supervisedTrial: true))
+        XCTAssertEqual(try age(10).decoded, true)
+        XCTAssertEqual(try age(10).verified, before.verified)
+        XCTAssertEqual(try age(10).uptime, before.uptime)
+        try await good.finish(plan)
+        XCTAssertEqual(good.writes, 1)
+
+        // A backlog restart (here the clock went back) keeps what the decode proved.
+        clock.wall -= 3_600
+        _ = try good.archive.startBacklogWaits(plan: backlog(good), in: 13...13)
+        XCTAssertEqual(try age(13).verified, clock.wall)
+        XCTAssertEqual(try age(13).decoded, true)
+
+        // Records from before the field were only written after decoding, so both paths accept them as they are.
+        let (legacy, legacyClock, legacyAge) = try rig()
+        assertNilValue(try await legacy.coordinator.planAfterSync(legacy.batch(), supervisedTrial: true))
+        for index in UInt32(10)...13 {
+            var old = try legacyAge(index)
+            XCTAssertEqual(old.decoded, true)
+            old.decoded = nil
+            let bytes = try JSONEncoder().encode(old)
+            XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("decoded"))
+            try bytes.write(to: legacy.root.appending(path: "storage-freeing/ages/\(legacy.scope.directoryName)/\(index).json"))
+        }
+        legacy.elapsed = 86_400
+        legacyClock.pass(hours: 24)
+        legacy.decodeAllowed = false
+        XCTAssertEqual(try legacy.archive.checkBacklogAges(plan: backlog(legacy), in: 10...13), .init(readyThrough: 13, hold: nil))
+        _ = try requiredPlan(try await legacy.coordinator.planAfterSync(legacy.batch(), supervisedTrial: true))
+    }
+
+    func testPruningKeepsRecordsOfThePlansEarlierSessions() async throws {
+        let r = try BacklogRig()
+        let earlier = try PageScope(device: r.scope.device, session: 6, epoch: r.scope.epoch)
+        try r.archive.capture(storageBuffer: synthetic(1, session: 6), scope: earlier, index: 1, day: "2026-12-02")
+        try r.capture(2...r.newest)
+        XCTAssertEqual(try r.check(), .init(readyThrough: nil, hold: .tooYoung(1, wait: 86_400)))
+        let kept = r.archive.root.appending(path: "storage-freeing/ages/\(earlier.directoryName)/1.json")
+        XCTAssertEqual(try r.archive.pruneBacklogAges(plan: r.plan(), from: 1, confirmedBy: r.status(oldest: 4)), 4)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: kept.path))
+        XCTAssertEqual((UInt32(2)...4).map { FileManager.default.fileExists(atPath: r.stamp($0).path) }, [false, false, true])
+    }
+
     func testBacklogWaitsStartAFewAtATimeAndReportALaterFault() async throws {
         let r = try BacklogRig()
         try r.capture(1...r.newest)

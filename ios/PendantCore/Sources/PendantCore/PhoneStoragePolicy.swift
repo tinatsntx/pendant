@@ -225,6 +225,10 @@ struct PhoneAge: Codable {
     let hash: String
     let verified: Date
     let uptime: TimeInterval
+    /// False when backlog freeing started this wait: it checks the bytes, but never decodes the audio. Records from
+    /// before this field have none, and were only written after decoding.
+    var decoded: Bool?
+    var isDecoded: Bool { decoded ?? true }
 
     /// Elapsed time since boot including suspend, so a locked phone ages overnight.
     static func bootElapsed() -> TimeInterval {
