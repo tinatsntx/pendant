@@ -2,6 +2,10 @@
 
 What changed in Pendant Keeper, newest first, by the day it reached `main`. Numbers are pull requests. To see which build you have, open **Pendant → Archive → About**; the commit there tells you what it includes.
 
+## 2026-12-23
+
+- Auto-free and Free space on Pendant clear a page only once its checked copy on this iPhone is a day old, and check every copy again just before clearing. ([#101](https://github.com/tinatsntx/pendant/pull/101))
+
 ## 2026-12-22
 
 - A longer transcription run pauses for a sync or a locked phone instead of showing as failed, and Keeper continues it later. ([#95](https://github.com/tinatsntx/pendant/pull/95))
