@@ -428,18 +428,18 @@ struct KeeperLibraryUnavailable: View {
             ContentUnavailableView {
                 Label("Archive Needs Recovery", systemImage: "exclamationmark.triangle")
             } description: {
-                Text("The archive stopped after an earlier storage error. Tap Recover archive to verify and reopen your recordings.")
+                Text(engine.libraryProblem ?? "The archive stopped after an earlier storage error. Tap Recover archive to verify and reopen your recordings.")
             } actions: {
-                Button("Recover archive") { engine.retryAfterIOFault() }
+                Button("Recover archive") { engine.retryArchivePreparation() }
                     .buttonStyle(.borderedProminent)
             }
         } else if engine.diskFull {
             ContentUnavailableView {
                 Label("iPhone Storage Full", systemImage: "externaldrive.badge.exclamationmark")
             } description: {
-                Text("Free space on this iPhone, then retry opening your recording archive.")
+                Text(engine.libraryProblem ?? "Free space on this iPhone, then retry opening your recording archive.")
             } actions: {
-                Button("Retry after freeing space") { engine.retryAfterFreeingSpace() }
+                Button("Retry after freeing space") { engine.retryArchivePreparation() }
                     .buttonStyle(.borderedProminent)
             }
         } else if engine.archiveStoppedForProtection {
@@ -457,15 +457,14 @@ struct KeeperLibraryUnavailable: View {
                 Button("Retry opening archive") { engine.retryArchivePreparation() }
                     .buttonStyle(.borderedProminent)
             }
-        } else if let problem = automation.problem ?? engine.libraryProblem {
+        } else if let problem = engine.libraryProblem ?? automation.problem {
             ContentUnavailableView {
                 Label("Library Unavailable", systemImage: "exclamationmark.circle")
             } description: {
                 Text(problem)
             } actions: {
                 Button("Retry") {
-                    if engine.ioFaulted { engine.retryAfterIOFault() }
-                    else if engine.libraryProblem != nil || engine.archivePausedUnlocked { engine.retryArchivePreparation() }
+                    if engine.archiveRetryLabel != nil { engine.retryArchivePreparation() }
                     else if let library = engine.library { automation.schedule(in: library) }
                 }
             }

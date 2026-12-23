@@ -41,7 +41,8 @@ struct DiagnosticsView: View {
                         if engine.recoveringArchive {
                             HStack { ProgressView(); Text("Recovering archive…").foregroundStyle(.secondary) }
                         } else {
-                            Button("Recover archive") { engine.retryAfterIOFault() }
+                            if let problem = engine.libraryProblem { Text(problem) }
+                            Button("Recover archive") { engine.retryArchivePreparation() }
                         }
                     } else if engine.archivePausedUnlocked {
                         Button("Retry opening archive") { engine.retryArchivePreparation() }

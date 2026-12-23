@@ -300,11 +300,18 @@ private final class SwitchablePolicy: KeeperFilePolicy, @unchecked Sendable {
 
 @MainActor private final class BufferedWork: ArchiveWork {
     var hold = false
+    var nextError: Error?
     private var pending: [() -> Void] = []
     var pendingCount: Int { pending.count }
     func submit<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
                              then: @escaping @MainActor @Sendable (Result<T, Error>) -> Void) {
-        let run = { then(Result(catching: operation)) }
+        let run = { [failure = nextError] in
+            then(Result {
+                if let failure { throw failure }
+                return try operation()
+            })
+        }
+        nextError = nil
         if hold { pending.append(run) } else { run() }
     }
     func drain() {
@@ -773,6 +780,8 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
             try Data("Synthetic detail".utf8).write(to: h.archiveRoot.appending(path: ".last-fault.txt"))
             h.engine.launch()
             XCTAssertTrue(h.engine.archiveStoppedForProtection)
+            XCTAssertNil(h.engine.archiveRetryLabel)
+            h.engine.retryArchivePreparation()
             XCTAssertEqual(h.engine.archiveSetupMessage, reason)
             XCTAssertEqual(h.engine.lastFaultDetail, "Synthetic detail")
             XCTAssertFalse(h.engine.diskFull || h.engine.ioFaulted || h.engine.archivePausedUnlocked)
@@ -804,8 +813,58 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.library?.state, .faulted(.legacyWriter))
     }
 
+    func testDiskFullRetryExplainsInsufficientSpaceAndRetriesAfterReturning() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work, cold: true)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try Archive(root: h.archiveRoot, backupRoot: nil).close()
+        try Data("diskFull".utf8).write(to: h.archiveRoot.appending(path: ".fault"))
+        h.engine.launch()
+        for error: Error in [CocoaError(.fileWriteOutOfSpace), POSIXError(.ENOSPC)] {
+            work.nextError = error
+            h.engine.retryAfterFreeingSpace()
+            XCTAssertTrue(h.engine.diskFull)
+            XCTAssertEqual(h.engine.libraryProblem, "There still isn’t enough free space on this iPhone. Free more space, then retry.")
+            XCTAssertEqual(h.engine.syncStatusMessage, h.engine.libraryProblem)
+        }
+        h.engine.returnToForeground(protectedDataAvailable: true)
+        XCTAssertNil(h.engine.libraryProblem)
+        XCTAssertTrue(h.engine.diskFull)
+        h.engine.retryArchivePreparation()
+        XCTAssertTrue(h.engine.archiveReady)
+        XCTAssertFalse(h.engine.diskFull)
+        XCTAssertFalse(h.engine.syncStatusMessage.contains("free space"))
+    }
+
+    func testGenericRetryClearsAnExistingFaultAfterRecoveryWriteFails() async throws {
+        for fault in ["diskFull", "io"] {
+            let work = BufferedWork()
+            let h = try Harness(work: work, cold: true)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            try Archive(root: h.archiveRoot, backupRoot: nil).close()
+            try Data(fault.utf8).write(to: h.archiveRoot.appending(path: ".fault"))
+            let blocker = h.archiveRoot.appending(path: "recovery")
+            try Data([0]).write(to: blocker)
+            h.engine.launch()
+            if fault == "diskFull" { h.engine.retryAfterFreeingSpace() } else { h.engine.retryAfterIOFault() }
+            let problem = try XCTUnwrap(h.engine.libraryProblem)
+            XCTAssertTrue(problem.hasPrefix("Archive recovery failed:"))
+            XCTAssertEqual(h.engine.archiveRetryLabel, fault == "diskFull" ? "Retry after freeing iPhone space" : "Recover library")
+            XCTAssertTrue(h.engine.diskFull || h.engine.ioFaulted)
+            try FileManager.default.removeItem(at: blocker)
+            work.hold = true
+            h.engine.retryArchivePreparation()
+            XCTAssertTrue(h.engine.recoveringArchive)
+            XCTAssertNil(h.engine.libraryProblem)
+            work.drain()
+            XCTAssertTrue(h.engine.archiveReady)
+            XCTAssertNotEqual(h.engine.syncStatusMessage, problem)
+        }
+    }
+
     func testDiskFullRetryIndexFailureAllowsRetryOpeningLibrary() async throws {
-        let h = try Harness(cold: true)
+        let work = BufferedWork()
+        let h = try Harness(work: work, cold: true)
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         try Archive(root: h.archiveRoot, backupRoot: nil).close()
         try Data("diskFull".utf8).write(to: h.archiveRoot.appending(path: ".fault"))
@@ -814,14 +873,21 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         var schedules = 0
         h.engine.onArchiveNeedsScheduling = { _ in schedules += 1 }
         h.engine.launch()
+        work.hold = true
         h.engine.retryAfterFreeingSpace()
+        work.runNext()
         XCTAssertEqual(h.engine.library?.state, .ready)
         XCTAssertFalse(h.engine.diskFull)
         XCTAssertFalse(h.engine.archiveReady)
         XCTAssertNotNil(h.engine.libraryProblem)
+        XCTAssertEqual(h.engine.archiveRetryLabel, "Retry opening library")
         XCTAssertEqual(schedules, 0)
+        let pending = work.pendingCount
+        h.engine.retryAfterFreeingSpace()
+        XCTAssertEqual(work.pendingCount, pending)
         try FileManager.default.removeItem(at: blocker)
         h.engine.retryArchivePreparation()
+        work.drain()
         XCTAssertNil(h.engine.libraryProblem)
         XCTAssertTrue(h.engine.archiveReady)
         XCTAssertEqual(schedules, 1)
