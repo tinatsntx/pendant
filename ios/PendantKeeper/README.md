@@ -8,8 +8,8 @@ Every build of Pendant Keeper, from the Mac or from GitHub Actions, is the same 
 
 On the owner's phone, install and update only through Signulous:
 
-1. In GitHub Actions, open the latest **Keeper IPA** run on main and download the **Pendant-Keeper-unsigned-ipa** artifact. Its file is named `Pendant-Keeper-<version>-<run>-<commit>-unsigned.ipa`.
-   Install only from runs on main titled **Install: Pendant Keeper build …**, never a file starting with `TEST-` (test builds from pull requests or manual runs on other branches, which show as **PK TEST** on the home screen).
+1. In GitHub Actions, run the **Keeper IPA** workflow on main, then open that successful run and download the **Pendant-Keeper-unsigned-ipa** artifact. Its file is named `Pendant-Keeper-<version>-<run>-<commit>-unsigned.ipa`.
+   Install only from runs on main titled **Install: Pendant Keeper build …**, never a file starting with `TEST-` (test builds from manual runs on other branches, which show as **PK TEST** on the home screen).
 2. Unzip it in Files, then upload the extracted `.ipa` to Signulous and install it. This updates the installed app in place, as long as Signulous signs it with the same account as the copy already on the phone. **If iOS refuses the update, keep the installed app. Don't delete it, because deleting erases its recordings. Ask for help instead.**
 3. **Archive → About** shows the version, the run number as the build, and the commit.
 
@@ -100,7 +100,7 @@ Out-of-range checks never delay the return sync or the check that starts when Ke
 
 Saving a transcript survives a full disk or the app being killed partway ([issue #37](https://github.com/tinatsntx/pendant/issues/37), shipped in [#43](https://github.com/tinatsntx/pendant/pull/43)). Keeper rebuilds the search index beside the current one and swaps it in with one rename. Words for recordings whose saved transcript is missing or unreadable are carried over. While a rebuild can't finish, reads and saves keep using the current index. A rebuild needs room for a second index, so keep some space free on the iPhone.
 
-The `transcripts-macos.yml` workflow runs the store against a full disk and a kill at every write step.
+The `transcripts-macos.yml` workflow runs the store against a full disk and a kill at every write step. It is manual (`workflow_dispatch`) only. Coding agents request Xcode and Simulator tests with `/test-ios` on the pull request; see `AGENTS.md`.
 
 ## Freeing Pendant storage
 

@@ -8,15 +8,8 @@ name: PendantTranscripts
 # adds the imported Limitless history (PendantHistory), whose store also needs SQLite3.
 # The package needs Apple frameworks (CryptoKit, Speech), so the Linux job can't run it, and the Keeper IPA
 # job only archives the app. Synthetic data only.
+# This workflow is manual only: pushes and pull requests must not start a macos-* runner.
 on:
-  pull_request:
-    branches: [main]
-    # PendantConversations builds on the model layer, so its sources trigger this job too.
-    paths: ['ios/PendantTranscripts/**', 'ios/PendantAssistant/Package.swift', 'ios/PendantAssistant/Sources/PendantModels/**',
-            'ios/PendantAssistant/Sources/PendantModelsTesting/**', 'ios/PendantAssistant/Sources/PendantAssistant/**',
-            'ios/PendantAssistant/Sources/PendantAssistantStore/**', 'ios/PendantAssistant/Tests/PendantAssistantStoreTests/**',
-            'ios/PendantAssistant/Sources/PendantHistory/**', 'ios/PendantAssistant/Tests/PendantHistoryTests/**',
-            '.github/workflows/transcripts-macos.yml']
   workflow_dispatch:
 
 permissions:
