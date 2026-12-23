@@ -356,10 +356,12 @@ final class KeeperFreeingConnection {
         completeStatus()
     }
 
-    func receive(_ payload: Data) throws {
-        guard let request else { return }
+    /// True when `payload` was accepted as the reply to this connection's outstanding status request.
+    @discardableResult
+    func receive(_ payload: Data) throws -> Bool {
+        guard let request else { return false }
         do {
-            guard try StorageFreeingStatus.matchesResponse(payload, requestID: request) else { return }
+            guard try StorageFreeingStatus.matchesResponse(payload, requestID: request) else { return false }
             guard reply == nil else { throw StorageFreeingError.unexpectedStatus }
             if allowBacklogStatus {
                 let state = try StorageState(payload: payload)
@@ -369,6 +371,7 @@ final class KeeperFreeingConnection {
                 reply = try StorageFreeingStatus(payload: payload, scope: scope, connection: generation, requestID: request)
             }
             completeStatus()
+            return true
         } catch {
             invalidate(StorageFreeingError.unexpectedStatus)
             throw StorageFreeingError.unexpectedStatus

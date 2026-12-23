@@ -65,6 +65,8 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private var draining: CBPeripheral?
     private var restartingPending: UUID?
     private var restored: [UUID: CBPeripheral] = [:]
+    /// The engine asked for no standing connection, and nothing has asked for one since.
+    private var standbyReleased = false
 
     /// The Pendant card's battery and signal. Read-only GATT on the standard Battery Service and `readRSSI`:
     /// nothing here writes to the Pendant or uses the command channel (`write`, `KeeperCommand`, `CommandPolicy`).
@@ -104,9 +106,13 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     func standby(_ id: UUID?, connected: @escaping (UUID, KeeperStandbyLink) -> Void) {
         guard let id else {
+            standbyReleased = true
+            // Afterwards, since an attempt also releases standby just before it asks for its own connection.
+            Task { @MainActor [weak self] in self?.cancelUnwantedRestored() }
             if watching != nil || (event == nil && (target != nil || draining != nil || restartingPending != nil)) { retire() }
             return
         }
+        standbyReleased = false
         if case .nearbyOriginal = lookup { retire() }
         onConnection = connected
         if watching == id { return }
@@ -136,6 +142,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             resetAssembler()
             inboundBytes = 0
         }
+        standbyReleased = false
         watching = nil
         onConnection = nil
         self.fresh = fresh
@@ -156,7 +163,19 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         }
         // willRestoreState can precede poweredOn. Identity and the durable batch gate
         // are supplied by the engine before any restored peripheral is used.
+        cancelUnwantedRestored()
         locate()
+    }
+
+    /// iOS can restore a standing connection request after the engine released it, and would keep trying it. Only a
+    /// request that is still pending, and only while no sync, cleanup or standby wants a connection. A restored link
+    /// that is already connected is left alone.
+    private func cancelUnwantedRestored() {
+        guard standbyReleased, watching == nil, event == nil, let central, central.state == .poweredOn else { return }
+        for (id, p) in restored where p.state == .connecting {
+            restored[id] = nil
+            central.cancelPeripheralConnection(p)
+        }
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -179,6 +198,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             }
             return
         }
+        cancelUnwantedRestored()
         locate()
     }
 

@@ -936,6 +936,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
         case .diskFull: body = "Your iPhone archive is full. Free space, then open Sync and tap Retry after freeing space."
         case .failures: body = "Four or more automatic syncs failed. Open Sync to see what needs attention."
         case .pairing: body = "Automatic sync stopped because of a Bluetooth pairing problem. Open Pendant › Sync for steps."
+        case .pairingLessOften: body = "Keeper is syncing less often because of a Bluetooth pairing problem. Open Pendant › Sync for steps."
         }
         addNotification(id: "keeper." + alert.rawValue, body: body, trigger: nil)
     }

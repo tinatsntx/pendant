@@ -96,7 +96,12 @@ While a storage-free request is waiting to be checked against its recorder, that
 
 Out-of-range checks never delay the return sync or the check that starts when Keeper opens. A retry delay from a real failure still applies to both. These still count as failures: Bluetooth off or not allowed for Keeper, any other connection error such as a pairing or encryption error, and a Pendant that connects but never becomes ready, errors, stalls, fails verification or leaves the downloads-off gate unresolved.
 
-Pairing and encryption errors also get their own steps at the top of **Sync** and a line in the diagnostic report. Keeper recognizes Apple's `CBError` 14, 15 and 16 and `CBATTError` 5, 12 and 15. None has been seen from a real Pendant yet. Trying again can't fix most of them, so Keeper stops every automatic attempt after the first one, releases its reconnect request and sends one local alert. This includes the stop command for an interrupted download, which then waits for you. An encryption timeout (`CBError` 15) can come from a weak signal, so automatic sync stops only after three of them at least five minutes apart with no answer from the Pendant in between. **Sync now** always tries. Automatic sync resumes when the Pendant next answers a request. The stop is saved, so relaunching Keeper doesn't start it trying again.
+Pairing and encryption errors also get their own steps at the top of **Sync** and a line in the diagnostic report. Keeper recognizes Apple's `CBError` 14, 15 and 16 and `CBATTError` 5, 12 and 15. None has been seen from a real Pendant yet. Everything below applies only to the Pendant that had the error, so choosing another one neither shows its steps nor holds its syncs.
+
+- **`CBError` 14** means the Pendant no longer has this iPhone's pairing, which trying again can't fix. Automatic attempts stop at once.
+- **The other five** can be temporary. The usual retry delays apply until three errors, each at least five minutes after the last, with no accepted answer in between. After that Keeper makes one automatic attempt about every 6 hours, when iOS lets it run.
+
+In both cases Keeper releases its reconnect request and sends one local alert. An accepted status reply or a saved page from that Pendant returns automatic sync to normal. **Sync now** always tries. All of this is saved, so relaunching Keeper doesn't start it trying again, with one exception: if a download was interrupted, each launch still tries to stop it.
 
 ## Transcript store
 

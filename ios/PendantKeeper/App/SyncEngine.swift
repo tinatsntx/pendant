@@ -434,10 +434,12 @@ final class SyncEngine {
     private var outOfRange: OutOfRange?
     /// The radio confirmed the physical connection. A later timeout is a real failure.
     private var linked = false
-    /// The unresolved pairing problem. Mirrored into automatic sync's saved state, which a relaunch reads back.
-    private(set) var pairingTrouble: KeeperPairingTrouble? {
-        didSet { automation?.setPairing(pairingTrouble) }
+    /// Unresolved pairing problems. Mirrored into automatic sync's saved state, which a relaunch reads back.
+    private var pairingTroubles = KeeperPairingTroubles() {
+        didSet { automation?.setPairing(pairingTroubles) }
     }
+    /// Pairing errors seen by this process, so a page received before one can't clear it.
+    private var pairingErrors = 0
     /// This connection ended in a pairing error that retrying can't fix, so the attempt doesn't reconnect.
     private var pairingEndedConnection = false
     private var requestedCharging = false
@@ -606,7 +608,7 @@ final class SyncEngine {
          diagnosticsWork: (any ArchiveWork)? = nil, revokePermit: (@MainActor () throws -> Void)? = nil) {
         self.revokePermit = revokePermit
         self.automation = automation
-        self.pairingTrouble = automation?.state.pairing
+        self.pairingTroubles = automation?.state.pairing ?? .init()
         self.work = work
         self.protectedDataAvailable = protectedDataAvailable
         self.openArchive = openArchive
@@ -679,7 +681,9 @@ final class SyncEngine {
             if interruptedSyncMessage != nil { return "Download interrupted. Reconnecting to your Pendant…" }
             return nil
         }
-        if journalProblem == nil, !diskFull, !ioFaulted, let pairingTrouble { return pairingTrouble.notice }
+        if journalProblem == nil, !diskFull, !ioFaulted, let pairingTrouble {
+            return KeeperPairingHelp.notice(pairingOutlook(pairingTrouble))
+        }
         if journalProblem != nil || diskFull || ioFaulted || (recoveryNeeded && !waitingForReturn) {
             return "Sync paused. Open Pendant › Sync for details."
         }
@@ -693,24 +697,47 @@ final class SyncEngine {
     }
 
     /// Steps for a pairing problem, shown between attempts until the Pendant answers.
-    var pairingHelp: KeeperPairingHelp? { phase == .idle ? pairingTrouble?.help : nil }
-
-    /// Automatic work waits for the Pendant to answer an attempt the owner starts.
-    private var pairingStopped: Bool { pairingTrouble?.stopped == true }
-
-    private func notePairing(_ problem: KeeperPairingProblem) {
-        var next = pairingTrouble ?? KeeperPairingTrouble(problem, at: now())
-        if pairingTrouble != nil { next.add(problem, at: now()) }
-        pairingTrouble = next
-        pairingEndedConnection = next.stopped
-        recordBluetoothDiagnostic(detail: "Pairing problem: \(problem.code). Automatic retries \(next.stopped ? "stopped" : "continue").")
+    var pairingHelp: KeeperPairingHelp? {
+        guard phase == .idle, let pairingTrouble else { return nil }
+        return KeeperPairingHelp(pairingTrouble.problem, pairingOutlook(pairingTrouble))
     }
 
-    /// A complete message from the Pendant is the proof that the connection got past pairing. Discovery and
-    /// notifications can succeed first and the first write still be refused.
+    /// The recorder the next connection without the owner's choice would go to: an interrupted batch's first, then a
+    /// pending storage check's, then the current Pendant. The first two can belong to a different recorder.
+    private var nextRecorder: UUID? {
+        if recoveryNeeded { return journal.active?.peripheral }
+        if storagePending, !reconciliationBlocked, let pending = freeing?.pendingScope { return UUID(uuidString: pending.device) }
+        return pendant?.id
+    }
+
+    /// The unresolved pairing problem of that recorder. Another recorder's neither shows nor holds anything.
+    var pairingTrouble: KeeperPairingTrouble? { pairingTroubles[nextRecorder] }
+
+    /// Set while that problem keeps automatic work off its normal schedule.
+    private var pairingLimit: KeeperPairingTrouble? { pairingTrouble.flatMap { $0.limited ? $0 : nil } }
+
+    private func pairingOutlook(_ trouble: KeeperPairingTrouble) -> KeeperPairingHelp.Outlook {
+        guard automation?.state.enabled == true else { return .ownerOnly }
+        if trouble.retries == .stopped { return .stopped }
+        if recoveryNeeded && !waitingForReturn { return .ownerOnly }
+        return trouble.retries == .lessOften ? .lessOften : .usual
+    }
+
+    private func notePairing(_ problem: KeeperPairingProblem, on recorder: UUID?) {
+        guard let recorder else { return }
+        pairingErrors += 1
+        var next = pairingTroubles[recorder] ?? KeeperPairingTrouble(problem, recorder: recorder, at: now())
+        if pairingTroubles[recorder] != nil { next.add(problem, at: now()) }
+        pairingTroubles[recorder] = next
+        pairingEndedConnection = next.limited
+        recordBluetoothDiagnostic(detail: "Pairing problem: \(problem.code). Automatic retries: \(next.retries.rawValue).")
+    }
+
+    /// Called once Keeper accepts a reply or a page on the current connection: the proof that it got past pairing.
+    /// Discovery and notifications can succeed first and the first write still be refused.
     private func pairingWorks() {
-        guard pairingTrouble != nil else { return }
-        pairingTrouble = nil
+        guard let target, pairingTroubles[target] != nil else { return }
+        pairingTroubles[target] = nil
         pairingEndedConnection = false
         recordBluetoothDiagnostic(detail: "The Pendant answered. Pairing problem cleared.")
     }
@@ -794,8 +821,9 @@ final class SyncEngine {
                     // Launch still does its usual STOP first. If the recorder is away,
                     // its later return must be able to finish that cleanup.
                     returningBatch = resumableBatch
-                    // After a pairing problem the STOP waits for the owner. The batch gate stays closed until then.
-                    if !pairingStopped { begin(.cleanup(thenSync: false)) }
+                    // Also after a pairing problem: the Pendant may still be sending. Only this one attempt; what
+                    // follows it waits as that problem requires.
+                    begin(.cleanup(thenSync: false))
                 }
             } else {
                 wakeAutomatic(.launch)
@@ -1139,16 +1167,23 @@ final class SyncEngine {
             case .sync: return attempt == .automatic ? "In progress" : "After current sync"
             }
         }
-        if pairingStopped { return "After Bluetooth pairing is fixed" }
+        if pairingTrouble?.retries == .stopped { return "After Bluetooth pairing is fixed" }
         if waitingForReturn {
-            if backoffPending, let retry = automation?.state.retryAt { return retry.formatted() }
+            if backoffPending, let retry = pairingLimit?.nextCheck(at: now()) ?? automation?.state.retryAt { return retry.formatted() }
+            if pairingLimit != nil, automaticArchiveReady { return "Next available wake" }
             return automaticArchiveReady ? "When Pendant reconnects" : "When archive is ready"
         }
         if recoveryNeeded || journalProblem != nil { return "After recovery" }
         if diskFull { return "After freeing space" }
         if !automaticArchiveReady { return protectedDataAvailable ? "Waiting for archive" : "After unlock" }
-        if let next = automation?.nextExpected, next > now() { return next.formatted() }
+        if let next = nextAutomatic, next > now() { return next.formatted() }
         return "Next available wake"
+    }
+
+    /// When the timer next tries. Nil when nothing is scheduled.
+    private var nextAutomatic: Date? {
+        if let pairingLimit { return automation?.state.enabled == true ? pairingLimit.nextCheck(at: now()) : nil }
+        return automation?.nextExpected
     }
 
     func setAutomaticEnabled(_ value: Bool) {
@@ -1197,7 +1232,7 @@ final class SyncEngine {
             // Like a sync, an automatic check waits out the spacing and a real fault's backoff; the timer is set
             // for the later of the two. The owner's queued Sync now waits for neither.
             guard !isBusy, ownerRequestedReconciliation
-                    || (nextReconciliation.map({ $0 <= now() }) ?? true) && !backoffPending else { return }
+                    || (pairingLimit != nil || nextReconciliation.map({ $0 <= now() }) ?? true) && !backoffPending else { return }
             reconciliationRequested = true
             switch beginReconciliationIfReady() {
             case .deferred: pendingWakes = wakes
@@ -1208,11 +1243,11 @@ final class SyncEngine {
             }
             return
         }
-        if !pairingStopped, resumeAutoFreeIfReady() { return }
+        if pairingLimit == nil, resumeAutoFreeIfReady() { return }
         guard let automation, launched else { return }
         let decision = automation.decision(trigger, now: now(), busy: isBusy,
             ready: pendant != nil && automaticArchiveReady && !exporting,
-            recovery: recoveryNeeded || journalProblem != nil, diskFull: diskFull)
+            recovery: recoveryNeeded || journalProblem != nil, diskFull: diskFull, pairing: pairingTrouble)
         switch decision {
         case .start:
             if protectedDataAvailable, !storagePending,
@@ -1242,7 +1277,7 @@ final class SyncEngine {
             // Spend one immediate return wake. If that search itself misses,
             // a fresh standby callback must not start an unbounded reconnect loop.
             let returned = wakes.contains(.reconnect)
-            if let check = recoveryCheck, check > now(), !returned || retryingReturn {
+            if pairingLimit == nil, let check = recoveryCheck, check > now(), !returned || retryingReturn {
                 if returned {
                     pendingWakes.insert(.reconnect)
                     scheduleReturnCheck(check, automation: automation)
@@ -1272,7 +1307,7 @@ final class SyncEngine {
         let time = now()
         guard let automation, automation.services.isInBackground, launched,
               automation.state.enabled, automation.state.qualified, pendant != nil,
-              let due = automation.nextExpected, due <= time,
+              let due = nextAutomatic, due <= time,
               lastCancellation.map({ time.timeIntervalSince($0) >= AutoSyncScheduler.appSwitchSpacing }) ?? true,
               !isBusy, activeFreeingJobs == 0, !maintainingStorage, refreshCompletion == nil, pendingWakes.isEmpty,
               !storagePending, !(protectedDataAvailable && autoFreeWaitingForUnlock), !exporting, !archiveOpening,
@@ -1296,9 +1331,8 @@ final class SyncEngine {
             let skip: String?
             if !automation.state.enabled || !automation.state.qualified { skip = "automatic sync off" }
             else if !automation.services.isInBackground { skip = "app active" }
-            else if pairingStopped { skip = "Bluetooth pairing problem" }
-            else if backoffPending { skip = "retry delay" }
-            else if time < due { skip = "recent check or wake" }
+            else if backoffPending { skip = pairingLimit != nil ? "Bluetooth pairing problem" : "retry delay" }
+            else if time < due, pairingLimit == nil { skip = "recent check or wake" }
             else if let lastCancellation, time.timeIntervalSince(lastCancellation) < AutoSyncScheduler.appSwitchSpacing {
                 skip = "recent stop"
             } else if isBusy || refreshCompletion != nil { skip = "sync already running" }
@@ -1374,21 +1408,21 @@ final class SyncEngine {
         automation.alert(.recovery, active: enabled && ((recoveryNeeded && !waitingForReturn) || journalProblem != nil))
         automation.alert(.diskFull, active: enabled && diskFull)
         // Only once the attempt is over: a sync can still succeed after a refused clock write.
-        if enabled, pairingStopped, pairingTrouble?.alerted == false {
-            pairingTrouble?.alerted = true
-            automation.alertPairingStopped()
+        if enabled, let limit = pairingLimit, !limit.alerted {
+            pairingTroubles[limit.recorder]?.alerted = true
+            automation.alertPairing(stopped: limit.retries == .stopped)
         }
         let pendingRecorder = freeing?.pendingScope.flatMap { UUID(uuidString: $0.device) }
         let original = recoveryNeeded ? journal.active?.peripheral : (pendingRecorder ?? pendant?.id)
-        let id = enabled && journalProblem == nil && !pairingStopped ? original : nil
+        // iOS would keep retrying a standing connection, so a limited recorder gets none.
+        let id = enabled && journalProblem == nil && pairingTroubles[original]?.limited != true ? original : nil
         let generation = UUID()
         standbyGeneration = generation
         radio.standby(id) { [weak self] recorder, link in
             guard let self, self.standbyGeneration == generation, recorder == id, !self.isBusy else { return }
             if case let .pairingFailed(problem) = link {
-                self.notePairing(problem)
-                // Releases the standing connection, which iOS would otherwise keep retrying.
-                if self.pairingStopped { self.configureAutomation() }
+                self.notePairing(problem, on: recorder)
+                if self.pairingTroubles[recorder]?.limited == true { self.configureAutomation() }
                 return
             }
             // Re-arming after an unreachable attempt clears the radio's loss flag. A pending connect that then
@@ -1399,8 +1433,13 @@ final class SyncEngine {
         }
         // A pending storage check waits for both its own spacing and a real fault's retry.
         let reconciliation = [nextReconciliation, backoffPending ? automation.state.retryAt : nil].compactMap { $0 }.max()
-        guard id != nil, !isBusy, automaticArchiveReady, !diskFull else { return }
-        if recoveryNeeded {
+        guard enabled, journalProblem == nil, original != nil, !isBusy, automaticArchiveReady, !diskFull else { return }
+        if let limit = pairingLimit {
+            guard !recoveryNeeded || waitingForReturn, let check = limit.nextCheck(at: now()) else { return }
+            autoTimer = scheduler.after(max(1, check.timeIntervalSince(now()))) { [weak self] in
+                self?.wakeAutomatic(.interval)
+            }
+        } else if recoveryNeeded {
             guard waitingForReturn, let check = recoveryCheck else { return }
             // After the initial retry, an absent recorder only needs normal polling.
             // A real return can still bring the timer forward to the spacing limit.
@@ -1418,9 +1457,9 @@ final class SyncEngine {
     /// A real fault's retry that automatic work waits for. An owner's action is not held.
     /// Turning automatic sync off does not cancel a saved retry: a pending storage check still runs on launch,
     /// foreground, unlock and refresh wakes while it is off, so those implicit checks wait for the retry too.
-    /// A pairing problem that stopped automatic retries holds the same work, until the Pendant answers.
+    /// A pairing problem that limits automatic retries holds the same work, and its own schedule replaces the retry.
     private var backoffPending: Bool {
-        if pairingStopped { return true }
+        if let pairingLimit { return pairingLimit.holds(at: now()) }
         guard let retry = automation?.state.retryAt else { return false }
         return retry > now()
     }
@@ -1652,7 +1691,7 @@ final class SyncEngine {
                 }
                 self.startDueMaintenance()
                 if self.maintainingStorage { return }
-                if !deferred, !self.pairingStopped, self.resumeAutoFreeIfReady() { return }
+                if !deferred, self.pairingLimit == nil, self.resumeAutoFreeIfReady() { return }
                 if !deferred, !self.pendingWakes.isEmpty, self.automaticArchiveReady {
                     let wakes = self.pendingWakes
                     self.pendingWakes = []
@@ -2958,6 +2997,7 @@ final class SyncEngine {
         }
         guard let wanted else { startChoosing(); return }
         target = wanted
+        pairingTroubles[wanted]?.tried(at: now())
         phase = .finding
         switch next {
         case .sync: message = "Looking for your Pendant…"
@@ -3083,8 +3123,7 @@ final class SyncEngine {
     private func receive(_ event: KeeperRadioEvent, heldEvidence: EnvelopeEvidence? = nil, receivedAt: Date? = nil) {
         guard phase != .idle else { return }
         // Noted here and nowhere else. The event that ends the connection follows and is handled as always.
-        if case let .pairing(problem) = event { notePairing(problem); return }
-        if case .payload = event { pairingWorks() }
+        if case let .pairing(problem) = event { notePairing(problem, on: target); return }
         // A timed-out reply may still arrive before START's write response.
         // Exempt exactly one matching response alone, never mixed traffic.
         if case .payload(let bytes) = event, let request = clockRequest,
@@ -3252,7 +3291,7 @@ final class SyncEngine {
                 }
             case let .payload(data):
                 switch phase {
-                case .freeing: try reserved?.receive(data)
+                case .freeing: if try reserved?.receive(data) == true { pairingWorks() }
                 case .checkingStatus: try preflight(data)
                 case .receiving: capture(data, receivedAt: receivedAt ?? now())
                 case .stopping:
@@ -3440,6 +3479,7 @@ final class SyncEngine {
         preflightRequest = nil
         cancelTimer()
         guard let target else { throw JournalError.wrongRecorder }
+        pairingWorks()
         // Display only. Don't infer that audio was received from the mode.
         observedRecording = TrialStorageSnapshot.recordingMode(data, requestID: request).map {
             RecordingObservation(pendantID: target, mode: $0, observed: receivedAt)
@@ -3868,6 +3908,7 @@ final class SyncEngine {
             holdReleaseFailed("a page could not be passed to the archive")
             return
         }
+        let generation = connection, errors = pairingErrors
         work.submit({
             var results: [IngestResult] = []
             do {
@@ -3880,6 +3921,13 @@ final class SyncEngine {
             } catch { return (results, error.localizedDescription, nil) }
         }) { [weak self] response in
             guard let self, self.journal.active?.id == record.id else { return }
+            let accepted = self.receivedIndices.count
+            defer {
+                // The archive can answer after a later error or on a later connection. Neither is proof.
+                if self.receivedIndices.count > accepted, self.connection == generation, self.pairingErrors == errors {
+                    self.pairingWorks()
+                }
+            }
             switch response {
             case let .success((results, error, invalidated)):
                 self.didCapture(results, malformed: !parsed.complete, failure: error, invalidated: invalidated)
@@ -4044,6 +4092,7 @@ final class SyncEngine {
         guard let request = stopStatusRequest, let target,
               (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) == true,
               let record = journal.active, record.batchMayBeActive else { return }
+        pairingWorks()
         // Only a batch this attempt confirmed may wait for its own release; cleanup never does.
         try settleHold(record, "its batch was confirmed off", releaseQueued: phase == .stopping)
         try store.clearGate(peripheral: target, requestID: request, fresh: purpose == .freshStatus)
@@ -4456,7 +4505,7 @@ final class SyncEngine {
         recoveryCheck = retryReturn ? now().addingTimeInterval(AutoSyncScheduler.appSwitchSpacing) : nil
         usedImmediateResume = false
         recoveryExpired = false
-        if retryReturn, !pairingStopped {
+        if retryReturn, pairingLimit == nil {
             message = text + " Keeper will retry automatically with your original Pendant nearby."
         } else {
             message = gate
@@ -4495,7 +4544,7 @@ final class SyncEngine {
                     automation.unreachable(now: now())
                     message = Self.notInRange
                     checkedOutOfRange = outOfRange == .timedOut
-                } else { automation.failed(now: now()) }
+                } else { automation.failed(now: now(), alerting: pairingTroubles[target]?.limited != true) }
             }
         }
         attempt = nil
