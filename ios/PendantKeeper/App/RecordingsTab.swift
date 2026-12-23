@@ -422,7 +422,9 @@ struct KeeperLibraryUnavailable: View {
     @Environment(KeeperAutomation.self) private var automation
 
     var body: some View {
-        if engine.ioFaulted && !engine.recoveringArchive {
+        if engine.recoveringArchive {
+            ProgressView("Recovering recording archive…")
+        } else if engine.ioFaulted {
             ContentUnavailableView {
                 Label("Archive Needs Recovery", systemImage: "exclamationmark.triangle")
             } description: {

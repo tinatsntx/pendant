@@ -267,7 +267,8 @@ final class SyncEngine {
     private(set) var libraryProblem: String?
     private(set) var diskFull = false
     private(set) var ioFaulted = false
-    private(set) var archiveStoppedForProtection = false
+    private(set) var archiveProtectionReason: String?
+    var archiveStoppedForProtection: Bool { archiveProtectionReason != nil }
     private(set) var archivePausedUnlocked = false
     private(set) var lastFaultDetail: String?
     private(set) var recoveringArchive = false { didSet { notifyKeepScreenAwakeIfNeeded() } }
@@ -653,6 +654,7 @@ final class SyncEngine {
         if archiveOpening {
             return library == nil ? "Opening the recording archive…" : "Preparing archive files and backup settings…"
         }
+        if let archiveProtectionReason { return archiveProtectionReason }
         if !archiveReady && summary.state == String(describing: ArchiveState.ready) {
             return "Checking the recording archive…"
         }
@@ -1510,6 +1512,7 @@ final class SyncEngine {
         guard phase == .idle, diskFull, !recoveringArchive, protectedDataAvailable, let library else { return }
         recoveringArchive = true
         archiveReady = false
+        libraryProblem = nil
         work.submit({
             try library.retryAfterFreeingSpace()
             return (state: library.state, indexed: library.indexed, lastFault: library.archive.lastFaultDetail,
@@ -1519,6 +1522,7 @@ final class SyncEngine {
             self.recoveringArchive = false
             switch result {
             case .success(let readiness) where readiness.state == .ready && self.protectedDataAvailable:
+                self.libraryProblem = nil
                 self.lastFaultDetail = readiness.lastFault
                 let hadFreeing = self.freeing != nil
                 self.installFreeing(for: library)
@@ -1533,9 +1537,11 @@ final class SyncEngine {
             case .success(let readiness):
                 self.lastFaultDetail = readiness.lastFault
                 self.freeingAvailable = false
+                self.updateArchiveReadiness(state: readiness.state, indexed: readiness.indexed)
             case .failure(let error):
                 self.freeingAvailable = false
-                self.message = error.localizedDescription
+                self.libraryProblem = "Archive recovery failed: \(error.localizedDescription)"
+                self.message = self.libraryProblem ?? ""
             }
             self.refreshSummary()
         }
@@ -1589,8 +1595,16 @@ final class SyncEngine {
         lockedCaptureReady = indexed && (state == .ready || state == .paused) && libraryProblem == nil
         diskFull = state == .faulted(.diskFull)
         ioFaulted = state == .faulted(.io)
-        archiveStoppedForProtection = state == .faulted(.integrity) || state == .faulted(.legacyWriter)
-            || state == .faulted(.conflictingReplay)
+        switch state {
+        case .faulted(.integrity):
+            archiveProtectionReason = "Keeper could not verify the archive."
+        case .faulted(.legacyWriter):
+            archiveProtectionReason = "An earlier version left a lock that Keeper cannot safely clear."
+        case .faulted(.conflictingReplay):
+            archiveProtectionReason = "Keeper found conflicting data or files in the archive’s quarantine folder."
+        default:
+            archiveProtectionReason = nil
+        }
         archivePausedUnlocked = state == .paused && protectedDataAvailable && libraryProblem == nil
     }
 

@@ -761,16 +761,70 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
     }
 
     func testProtectedArchiveFaultsHaveNoGenericRetry() async throws {
-        for fault in [ArchiveFault.integrity, .legacyWriter, .conflictingReplay] {
+        for (fault, reason) in [
+            (ArchiveFault.integrity, "Keeper could not verify the archive."),
+            (.legacyWriter, "An earlier version left a lock that Keeper cannot safely clear."),
+            (.conflictingReplay, "Keeper found conflicting data or files in the archive’s quarantine folder.")
+        ] {
             let h = try Harness(cold: true)
             defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
             try Archive(root: h.archiveRoot, backupRoot: nil).close()
             try Data(fault.rawValue.utf8).write(to: h.archiveRoot.appending(path: ".fault"))
+            try Data("Synthetic detail".utf8).write(to: h.archiveRoot.appending(path: ".last-fault.txt"))
             h.engine.launch()
             XCTAssertTrue(h.engine.archiveStoppedForProtection)
+            XCTAssertEqual(h.engine.archiveSetupMessage, reason)
+            XCTAssertEqual(h.engine.lastFaultDetail, "Synthetic detail")
             XCTAssertFalse(h.engine.diskFull || h.engine.ioFaulted || h.engine.archivePausedUnlocked)
             XCTAssertFalse(h.engine.archiveReady)
         }
+    }
+
+    func testDiskFullRetrySwitchesFaultBeforeSummaryRefresh() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work, cold: true)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try Archive(root: h.archiveRoot, backupRoot: nil).close()
+        try Data("diskFull".utf8).write(to: h.archiveRoot.appending(path: ".fault"))
+        try FileManager.default.createDirectory(at: h.archiveRoot.appending(path: ".writer-lock"),
+                                                withIntermediateDirectories: false)
+        h.engine.launch()
+        XCTAssertTrue(h.engine.diskFull)
+        work.hold = true
+        h.engine.retryAfterFreeingSpace()
+        XCTAssertTrue(h.engine.recoveringArchive)
+        work.runNext()
+        XCTAssertFalse(h.engine.recoveringArchive)
+        XCTAssertFalse(h.engine.diskFull)
+        XCTAssertTrue(h.engine.archiveStoppedForProtection)
+        let pending = work.pendingCount
+        h.engine.retryAfterFreeingSpace()
+        XCTAssertEqual(work.pendingCount, pending)
+        work.drain()
+        XCTAssertEqual(h.engine.library?.state, .faulted(.legacyWriter))
+    }
+
+    func testDiskFullRetryIndexFailureAllowsRetryOpeningLibrary() async throws {
+        let h = try Harness(cold: true)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try Archive(root: h.archiveRoot, backupRoot: nil).close()
+        try Data("diskFull".utf8).write(to: h.archiveRoot.appending(path: ".fault"))
+        let blocker = h.archiveRoot.appending(path: "unverified")
+        try Data([0]).write(to: blocker)
+        var schedules = 0
+        h.engine.onArchiveNeedsScheduling = { _ in schedules += 1 }
+        h.engine.launch()
+        h.engine.retryAfterFreeingSpace()
+        XCTAssertEqual(h.engine.library?.state, .ready)
+        XCTAssertFalse(h.engine.diskFull)
+        XCTAssertFalse(h.engine.archiveReady)
+        XCTAssertNotNil(h.engine.libraryProblem)
+        XCTAssertEqual(schedules, 0)
+        try FileManager.default.removeItem(at: blocker)
+        h.engine.retryArchivePreparation()
+        XCTAssertNil(h.engine.libraryProblem)
+        XCTAssertTrue(h.engine.archiveReady)
+        XCTAssertEqual(schedules, 1)
     }
 
     func testDiskFullRetrySchedulesOnceWithCompletedDates() async throws {

@@ -32,9 +32,12 @@ struct DiagnosticsView: View {
                 Text("Saves a plain-text report to Files › On My iPhone › \(KeeperAppName.display) › Exports and opens the share sheet. Includes app state, archive health, fault details, sync history, and Bluetooth events. Contains no audio, transcripts, or AI notes.")
             }
 
-            if (engine.ioFaulted || engine.archivePausedUnlocked) && engine.phase == .idle {
-                Section("Archive recovery") {
-                    if engine.ioFaulted {
+            if engine.archiveStoppedForProtection || ((engine.ioFaulted || engine.archivePausedUnlocked) && engine.phase == .idle) {
+                Section(engine.archiveStoppedForProtection ? "Archive stopped" : "Archive recovery") {
+                    if let reason = engine.archiveProtectionReason {
+                        Text(reason)
+                        Text("Do not delete Keeper. The diagnostic report above includes archive details.")
+                    } else if engine.ioFaulted {
                         if engine.recoveringArchive {
                             HStack { ProgressView(); Text("Recovering archive…").foregroundStyle(.secondary) }
                         } else {

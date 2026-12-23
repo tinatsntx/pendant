@@ -133,12 +133,11 @@ struct SyncTab: View {
                     } else {
                         HStack { ProgressView(); Text("Finishing safely…").foregroundStyle(.secondary) }
                     }
-                    if engine.diskFull && engine.phase == .idle {
-                        Button("Retry after freeing iPhone space") { engine.retryAfterFreeingSpace() }
-                    }
-                    if engine.ioFaulted && engine.phase == .idle {
+                    if (engine.diskFull || engine.ioFaulted) && engine.phase == .idle {
                         if engine.recoveringArchive {
                             HStack { ProgressView(); Text("Recovering library…").foregroundStyle(.secondary) }
+                        } else if engine.diskFull {
+                            Button("Retry after freeing iPhone space") { engine.retryAfterFreeingSpace() }
                         } else {
                             Button("Recover library") { engine.retryAfterIOFault() }
                         }
@@ -344,7 +343,14 @@ struct ArchiveTab: View {
                         LabeledContent("Days recorded", value: "0")
                     }
                     LabeledContent("Saved pages", value: engine.summary.pages.formatted())
-                    if engine.libraryProblem != nil || !engine.archiveReady {
+                    if let reason = engine.archiveProtectionReason {
+                        LabeledContent("Library status", value: "Stopped to protect your recordings")
+                        Text(reason)
+                        Text("Do not delete Keeper. Open Diagnostics below to export or copy the diagnostic report.")
+                        if let detail = engine.lastFaultDetail {
+                            Text(detail).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    } else if engine.libraryProblem != nil || !engine.archiveReady {
                         LabeledContent("Library status", value: engine.libraryProblem == nil
                                        ? (engine.archiveSetupMessage ?? engine.summary.state) : "Unavailable")
                     }
@@ -418,7 +424,9 @@ struct ArchiveTab: View {
                         if let library = engine.library { automation.schedule(in: library) }
                         automation.retryRecent()
                     }
-                    if engine.showsRecordingUpdate && engine.protectedDataAvailable {
+                    if engine.archiveStoppedForProtection {
+                        Text("Transcripts are unavailable while the archive is stopped.").font(.footnote)
+                    } else if engine.showsRecordingUpdate && engine.protectedDataAvailable {
                         Text("Recordings are still updating. This setting will apply when the update finishes.")
                             .font(.footnote)
                     } else if let problem = automation.problem ?? engine.libraryProblem {
