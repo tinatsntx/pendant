@@ -2,6 +2,7 @@
 import Foundation
 import Observation
 import PendantConversations
+import PendantCore
 import PendantModels
 import PendantTranscripts
 import PendantTranscriptsUI
@@ -41,6 +42,8 @@ final class KeeperAutomation {
     }
 
     private func coordinator(for library: KeeperArchive) throws -> KeeperAutoTranscription {
+        // Settings can request a rescan directly, outside the engine's scheduler.
+        guard try RecordingTime.backfillComplete(in: library.root) else { throw KeeperArchiveError.notIndexed }
         if archive !== library {
             scheduling?.cancel()
             stopRecentWork(.paused(.archive))

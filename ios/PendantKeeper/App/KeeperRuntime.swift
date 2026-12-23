@@ -309,6 +309,9 @@ enum KeeperDiagnosticReport {
         lines.append("Archive live state: \(engine.library.map { String(describing: $0.state) } ?? "nil")")
         lines.append("Archive indexed: \(engine.library.map { String($0.indexed) } ?? "nil")")
         lines.append("archiveOpening: \(engine.archiveOpening), recoveringArchive: \(engine.recoveringArchive), exporting: \(engine.exporting)")
+        let dates = engine.recordingDates
+        let status = dates.complete ? "complete" : engine.recordingUpdatePause.map { "paused (\($0))" } ?? "running"
+        lines.append("Recording dates: \(dates.done)/\(dates.total) pages, \(status), last error: \(engine.lastRecordingUpdateError ?? "none")")
         if let exp = engine.exportProgress {
             lines.append("exportProgress: \(exp.stage) (\(exp.completed)/\(exp.total))")
         }

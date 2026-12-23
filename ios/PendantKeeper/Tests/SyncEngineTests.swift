@@ -716,7 +716,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(h.engine.canSync)
     }
 
-    func testColdArchiveBackfillsBeforeReadinessAndScheduling() async throws {
+    func testColdArchiveOpensBeforeDateUpdateButDefersScheduling() async throws {
         let work = BufferedWork()
         work.hold = true
         let h = try Harness(work: work, cold: true)
@@ -737,11 +737,156 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(h.engine.archiveReady)
         XCTAssertFalse(scheduled)
         work.runNext()
-        XCTAssertTrue(try RecordingTime.backfillComplete(in: h.archiveRoot))
+        XCTAssertFalse(try RecordingTime.backfillComplete(in: h.archiveRoot))
         XCTAssertFalse(h.engine.archiveReady)
+        work.runNext()
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertFalse(h.engine.archiveOpening)
+        XCTAssertFalse(try RecordingTime.backfillComplete(in: h.archiveRoot))
+        XCTAssertFalse(scheduled)
         work.drain()
         XCTAssertTrue(h.engine.archiveReady)
         XCTAssertTrue(scheduled)
+    }
+
+    func testDateUpdateYieldsToFreeingSyncStopLockAndExpiryWhileReadersWait() async throws {
+        let work = BufferedWork()
+        work.hold = true
+        let h = try Harness(work: work, cold: true)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let scope = try PageScope(device: device.uuidString, session: 3, epoch: KeeperArchive.epoch)
+        let legacy = try Archive(root: h.archiveRoot, backupRoot: nil)
+        for i: UInt32 in 1...100 {
+            try legacy.capture(storageBuffer: page(i, stamp: 1_700_000_000_000), scope: scope, index: i, day: "2023-11-14")
+        }
+        legacy.close()
+        try FileManager.default.removeItem(at: h.archiveRoot.appending(path: "clock-holds"))
+        try h.store.remember(.init(id: device, name: "Synthetic Pendant"))
+        h.engine.reloadJournal()
+        h.engine.setStorageForeground(true)
+        var schedules = 0
+        h.engine.onArchiveNeedsScheduling = { _ in schedules += 1 }
+        h.engine.launch()
+        while work.pendingCount > 0 && h.engine.recordingDates.done == 0 { work.runNext() }
+        let partial = h.engine.recordingDates.done
+        XCTAssertTrue((1...32).contains(partial))
+        XCTAssertFalse(try RecordingTime.backfillComplete(in: h.archiveRoot))
+        XCTAssertEqual(schedules, 0)
+        guard !h.engine.recordingDates.complete else { return }
+        XCTAssertTrue(h.engine.canFreeArchivedBacklog)
+        XCTAssertTrue(h.engine.canToggleAutoFreeAfterSync)
+        XCTAssertFalse(h.engine.canRunStorageMaintenanceNow)
+        XCTAssertEqual(RecentSpeechObserver.access(engine: h.engine, available: true), .blocked)
+        h.engine.freeArchivedPendantStorage()
+        XCTAssertTrue(h.engine.isFreeingBacklog)
+        work.drain()
+        XCTAssertEqual(h.engine.recordingDates.done, partial)
+        work.hold = true
+        h.engine.cancel()
+        XCTAssertEqual(h.engine.phase, .idle)
+        work.hold = false
+        startSync(h, oldest: 101, newest: 102)
+        work.drain()
+        XCTAssertEqual(h.engine.recordingDates.done, partial)
+        deliver(h, [101])
+        h.engine.cancel()
+        work.hold = true
+        confirmStop(h)
+        h.engine.setProtectedDataAvailable(false)
+        work.drain()
+        XCTAssertFalse(try RecordingTime.backfillComplete(in: h.archiveRoot))
+        XCTAssertEqual(h.engine.recordingDates.done, partial)
+        work.hold = true
+        h.engine.setProtectedDataAvailable(true)
+        while work.pendingCount > 0 && h.engine.recordingDates.done == partial { work.runNext() }
+        XCTAssertGreaterThan(h.engine.recordingDates.done, partial)
+        h.engine.backgroundTimeExpiring()
+        let paused = h.engine.recordingDates.done
+        work.drain()
+        XCTAssertEqual(h.engine.recordingDates.done, paused)
+        XCTAssertNotNil(h.engine.recordingUpdatePause)
+        XCTAssertFalse(try RecordingTime.backfillComplete(in: h.archiveRoot))
+        XCTAssertEqual(schedules, 0)
+        work.hold = true
+        h.engine.returnToForeground(protectedDataAvailable: true)
+        let (entered, signal) = AsyncStream<Void>.makeStream()
+        var returned = false
+        let reader = Task {
+            signal.finish()
+            try await h.engine.waitForRecordingUpdate()
+            _ = try await h.engine.archiveForProcessing()
+            returned = true
+        }
+        for await _ in entered {}
+        XCTAssertFalse(returned)
+        work.drain()
+        try await reader.value
+        XCTAssertTrue(returned)
+        XCTAssertEqual(schedules, 1)
+        XCTAssertEqual(h.engine.recordingDates.done, 101)
+        XCTAssertTrue(try RecordingTime.backfillComplete(in: h.archiveRoot))
+        for i: UInt32 in 1...100 {
+            XCTAssertEqual(RecordingTime.trustedDate(in: h.archiveRoot, scope: scope, index: i),
+                           Date(timeIntervalSince1970: 1_700_000_000))
+        }
+    }
+
+    func testAutoFreeStartsAfterVerifiedSyncBeforeDateUpdateFinishes() async throws {
+        let work = BufferedWork()
+        work.hold = true
+        let h = try Harness(work: work, cold: true)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let scope = try PageScope(device: device.uuidString, session: 3, epoch: KeeperArchive.epoch)
+        let legacy = try Archive(root: h.archiveRoot, backupRoot: nil)
+        try legacy.capture(storageBuffer: page(1), scope: scope, index: 1, day: "2025-06-15")
+        legacy.close()
+        try FileManager.default.removeItem(at: h.archiveRoot.appending(path: "clock-holds"))
+        try h.store.remember(.init(id: device, name: "Synthetic Pendant"))
+        h.engine.reloadJournal()
+        h.engine.setStorageForeground(true)
+        h.engine.launch()
+        while !h.engine.archiveReady && work.pendingCount > 0 { work.runNext() }
+        XCTAssertFalse(try RecordingTime.backfillComplete(in: h.archiveRoot))
+        h.engine.setAutoFreeAfterSync(true)
+        work.hold = false
+        startSync(h, oldest: 2, newest: 67, free: 935, total: 1000)
+        work.drain()
+        deliver(h, Array(2...66))
+        XCTAssertEqual(h.engine.phase, .stopping)
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(status(oldest: 2, newest: 67, request: h.radio.lastRequest, free: 935, total: 1000)))
+        XCTAssertTrue(h.engine.isFreeingBacklog)
+        XCTAssertFalse(try RecordingTime.backfillComplete(in: h.archiveRoot))
+        h.engine.cancel()
+        let deadline = ContinuousClock.now + .seconds(10)
+        while h.engine.isBusy && ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertFalse(h.engine.isBusy)
+        XCTAssertTrue(try RecordingTime.backfillComplete(in: h.archiveRoot))
+    }
+
+    func testDateUpdateErrorLeavesSyncReadyAndRetryFinishes() async throws {
+        let h = try Harness(cold: true)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let scope = try PageScope(device: device.uuidString, session: 3, epoch: KeeperArchive.epoch)
+        let legacy = try Archive(root: h.archiveRoot, backupRoot: nil)
+        try legacy.capture(storageBuffer: page(1), scope: scope, index: 1, day: "2025-06-15")
+        legacy.close()
+        let marker = h.archiveRoot.appending(path: "clock-holds/backfill-v1")
+        try Data("invalid".utf8).write(to: marker)
+        var schedules = 0
+        h.engine.onArchiveNeedsScheduling = { _ in schedules += 1 }
+        h.engine.launch()
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertEqual(h.engine.library?.state, .ready)
+        XCTAssertNotNil(h.engine.recordingUpdateError)
+        XCTAssertEqual(schedules, 0)
+        do { _ = try await h.engine.archiveForProcessing(); XCTFail("Partial library escaped") }
+        catch KeeperArchiveError.notIndexed {}
+        try FileManager.default.removeItem(at: marker)
+        h.engine.retryRecordingUpdate()
+        XCTAssertTrue(try RecordingTime.backfillComplete(in: h.archiveRoot))
+        XCTAssertNil(h.engine.recordingUpdateError)
+        XCTAssertEqual(schedules, 1)
     }
 
     func testColdUnlockWaitsForBackfillEvenWithLockedWorkQueued() async throws {
