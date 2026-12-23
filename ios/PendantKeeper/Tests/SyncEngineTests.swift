@@ -458,7 +458,10 @@ private struct Harness {
         let plan = try archive.prepareBacklogFreeing(device: device.uuidString, epoch: KeeperArchive.epoch,
                                                      sessionLimit: .max, range: pages)
         XCTAssertEqual(plan.eligibleUpTo, pages.upperBound)
-        _ = try archive.checkBacklogAges(plan: plan, in: pages)
+        var next = pages.lowerBound
+        while next <= pages.upperBound {
+            next = try archive.startBacklogWaits(plan: plan, in: next...pages.upperBound).checkedThrough + 1
+        }
         clock.date += 86_400
     }
 }
@@ -13131,16 +13134,18 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         try await runAutoFree(.legacyHint, interrupted: .statusOnly)
     }
 
-    /// A simulated Pendant holding 1000...1099, with 1100 still open, whose pages were just downloaded.
+    /// A simulated Pendant holding 1000...1099 by default, with the next page still open, whose pages were just downloaded.
     @MainActor
     private final class AgingPendant {
         let h: Harness
         let services = AutomationSpy()
         var oldest: UInt32 = 1000
+        let open: UInt32
         var acks: [UInt32] = []
 
-        init() throws {
-            h = try Harness(services: services)
+        init(pages: UInt32 = 100, work: any ArchiveWork = ImmediateWork()) throws {
+            open = 1000 + pages
+            h = try Harness(work: work, services: services)
             h.engine.setStorageForeground(true)
             try h.store.remember(.init(id: device, name: "Synthetic Pendant"))
             h.engine.reloadJournal()
@@ -13165,8 +13170,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         }
 
         func reply() {
-            h.radio.send(.payload(status(oldest: oldest, newest: 1100, request: h.radio.lastRequest,
-                                         free: 1000 - UInt64(1100 - oldest), total: 1000, session: 50)))
+            h.radio.send(.payload(status(oldest: oldest, newest: open, request: h.radio.lastRequest,
+                                         free: 1000 - UInt64(open - oldest), total: 1000, session: 50)))
         }
 
         func connect() {
@@ -13179,7 +13184,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         func sync() async {
             h.engine.syncNow()
             connect()
-            h.radio.send(.payload(notification((oldest...1099).map(page))))
+            h.radio.send(.payload(notification((oldest..<open).map(page))))
             XCTAssertEqual(h.engine.phase, .stopping)
             h.radio.send(.wrote(.stopBatch))
             reply()
@@ -13213,6 +13218,117 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             KeeperDiagnosticReport.build(engine: h.engine).components(separatedBy: text).count - 1
         }
         func close() { h.close(); try? FileManager.default.removeItem(at: h.root) }
+
+        /// Puts the pages on the phone without a sync, so the manual path can be tested alone.
+        func save(_ pages: ClosedRange<UInt32>) throws {
+            let library = try XCTUnwrap(h.engine.library)
+            for index in pages { _ = try library.ingest(page(index), device: device) }
+            h.engine.refreshSummary()
+        }
+
+        /// Taps Free space on Pendant and answers up to the first status request.
+        func startManual() async {
+            h.engine.freeArchivedPendantStorage()
+            await openLink()
+        }
+        func openLink() async {
+            let before = h.radio.commands.count
+            h.radio.send(.found(device, "Synthetic Pendant"))
+            h.radio.ready()
+            await answer(after: before)
+        }
+        func answer(after count: Int) async {
+            for _ in 0..<500 where h.radio.commands.count == count { await Task.yield() }
+            XCTAssertEqual(h.radio.commands.last, .status)
+            h.radio.send(.statusWritten(h.radio.lastRequest))
+            reply()
+        }
+        func until(_ predicate: () -> Bool, line: UInt = #line) async {
+            for _ in 0..<2_000 where !predicate() { await Task.yield() }
+            XCTAssertTrue(predicate(), h.engine.message, line: line)
+        }
+    }
+
+    @MainActor
+    func testLostLinkOrStopWhileStartingWaitsNeverReconnects() async throws {
+        for stop in [false, true] {
+            let p = try AgingPendant(pages: 200)
+            defer { p.close() }
+            try p.save(1000...1199)
+            await p.startManual()
+            // The second call has started, with most of the backlog still to go.
+            await p.until { (try? p.stamped(1004)) == true }
+            XCTAssertEqual(p.h.engine.phase, .freeing)
+            XCTAssertFalse(try p.stamped(1135))
+            let lookups = p.h.radio.lookups.count
+            if stop { p.h.engine.cancel() } else { p.h.radio.send(.disconnected(nil, detail: nil)) }
+            await p.until { p.h.engine.phase == .idle }
+            for _ in 0..<100 { await Task.yield() }
+            XCTAssertEqual(p.h.engine.phase, .idle)
+            XCTAssertEqual(p.h.radio.lookups.count, lookups, "stop \(stop)")
+            XCTAssertEqual(p.diagnosed("Backlog free auto-reconnecting"), 0)
+            XCTAssertFalse(try p.stamped(1135))
+            XCTAssertTrue(p.acks.isEmpty)
+            let notice = p.h.engine.storageFreeingNotice ?? ""
+            XCTAssertTrue(stop ? notice == "Stopped." : notice.contains("Waiting until copies are a day old"), notice)
+        }
+    }
+
+    @MainActor
+    func testEveryWaitStartsAcrossSlicesAndFreedPagesDropTheirRecords() async throws {
+        let p = try AgingPendant(pages: 300)
+        defer { p.close() }
+        await p.sync()
+        XCTAssertTrue(p.acks.isEmpty)
+        for index in UInt32(1000)...1235 { XCTAssertTrue(try p.stamped(index), "\(index)") }
+        XCTAssertFalse(try p.stamped(1236))
+        p.h.clock.date += 86_400
+        await p.sync()
+        XCTAssertEqual(p.acks, [1031, 1235])
+        XCTAssertFalse(try (UInt32(1000)...1235).contains { try p.stamped($0) })
+    }
+
+    @MainActor
+    func testDamagedCopyBehindYoungOnesIsReportedAndNothingBehindItIsPrepared() async throws {
+        let p = try AgingPendant(pages: 200)
+        defer { p.close() }
+        try p.save(1000...1199)
+        let scope = try PageScope(device: device.uuidString, session: 50, epoch: KeeperArchive.epoch)
+        let entry = try XCTUnwrap(p.h.engine.library?.archive.committedEntry(scope: scope, index: 1010))
+        let file = p.h.archiveRoot.appending(path: entry.rawPath)
+        try Data(contentsOf: file).dropLast().write(to: file)
+        await p.startManual()
+        await p.settle()
+        XCTAssertTrue(try p.stamped(1009))
+        XCTAssertFalse(try p.stamped(1011) || p.stamped(1100))
+        let notice = p.h.engine.storageFreeingNotice ?? ""
+        XCTAssertTrue(notice.contains("Waiting until copies are a day old") && notice.contains("saved copy of page 1,010")
+            && notice.contains("Nothing was cleared"), notice)
+    }
+
+    @MainActor
+    func testWriteThatLandedBeforeTheLinkDroppedIsCounted() async throws {
+        let p = try AgingPendant()
+        defer { p.close() }
+        try p.save(1000...1031)
+        try p.h.ageCopies(1000...1031)
+        try p.save(1032...1099)
+        await p.startManual()
+        await p.until { p.acks == [1031] }
+        XCTAssertTrue(try p.stamped(1031), "nothing has confirmed the write yet")
+        // The Pendant applied the request, but the link closed before it could say so.
+        XCTAssertEqual(p.oldest, 1032)
+        p.h.radio.send(.disconnected(nil, detail: nil))
+        await p.until { p.h.engine.phase == .finding }
+        p.h.scheduler.fire()
+        await p.openLink()
+        await p.settle()
+        XCTAssertEqual(p.acks, [1031])
+        let notice = p.h.engine.storageFreeingNotice ?? ""
+        XCTAssertTrue(notice.hasPrefix("Freed 32 archived pages on Pendant. Waiting until copies are a day old"), notice)
+        XCTAssertFalse(notice.contains("Nothing was cleared"), notice)
+        XCTAssertFalse(try p.stamped(1000) || p.stamped(1031), "the new status confirmed they are gone")
+        XCTAssertTrue(try p.stamped(1032))
     }
 
     @MainActor
