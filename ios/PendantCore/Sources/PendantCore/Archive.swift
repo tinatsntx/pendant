@@ -411,7 +411,7 @@ public final class Archive {
                 // An empty archive has no legacy pages. Seal it before live capture
                 // so a subsequently lost live receipt can never be reconstructed.
                 guard recovered.entryCount == 0 else { return }
-                try local.writeOnce(RecordingTime.backfillVersion, to: RecordingTime.backfillMarker(in: root))
+                try local.writeBackfillMarker(in: root)
             }
             datesComplete = true
         } catch {
@@ -464,7 +464,7 @@ public final class Archive {
                     try LocalFiles.checkPath(lastDateReceipt)
                     try LocalFiles.finishBackfill(lastReceipt: lastDateReceipt)
                 }
-                try local.writeOnce(RecordingTime.backfillVersion, to: RecordingTime.backfillMarker(in: root))
+                try local.writeBackfillMarker(in: root)
                 datesComplete = true
                 return
             }
