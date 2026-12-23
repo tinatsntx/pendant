@@ -4,6 +4,7 @@ What changed in Pendant Keeper, newest first, by the day it reached `main`. Numb
 
 ## 2026-12-23
 
+- If the archive hits a storage problem, the recordings tabs show how to recover it again. The date update no longer stays paused after you reopen Keeper. ([#103](https://github.com/tinatsntx/pendant/pull/103))
 - Keeper no longer gets stuck on "Updating recordings" after an update. You can sync and free space on the Pendant straight away while recording dates finish updating, and the app shows how far along it is. ([#102](https://github.com/tinatsntx/pendant/pull/102))
 
 ## 2026-12-22
