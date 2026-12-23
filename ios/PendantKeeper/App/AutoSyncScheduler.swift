@@ -26,7 +26,7 @@ final class AutoSyncScheduler {
     static let catchUpSpacing: TimeInterval = 30 * 60
     enum Trigger: CaseIterable { case launch, foreground, reconnect, refresh, interval, unlock, appSwitch }
     enum Decision: Equatable { case start, wait, busy, recovery, diskFull }
-    enum Alert: String, Codable { case storage75, storage90, recovery, diskFull, failures }
+    enum Alert: String, Codable { case storage75, storage90, recovery, diskFull, failures, pairing }
 
     struct State: Codable {
         var enabled = false
@@ -51,6 +51,8 @@ final class AutoSyncScheduler {
         var retryAt: Date?
         /// The last automatic attempt that could not reach the recorder, cleared once it is reached.
         var lastUnreachable: Date?
+        /// The unresolved pairing problem. While it has `stopped` retries, no automatic attempt starts.
+        var pairing: KeeperPairingTrouble?
         var alerts: Set<Alert> = []
         var audioDay: Date?
         var audioSeconds: Double = 0
@@ -189,6 +191,7 @@ final class AutoSyncScheduler {
                   recovery: Bool, diskFull: Bool) -> Decision {
         guard state.enabled else { return .wait }
         if busy { return .busy }
+        if state.pairing?.stopped == true { return .wait }
         if recovery { return .recovery }
         if diskFull { return .diskFull }
         guard ready else { return .wait }
@@ -206,7 +209,7 @@ final class AutoSyncScheduler {
     }
 
     var nextExpected: Date? {
-        guard state.enabled else { return nil }
+        guard state.enabled, state.pairing?.stopped != true else { return nil }
         if let retry = state.retryAt { return retry }
         let used = state.storageFraction ?? 0
         let delay = used >= 0.90 ? min(interval, 300) : used >= 0.75 ? min(interval, 600) : interval
@@ -315,6 +318,16 @@ final class AutoSyncScheduler {
         next.lastUnreachable = nil
         state = next
         alert(.failures, active: next.failures > 3)
+    }
+
+    func setPairing(_ trouble: KeeperPairingTrouble?) {
+        if trouble != state.pairing { state.pairing = trouble }
+    }
+
+    /// Automatic sync stopped, so no later failure would be counted toward an alert. The engine calls this once per
+    /// problem (`KeeperPairingTrouble.alerted`), so it is not kept in `alerts`.
+    func alertPairingStopped() {
+        if state.requestedPermission { services.notify(.pairing) }
     }
 
     /// Out of range is not a failure: no backoff and no alert. The check counts for spacing, so

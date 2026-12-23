@@ -60,6 +60,9 @@ enum KeeperRadioEvent {
     case notified(Int)
     /// The system ended a connect request before the physical link because the recorder never answered.
     case unreachable(String)
+    /// The error behind the next event is a pairing or encryption error. Information only: the event that ends the
+    /// connection still follows, unchanged.
+    case pairing(KeeperPairingProblem)
 }
 
 /// Why the system ended a connect request before the physical link.
@@ -77,15 +80,171 @@ enum KeeperConnectFailure: Equatable {
     /// Only `connectionTimeout` qualifies. It is the one code that says the peer never answered.
     /// `connectionFailed` (10) and `peripheralDisconnected` (7) do not say why, so a fault could hide behind them.
     /// Pairing and encryption codes are real problems: `peerRemovedPairingInformation` (14),
-    /// `encryptionTimedOut` (15) and `tooManyLEPairedDevices` (16). So are `unknownDevice` (12),
+    /// `encryptionTimedOut` (15) and `tooManyLEPairedDevices` (16). `KeeperPairingProblem` tells them apart.
+    /// So are `unknownDevice` (12),
     /// any other domain such as an ATT authorization error, and a missing error.
     init(domain: String?, code: Int?) {
         self = domain == Self.coreBluetoothDomain && code == Self.connectionTimeout ? .unreachable : .problem
     }
 }
 
+/// A Bluetooth error that says pairing or encryption failed, rather than that the link dropped or never formed.
+/// The two domains reuse the same numbers (ATT 14 is "unlikely error"), so both must match. The values are those of
+/// Apple's `CBError.Code` and `CBATTError.Code`; the SwiftPM build has no CoreBluetooth to name them.
+// UNVERIFIED: none of these has been seen from the owner's Pendant.
+enum KeeperPairingProblem: String, Codable, CaseIterable {
+    /// `CBError.peerRemovedPairingInformation`: the Pendant no longer has this iPhone's pairing.
+    case removedByPendant
+    /// `CBError.encryptionTimedOut`.
+    case encryptionTimedOut
+    /// `CBError.tooManyLEPairedDevices`.
+    case tooManyDevices
+    /// `CBATTError.insufficientAuthentication`.
+    case notAuthenticated
+    /// `CBATTError.insufficientEncryptionKeySize`.
+    case keyTooShort
+    /// `CBATTError.insufficientEncryption`.
+    case notEncrypted
+
+    static let attributeDomain = "CBATTErrorDomain"
+
+    init?(domain: String, code: Int) {
+        switch (domain, code) {
+        case (KeeperConnectFailure.coreBluetoothDomain, 14): self = .removedByPendant
+        case (KeeperConnectFailure.coreBluetoothDomain, 15): self = .encryptionTimedOut
+        case (KeeperConnectFailure.coreBluetoothDomain, 16): self = .tooManyDevices
+        case (Self.attributeDomain, 5): self = .notAuthenticated
+        case (Self.attributeDomain, 12): self = .keyTooShort
+        case (Self.attributeDomain, 15): self = .notEncrypted
+        default: return nil
+        }
+    }
+
+    init?(_ error: Error?) {
+        guard let error else { return nil }
+        let ns = error as NSError
+        self.init(domain: ns.domain, code: ns.code)
+    }
+
+    /// For Diagnostics only.
+    var code: String {
+        switch self {
+        case .removedByPendant: return "CBError 14 peerRemovedPairingInformation"
+        case .encryptionTimedOut: return "CBError 15 encryptionTimedOut"
+        case .tooManyDevices: return "CBError 16 tooManyLEPairedDevices"
+        case .notAuthenticated: return "CBATTError 5 insufficientAuthentication"
+        case .keyTooShort: return "CBATTError 12 insufficientEncryptionKeySize"
+        case .notEncrypted: return "CBATTError 15 insufficientEncryption"
+        }
+    }
+}
+
+/// The unresolved pairing problem, saved with automatic sync's state so a background relaunch does not start trying
+/// again. Cleared only when the Pendant answers.
+struct KeeperPairingTrouble: Codable, Equatable {
+    /// Weak signal can time out encryption once, so that alone never stops automatic sync. This many timeouts do,
+    /// with no answer from the Pendant in between, each counted at least `timeoutSpacing` after the last.
+    /// iOS can retry a standing connection every few seconds; a short burst of those counts once.
+    static let timeoutLimit = 3
+    static let timeoutSpacing: TimeInterval = 5 * 60
+
+    /// The latest one.
+    private(set) var problem: KeeperPairingProblem
+    let since: Date
+    private(set) var latest: Date
+    private(set) var timeouts = 0
+    private var countedAt: Date?
+    /// Automatic attempts are off until the Pendant answers. Once set, a different error does not turn them back on.
+    private(set) var stopped = false
+    /// The owner was alerted that automatic sync stopped. A relaunch does not alert again.
+    var alerted = false
+
+    init(_ problem: KeeperPairingProblem, at date: Date) {
+        self.problem = problem
+        since = date
+        latest = date
+        add(problem, at: date)
+    }
+
+    mutating func add(_ next: KeeperPairingProblem, at date: Date) {
+        problem = next
+        latest = date
+        guard next == .encryptionTimedOut else { stopped = true; return }
+        if let countedAt, abs(date.timeIntervalSince(countedAt)) < Self.timeoutSpacing { return }
+        countedAt = date
+        timeouts += 1
+        if timeouts >= Self.timeoutLimit { stopped = true }
+    }
+
+    /// One line on Today.
+    var notice: String {
+        stopped ? "Bluetooth pairing problem. Keeper has stopped retrying. Open Pendant › Sync for steps."
+            : "Bluetooth couldn’t secure the connection. Keeper will try again. Open Pendant › Sync for steps."
+    }
+
+    var help: KeeperPairingHelp { KeeperPairingHelp(problem, stopped: stopped) }
+}
+
+/// What the owner sees in Pendant › Sync. Only what is known: no promise that a step works, and nothing that could
+/// cost recordings or the pairing the Pendant may still hold.
+struct KeeperPairingHelp: Equatable {
+    let title: String
+    let explanation: String
+    let steps: [String]
+    let warning: String
+
+    static let report = "If it still doesn’t connect, send a diagnostic report from Pendant › Archive › Diagnostics."
+    static let doNotReset = "Don’t factory-reset the Pendant. That may erase recordings that haven’t been copied yet. "
+        + "Don’t delete Keeper."
+    static let keepPaired = " Leave the Pendant in your iPhone’s Bluetooth list. It may not accept a new pairing."
+
+    init(_ problem: KeeperPairingProblem, stopped: Bool) {
+        let cause: String
+        switch problem {
+        case .removedByPendant:
+            title = "Your Pendant no longer has this iPhone’s pairing"
+            cause = "The iPhone needs to pair with it again."
+        case .encryptionTimedOut:
+            title = "Bluetooth couldn’t secure the connection"
+            cause = "Setting up encryption with your Pendant took too long."
+        case .tooManyDevices:
+            title = "Too many Bluetooth devices are paired"
+            cause = "iOS reported this when Keeper tried to connect to your Pendant."
+        case .notAuthenticated:
+            title = "Your Pendant refused the connection"
+            cause = "It said the Bluetooth connection isn’t authenticated."
+        case .keyTooShort:
+            title = "Your Pendant refused the connection"
+            cause = "It said the Bluetooth encryption key is too short."
+        case .notEncrypted:
+            title = "Your Pendant refused the connection"
+            cause = "It said the Bluetooth connection isn’t encrypted."
+        }
+        explanation = cause + (stopped
+            ? " Keeper has stopped retrying. If automatic sync is on, it resumes once your Pendant answers."
+            : " Keeper will keep trying. If this continues, try these steps.")
+        if problem == .removedByPendant {
+            steps = ["Open iPhone Settings › Bluetooth. Tap the info button beside the Pendant, then Forget This Device.",
+                     "Turn Bluetooth off, then on.",
+                     "Open Keeper near the Pendant and tap Sync now. If a pairing request appears, accept it.",
+                     Self.report]
+            warning = Self.doNotReset
+        } else {
+            steps = ["Move the Pendant closer to this iPhone.",
+                     "Open iPhone Settings › Bluetooth. Turn Bluetooth off, then on.",
+                     "Restart this iPhone.",
+                     "Open Keeper near the Pendant and tap Sync now.",
+                     Self.report]
+            warning = Self.doNotReset + Self.keepPaired
+        }
+    }
+}
+
 /// How the standing connection to the saved recorder became ready.
 enum KeeperStandbyLink: Equatable {
+    /// The standing connection failed or dropped with a pairing error. The radio keeps its connect request with iOS
+    /// unless the engine releases it from this callback.
+    case pairingFailed(KeeperPairingProblem)
     /// The link was already connected when standby was armed. Nothing changed in range.
     case adopted
     /// A pending standby connect completed.
@@ -197,6 +356,11 @@ protocol KeeperRadio: AnyObject {
 }
 
 extension KeeperRadio {
+    /// Called on every error path, just before the event that ends the connection.
+    func reportPairing(_ error: Error?) {
+        if let problem = KeeperPairingProblem(error) { event?(.pairing(problem)) }
+    }
+
     /// Only an established, powered link needs a didDisconnect handshake. A cancelled
     /// connection attempt or an unavailable central may never deliver that callback.
     func closeLink(poweredOn: Bool, connecting: Bool, connected: Bool, reason: String? = nil,
@@ -324,6 +488,11 @@ enum KeeperDiagnosticReport {
             for event in state.backgroundEvents ?? [] {
                 lines.append("  \(ts(event.date)) [background] \(event.detail)")
             }
+        }
+        if let trouble = engine.pairingTrouble {
+            lines.append("Bluetooth pairing problem: \(trouble.problem.code) since=\(ts(trouble.since)) latest=\(ts(trouble.latest)) encryptionTimeouts=\(trouble.timeouts) automaticRetries=\(trouble.stopped ? "stopped" : "on")")
+        } else {
+            lines.append("Bluetooth pairing problem: none")
         }
         if engine.archiveOpening && engine.library == nil {
             lines.append("Archive counts unavailable while opening the archive.")

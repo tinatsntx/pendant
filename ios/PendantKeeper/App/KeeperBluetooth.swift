@@ -326,6 +326,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             p.discoverCharacteristics([Self.transmit, Self.receive], for: services[0])
         case .pendantFailed:
             pendantDiscoveries -= 1
+            reportPairing(error)
             event?(.failed("Pendant service discovery failed." + errorSuffix(error)))
         case .battery:
             batteryDiscovery = false
@@ -345,6 +346,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         let r = (s.characteristics ?? []).filter { $0.uuid == Self.receive }
         guard error == nil, t.count == 1, r.count == 1, t[0].properties.contains(.write),
               r[0].properties.contains(.notify) || r[0].properties.contains(.indicate) else {
+            reportPairing(error)
             event?(.failed("The expected Pendant command and notification characteristics are unavailable." + errorSuffix(error))); return
         }
         tx = t[0]
@@ -356,6 +358,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
         guard !closing, target === p, rx === c else { return }
         guard error == nil, c.isNotifying else {
+            reportPairing(error)
             event?(.failed("Pendant notifications unavailable." + errorSuffix(error))); return
         }
         event?(.ready)
@@ -421,6 +424,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         guard !closing, target === p, c === tx, !pending.isEmpty else { return }
         let completed = pending.removeFirst()
         if let error {
+            reportPairing(error)
             if case .clock = completed { event?(.clockWriteFailed) }
             else { event?(.failed("Pendant write failed: \(error.localizedDescription)")) }
             return
@@ -442,6 +446,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         }
         guard !closing, target === p, c === rx else { return }
         guard error == nil, let bytes = c.value else {
+            reportPairing(error)
             event?(.failed("Pendant notification failed." + errorSuffix(error))); return
         }
         inboundBytes += bytes.count
@@ -648,6 +653,11 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             returnedAfterLoss = true
             target = p
             p.delegate = self
+            if let problem = KeeperPairingProblem(error) {
+                onConnection?(p.identifier, .pairingFailed(problem))
+                // The engine may have released the standing connection, which already cancelled this link.
+                guard central === self.central, watching == p.identifier, target === p else { return }
+            }
             // Leave a pending connection in CoreBluetooth even when this process is suspended.
             if !reconnecting {
                 var options: [String: Any] = [CBConnectPeripheralOptionEnableAutoReconnect: true]
@@ -660,16 +670,19 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             // that pending connection before the engine starts its fresh cleanup.
             central.cancelPeripheralConnection(p)
             retire()
+            if !wasClosing { reportPairing(error) }
             event?(.disconnected(nil, detail: detail))
         } else if failed && !wasClosing {
             // Keep the reason: a connection timeout means the recorder never answered, which is not a fault.
             let reason = error.map { $0 as NSError }
+            reportPairing(error)
             switch KeeperConnectFailure(domain: reason?.domain, code: reason?.code) {
             case .unreachable: event?(.unreachable("The Pendant didn’t answer the connection request."))
             case .problem:
                 event?(.failed("Could not connect to the Pendant." + errorSuffix(error)))
             }
         } else {
+            if !wasClosing { reportPairing(error) }
             event?(.disconnected(nil, detail: wasClosing ? nil : disconnectDetail(error, reconnecting: false)))
         }
     }

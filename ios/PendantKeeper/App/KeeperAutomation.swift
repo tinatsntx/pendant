@@ -935,6 +935,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
         case .recovery: body = "Open Keeper with the original Pendant nearby to resolve the interrupted sync."
         case .diskFull: body = "Your iPhone archive is full. Free space, then open Sync and tap Retry after freeing space."
         case .failures: body = "Four or more automatic syncs failed. Open Sync to see what needs attention."
+        case .pairing: body = "Automatic sync stopped because of a Bluetooth pairing problem. Open Pendant › Sync for steps."
         }
         addNotification(id: "keeper." + alert.rawValue, body: body, trigger: nil)
     }
