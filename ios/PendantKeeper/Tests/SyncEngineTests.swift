@@ -4799,7 +4799,7 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
     }
 }
 
-/// Bluetooth pairing and encryption errors: the right steps, no pointless retries, and nothing else changed.
+/// Bluetooth pairing and encryption errors: what the owner is told, and nothing else changed.
 /// Synthetic errors only. None of these codes has been seen from a real Pendant.
 @MainActor
 final class PairingHelpTests: XCTestCase, @unchecked Sendable {
@@ -4809,16 +4809,17 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         ("CBATTErrorDomain", 12, .keyTooShort), ("CBATTErrorDomain", 15, .notEncrypted),
     ]
 
-    private func error(_ problem: KeeperPairingProblem) -> NSError {
-        let match = Self.codes.first { $0.problem == problem }!
-        return NSError(domain: match.domain, code: match.code)
+    /// Nil is an ordinary error, which must take the same path in every comparison below.
+    private func report(_ problem: KeeperPairingProblem?, _ h: Harness) {
+        let match = Self.codes.first { $0.problem == problem }
+        h.radio.reportPairing(match.map { NSError(domain: $0.domain, code: $0.code) } ?? NSError(domain: "CBErrorDomain", code: 7))
     }
 
     /// Where an error can reach the adapter. Each reports the error, then the event `main` already sent.
-    private enum Path: CaseIterable { case connect, disconnect, subscription, statusWrite, clockWrite, startWrite, transferDrop }
+    private enum Path: CaseIterable { case connect, disconnect, subscription, statusWrite, clockWrite, startWrite, transferDrop, stopWrite }
 
-    private func qualified(_ services: AutomationSpy, root: URL? = nil) throws -> Harness {
-        let h = try Harness(root: root, services: services)
+    private func qualified(_ services: AutomationSpy = AutomationSpy()) throws -> Harness {
+        let h = try Harness(services: services)
         h.engine.launch()
         startSync(h, oldest: 1, newest: 1)
         deliver(h, [1])
@@ -4829,114 +4830,260 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         return h
     }
 
-    private func services(_ h: Harness) -> AutomationSpy { h.engine.automation!.services as! AutomationSpy }
-
-    private func beginAutomatic(_ h: Harness, file: StaticString = #filePath, line: UInt = #line) {
-        h.engine.wakeAutomatic(.foreground)
-        XCTAssertEqual(h.engine.phase, .finding, file: file, line: line)
-        h.radio.send(.found(device, "Synthetic"))
-        XCTAssertEqual(h.engine.phase, .connecting, file: file, line: line)
-    }
-
-    private func refuse(_ h: Harness, _ problem: KeeperPairingProblem) {
-        h.radio.reportPairing(error(problem))
+    private func refuse(_ h: Harness, _ problem: KeeperPairingProblem?) {
+        report(problem, h)
         h.radio.send(.failed("Could not connect to the Pendant."))
     }
 
-    private func drop(_ h: Harness, _ problem: KeeperPairingProblem) {
-        h.radio.reportPairing(error(problem))
-        h.radio.drop(detail: problem.code)
-    }
-
-    /// Runs one automatic attempt into `problem` on `path`, through any cleanup reconnect, until it is idle.
-    private func fail(_ h: Harness, _ problem: KeeperPairingProblem, on path: Path) {
-        if path == .clockWrite { h.radio.clockResponse = .held }
-        if path == .startWrite { h.radio.startResponse = .held }
-        beginAutomatic(h)
-        switch path {
-        case .connect:
-            refuse(h, problem)
-        case .disconnect:
-            drop(h, problem)
-        case .subscription:
-            h.radio.link()
-            refuse(h, problem)
-        case .statusWrite:
-            h.radio.ready()
-            refuse(h, problem)
-        case .clockWrite, .startWrite, .transferDrop:
-            h.radio.ready()
-            h.radio.send(.payload(status(oldest: 1, newest: 6, request: h.radio.lastRequest)))
-            if path == .clockWrite {
-                h.radio.reportPairing(error(problem))
-                h.radio.clockResponse = .success
-                h.radio.send(.clockWriteFailed)
-                // As before, a failed clock write alone does not end the sync.
-                XCTAssertEqual(h.engine.phase, .receiving)
-                XCTAssertFalse(services(h).notifications.contains(.pairing), "nothing has stopped yet")
-                deliver(h, [1])
-                drop(h, problem)
-            } else if path == .startWrite {
-                h.radio.reportPairing(error(problem))
-                h.radio.respondToStart(.failure)
-                h.radio.startResponse = .success
-                XCTAssertEqual(h.radio.commands.last, .stopBatch, "the failed START is still followed by STOP")
-                drop(h, problem)
-            } else {
-                deliver(h, [1, 2])
-                drop(h, problem)
-            }
-            // One cleanup reconnect, exactly as for any other drop. It meets the same error.
-            XCTAssertTrue(h.engine.recoveryNeeded)
-            XCTAssertEqual(h.engine.phase, .finding)
-            h.radio.send(.found(device, "Synthetic"))
-            refuse(h, problem)
-        }
-        XCTAssertEqual(h.engine.phase, .idle)
-    }
-
-    /// Three spaced errors, the last on `path`, after which Keeper tries less often.
-    private func slowDown(_ h: Harness, _ problem: KeeperPairingProblem) {
-        for attempt in 1...3 {
-            XCTAssertNotEqual(h.engine.pairingTrouble?.retries, .lessOften)
-            fail(h, problem, on: .connect)
-            if attempt < 3 { h.clock.date += 7200 }
-        }
-        XCTAssertEqual(h.engine.pairingTrouble?.retries, .lessOften)
+    private func drop(_ h: Harness, _ problem: KeeperPairingProblem?) {
+        report(problem, h)
+        h.radio.drop(detail: "synthetic")
     }
 
     private func accept(_ h: Harness) {
         h.radio.send(.payload(status(oldest: 1, newest: 6, request: h.radio.lastRequest)))
     }
 
-    /// Every automatic route `after` seconds later, plus timers and a standing reconnect. A recorder that Keeper
-    /// tries less often keeps one timer, for that check.
-    private func assertNothingConnects(_ h: Harness, _ label: String, after: TimeInterval = 86_400, checking: Bool = false,
-                                       file: StaticString = #filePath, line: UInt = #line) {
-        let searches = h.radio.searches.count, connects = h.radio.connects.count, commands = h.radio.commands.count
-        XCTAssertNil(h.radio.standing, label, file: file, line: line)
-        XCTAssertEqual(h.scheduler.live != nil, checking, label, file: file, line: line)
-        h.clock.date += after
-        for trigger in AutoSyncScheduler.Trigger.allCases { h.engine.wakeAutomatic(trigger) }
-        h.radio.onConnection?(device, .returned)
-        var finished = 0
-        h.engine.backgroundRefresh { _ in finished += 1 }
-        h.engine.backgroundRefresh(idle: true) { _ in finished += 1 }
-        h.engine.checkAfterSpeech(id: UUID()) { _ in finished += 1 }
-        XCTAssertEqual(finished, 3, "every background wake is given back: \(label)", file: file, line: line)
-        h.engine.setStorageForeground(true)
-        h.engine.returnToForeground(protectedDataAvailable: true)
-        h.engine.setProtectedDataAvailable(false)
-        h.engine.setProtectedDataAvailable(true)
-        h.engine.enteredBackground()
-        h.engine.refreshSummary()
-        XCTAssertEqual(h.engine.phase, .idle, label, file: file, line: line)
-        XCTAssertEqual(h.radio.searches.count, searches, label, file: file, line: line)
-        XCTAssertEqual(h.radio.connects.count, connects, label, file: file, line: line)
-        XCTAssertEqual(h.radio.commands.count, commands, label, file: file, line: line)
-        XCTAssertNil(h.radio.standing, label, file: file, line: line)
-        XCTAssertEqual(h.scheduler.live != nil, checking, label, file: file, line: line)
+    /// Answers a search with the Pendant and the same error, as often as Keeper asks.
+    private func refuseWhileFinding(_ h: Harness, _ problem: KeeperPairingProblem?) {
+        for _ in 0..<10 where h.engine.phase == .finding {
+            h.radio.send(.found(device, "Synthetic"))
+            // A foreground reconnect waits on its timer before it searches.
+            if h.engine.phase == .finding { h.scheduler.fire() } else { refuse(h, problem) }
+        }
+        XCTAssertEqual(h.engine.phase, .idle)
     }
+
+    /// Takes a started attempt into `problem` on `path`, through any reconnect, until it is idle.
+    private func fail(_ h: Harness, _ problem: KeeperPairingProblem?, on path: Path) {
+        if path == .clockWrite { h.radio.clockResponse = .held }
+        if path == .startWrite { h.radio.startResponse = .held }
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.radio.send(.found(device, "Synthetic"))
+        switch path {
+        case .connect: refuse(h, problem)
+        case .disconnect: drop(h, problem)
+        case .subscription: h.radio.link(); refuse(h, problem)
+        case .statusWrite: h.radio.ready(); refuse(h, problem)
+        case .clockWrite:
+            h.radio.ready()
+            accept(h)
+            report(problem, h)
+            h.radio.clockResponse = .success
+            h.radio.send(.clockWriteFailed)
+            XCTAssertEqual(h.engine.phase, .receiving, "a failed clock write alone does not end the sync")
+            drop(h, problem)
+        case .startWrite:
+            h.radio.ready()
+            accept(h)
+            report(problem, h)
+            h.radio.respondToStart(.failure)
+            h.radio.startResponse = .success
+            XCTAssertEqual(h.radio.commands.last, .stopBatch, "the failed START is still followed by STOP")
+            drop(h, problem)
+        case .transferDrop:
+            h.radio.ready()
+            accept(h)
+            deliver(h, [1, 2])
+            drop(h, problem)
+        case .stopWrite:
+            h.radio.ready()
+            accept(h)
+            deliver(h, [1, 2])
+            h.engine.cancel()
+            XCTAssertEqual(h.radio.commands.last, .stopBatch)
+            report(problem, h)
+            h.radio.send(.failed("Pendant write failed: synthetic."))
+        }
+        refuseWhileFinding(h, problem)
+    }
+
+    private func failAutomatic(_ h: Harness, _ problem: KeeperPairingProblem?, on path: Path = .connect) {
+        h.engine.wakeAutomatic(.foreground)
+        fail(h, problem, on: path)
+    }
+
+    // MARK: Behaviour is unchanged
+
+    /// Everything Keeper does with the radio, timers, alerts, saved state and storage. Only the help may differ.
+    private func trace(_ h: Harness) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let services = h.engine.automation?.services as? AutomationSpy
+        return """
+        phase \(h.engine.phase) canSync \(h.engine.canSync) recovery \(h.engine.recoveryNeeded) next \(h.engine.automaticExpectation)
+        message \(h.engine.message) interrupted \(h.engine.interruptedSyncMessage ?? "-")
+        radio \(h.radio.lookups) fresh \(h.radio.freshLookups) connects \(h.radio.connects) commands \(h.radio.commands) \
+        clocks \(h.radio.clocks.count) cancels \(h.radio.cancellations) retires \(h.radio.retirements) standing \(String(describing: h.radio.standing))
+        timers \(h.scheduler.timers.map { "\($0.seconds)\($0.cancelled ? "x" : "")" })
+        alerts \(services?.notifications ?? []) refresh \(services?.refreshEnabled ?? false) reminders \(services?.reopenReminders.count ?? 0)
+        state \(String(decoding: try encoder.encode(services?.state), as: UTF8.self))
+        storage \(h.engine.storageFreeingNotice ?? "-") waiting \(h.engine.autoFreeWaitingForUnlock) pending \(h.engine.storagePending)
+        """
+    }
+
+    /// `rounds` of every automatic route after the first failure, each meeting the same error again.
+    private func playOn(_ h: Harness, _ problem: KeeperPairingProblem?, rounds: Int = 2) throws -> [String] {
+        var steps = [try trace(h)]
+        for _ in 1...rounds {
+            for trigger in AutoSyncScheduler.Trigger.allCases { h.engine.wakeAutomatic(trigger) }
+            steps.append(try trace(h))
+            refuseWhileFinding(h, problem)
+            if let timer = h.scheduler.live {
+                h.clock.date += timer.seconds
+                h.scheduler.fire()
+                steps.append(try trace(h))
+                refuseWhileFinding(h, problem)
+            }
+            var finished: [Bool] = []
+            h.engine.backgroundRefresh { finished.append($0) }
+            refuseWhileFinding(h, problem)
+            h.engine.enteredBackground()
+            refuseWhileFinding(h, problem)
+            steps.append("\(finished) " + (try trace(h)))
+            h.clock.date += 7200
+            h.radio.onConnection?(device, .returned)
+            steps.append(try trace(h))
+            refuseWhileFinding(h, problem)
+        }
+        steps.append(try trace(h))
+        return steps
+    }
+
+    func testAnAttemptThatMeetsAPairingErrorBehavesLikeAnyOtherFailure() async throws {
+        for manual in [false, true] {
+            for path in Path.allCases {
+                func run(_ problem: KeeperPairingProblem?) throws -> [String] {
+                    let h = try qualified()
+                    defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+                    if manual {
+                        h.engine.setStorageForeground(true)
+                        h.engine.syncNow()
+                        fail(h, problem, on: path)
+                    } else { failAutomatic(h, problem, on: path) }
+                    XCTAssertEqual(h.engine.pairingTrouble != nil, problem != nil, "\(path)")
+                    return try playOn(h, problem)
+                }
+                let ordinary = try run(nil)
+                XCTAssertGreaterThan(Set(ordinary).count, 4, "the comparison covers real work")
+                for problem in KeeperPairingProblem.allCases {
+                    let paired = try run(problem)
+                    XCTAssertEqual(paired.count, ordinary.count, "\(problem) on \(path), manual \(manual)")
+                    for (a, b) in zip(paired, ordinary) { XCTAssertEqual(a, b, "\(problem) on \(path), manual \(manual)") }
+                }
+            }
+        }
+    }
+
+    /// The adapter handles an ordinary error on the standing connection without telling the engine. A pairing error is
+    /// told, and must leave everything as it was.
+    func testAStandingConnectionThatMeetsAPairingErrorIsUntouched() async throws {
+        func run(_ problem: KeeperPairingProblem?) throws -> [String] {
+            let h = try qualified()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            var steps: [String] = []
+            for _ in 0..<5 {
+                if let problem { h.radio.onConnection?(device, .pairingFailed(problem)) }
+                steps.append(try trace(h))
+                h.clock.date += 400
+            }
+            if let problem {
+                XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, retrying: true, other: false))
+                h.radio.onConnection?(UUID(), .pairingFailed(problem))
+            }
+            h.radio.onConnection?(device, .returned)
+            XCTAssertEqual(h.engine.phase, .finding, "its return still starts a sync")
+            steps.append(try trace(h))
+            refuseWhileFinding(h, problem)
+            return steps + (try playOn(h, problem))
+        }
+        let ordinary = try run(nil)
+        for problem in KeeperPairingProblem.allCases { XCTAssertEqual(try run(problem), ordinary, "\(problem)") }
+    }
+
+    /// A complete sync that locked before Auto-free could run, so its check waits for the unlock.
+    private func waitingAutoFree(automatic: Bool) throws -> Harness {
+        let h = try Harness(services: AutomationSpy())
+        h.engine.setStorageForeground(true)
+        try h.store.remember(.init(id: device, name: "Synthetic"))
+        h.engine.reloadJournal()
+        h.engine.refreshSummary()
+        h.engine.setAutoFreeAfterSync(true)
+        h.radio.storageWriter = { _ in XCTFail("no storage write in this test") }
+        h.engine.launch()
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1030, newest: 1100, request: h.radio.lastRequest, free: 930, total: 1000, session: 52)))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        h.engine.setStorageForeground(false)
+        h.engine.setProtectedDataAvailable(false)
+        deliver(h, Array(1030...1099))
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(status(oldest: 1030, newest: 1100, request: h.radio.lastRequest, free: 930, total: 1000, session: 52)))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
+        // The sync above turned it on.
+        if !automatic { h.engine.setAutomaticEnabled(false) }
+        return h
+    }
+
+    private func waitForStatusRequest(_ h: Harness, after count: Int) async {
+        for _ in 0..<500 where h.radio.commands.count == count { await Task.yield() }
+        XCTAssertEqual(h.radio.commands.last, .status)
+    }
+
+    func testAutoFreeAfterAPairingErrorBehavesAsAfterAnyOther() async throws {
+        enum Point: CaseIterable { case standing, connect, statusWrite, statusReply }
+        for automatic in [true, false] {
+            for point in Point.allCases {
+                func run(_ problem: KeeperPairingProblem?) async throws -> [String] {
+                    let h = try waitingAutoFree(automatic: automatic)
+                    defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+                    if point == .standing, let problem { h.radio.onConnection?(device, .pairingFailed(problem)) }
+                    var steps = [try trace(h)]
+                    h.clock.date += 60
+                    h.engine.setStorageForeground(true)
+                    h.engine.setProtectedDataAvailable(true)
+                    XCTAssertEqual(h.engine.phase, .finding, "the waiting check still runs")
+                    XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
+                    steps.append(try trace(h))
+                    h.radio.send(.found(device, "Synthetic"))
+                    if point == .connect { refuse(h, problem) } else {
+                        let count = h.radio.commands.count
+                        h.radio.ready()
+                        await waitForStatusRequest(h, after: count)
+                        steps.append(try trace(h))
+                        if point == .statusWrite { refuse(h, problem) } else {
+                            h.radio.send(.statusWritten(h.radio.lastRequest))
+                            if point == .statusReply { drop(h, problem) } else {
+                                h.radio.send(.payload(status(oldest: 1030, newest: 1100, request: h.radio.lastRequest,
+                                                             free: 930, total: 1000, session: 53)))
+                                XCTAssertNil(h.engine.pairingTrouble, "the storage check's reply is an answer")
+                            }
+                        }
+                    }
+                    // Foreground reconnects while freeing, bounded as before.
+                    for _ in 0..<40 {
+                        for _ in 0..<50 { await Task.yield() }
+                        if h.engine.phase == .idle { break }
+                        steps.append(try trace(h))
+                        if h.engine.phase == .finding { refuseWhileFinding(h, problem) }
+                    }
+                    XCTAssertEqual(h.engine.phase, .idle)
+                    for _ in 0..<50 { await Task.yield() }
+                    return steps + (try playOn(h, problem, rounds: 1))
+                }
+                let ordinary = try await run(nil)
+                for problem in KeeperPairingProblem.allCases {
+                    let paired = try await run(problem)
+                    XCTAssertEqual(paired, ordinary, "\(problem) at \(point), automatic sync \(automatic)")
+                }
+            }
+        }
+    }
+
+    // MARK: What the owner is told
 
     func testOnlyTheSixPairingCodesInTheirOwnDomainAreRecognized() async {
         for (domain, code, problem) in Self.codes {
@@ -4953,645 +5100,162 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(KeeperPairingProblem(nil))
     }
 
-    func testOnlyARemovedPairingSuggestsForgettingThePendant() async {
+    /// Review finding (PR #105): iPhone Settings can list two entries the owner can't tell apart, so forgetting must
+    /// depend on being sure, in the step itself.
+    func testForgettingAPendantDependsOnBeingSureWhichOneItIs() async throws {
+        for retrying in [true, false] {
+            let help = KeeperPairingHelp(.removedByPendant, retrying: retrying, other: false)
+            let step = try XCTUnwrap(help.steps.first)
+            let condition = try XCTUnwrap(step.range(of: "Only if you’re sure which entry is this Pendant"), step)
+            let action = try XCTUnwrap(step.range(of: "Forget This Device"), step)
+            XCTAssertLessThan(condition.lowerBound, action.lowerBound, "the condition comes first")
+            XCTAssertTrue(step.contains("If more than one entry could be it, or you aren’t sure, don’t forget any."), step)
+            XCTAssertTrue(step.contains("Send a diagnostic report"), step)
+            XCTAssertEqual(help.steps.filter { $0.localizedCaseInsensitiveContains("forget") }, [step], "no other step says to forget")
+            XCTAssertTrue(help.steps[2].contains("If a pairing request appears, accept it."))
+        }
+    }
+
+    func testEveryOtherVersionNeverSuggestsForgetting() async {
         for problem in KeeperPairingProblem.allCases {
-            for outlook in KeeperPairingHelp.Outlook.allCases {
-                let help = KeeperPairingHelp(problem, outlook)
-                let text = ([help.title, help.explanation, help.warning] + help.steps).joined(separator: "\n")
-                XCTAssertEqual(text.localizedCaseInsensitiveContains("forget"), problem == .removedByPendant, text)
-                XCTAssertTrue(help.warning.contains("Don’t factory-reset the Pendant. That may erase recordings"), text)
-                XCTAssertTrue(help.warning.contains("Don’t delete Keeper."), text)
-                XCTAssertTrue(text.contains("tap Sync now"), text)
-                XCTAssertTrue(text.contains("Turn Bluetooth off, then on."), text)
-                XCTAssertEqual(help.steps.last, KeeperPairingHelp.report)
-                XCTAssertFalse(text.contains("refused the connection"), "the link was already up: \(text)")
-                for line in [help.explanation, KeeperPairingHelp.notice(outlook)] {
-                    XCTAssertEqual(line.contains("stopped retrying"), outlook == .stopped, line)
-                    XCTAssertEqual(line.contains("trying less often"), outlook == .lessOften, line)
-                    XCTAssertEqual(line.contains("Keeper will"), outlook == .usual, line)
-                }
-                for word in ["unpair", "USB", "CBError", "CBATT"] { XCTAssertFalse(text.contains(word), text) }
-                if problem == .removedByPendant {
-                    XCTAssertTrue(help.steps[0].contains("Forget This Device"))
-                    XCTAssertTrue(help.steps[2].contains("pairing request"))
-                } else {
-                    XCTAssertTrue(help.steps[0].contains("closer"), text)
-                    XCTAssertTrue(help.steps[2].contains("Restart this iPhone"), text)
+            for retrying in [true, false] {
+                for other in [true, false] {
+                    let help = KeeperPairingHelp(problem, retrying: retrying, other: other)
+                    let notice = KeeperPairingHelp.notice(retrying: retrying, other: other)
+                    let text = ([help.title, help.explanation, help.warning, notice] + help.steps).joined(separator: "\n")
+                    if problem != .removedByPendant || other {
+                        XCTAssertFalse(help.steps.contains { $0.localizedCaseInsensitiveContains("forget") }, text)
+                        XCTAssertTrue(help.steps[0].contains("closer"), text)
+                        XCTAssertTrue(help.steps[2].contains("Restart this iPhone"), text)
+                    }
+                    XCTAssertTrue(help.warning.contains("Don’t factory-reset \(other ? "either" : "the") Pendant. That may erase recordings"), text)
+                    XCTAssertTrue(help.warning.contains("Don’t delete Keeper."), text)
+                    XCTAssertTrue(text.contains("tap Sync now"), text)
+                    XCTAssertTrue(text.contains("Turn Bluetooth off, then on."), text)
+                    XCTAssertEqual(help.steps.last, KeeperPairingHelp.report)
+                    XCTAssertEqual(help.explanation.contains("Keeper will keep trying."), retrying, text)
+                    XCTAssertEqual(help.explanation.contains("Tap Sync now to try again."), !retrying, text)
+                    XCTAssertEqual(notice.contains("Keeper will keep trying."), retrying, text)
+                    XCTAssertEqual(notice.contains("with a different Pendant"), other, text)
+                    if other {
+                        XCTAssertFalse(text.localizedCaseInsensitiveContains("your Pendant"), text)
+                        XCTAssertTrue(help.explanation.hasPrefix("This is a Pendant you used earlier, not the one selected now."), text)
+                        XCTAssertTrue(help.warning.contains("Don’t forget any Pendant in iPhone Settings if you can’t tell which one it is."), text)
+                    }
+                    for word in ["unpair", "USB", "CBError", "CBATT", "stopped", "less often", "6 hours", "refused the connection"] {
+                        XCTAssertFalse(text.contains(word), "\(word): \(text)")
+                    }
                 }
             }
         }
-        XCTAssertTrue(KeeperPairingHelp(.tooManyDevices, .lessOften).title.contains("Too many"))
+        XCTAssertTrue(KeeperPairingHelp(.tooManyDevices, retrying: true, other: false).title.contains("Too many"))
     }
 
-    /// Review finding (PR #105): a problem with another recorder said "the Pendant" beside the selected one's name, so
-    /// the owner could forget the one that works.
-    func testAnotherRecordersProblemNeverSuggestsForgettingAPendant() async {
-        for problem in KeeperPairingProblem.allCases {
-            for outlook in KeeperPairingHelp.Outlook.allCases {
-                let help = KeeperPairingHelp(problem, outlook, other: true)
-                let text = ([help.title, help.explanation, help.warning] + help.steps).joined(separator: "\n")
-                XCTAssertFalse(help.steps.contains { $0.localizedCaseInsensitiveContains("forget") }, text)
-                XCTAssertTrue(help.warning.contains("Don’t forget any Pendant in iPhone Settings if you can’t tell which one it is."), text)
-                XCTAssertTrue(help.warning.contains("Don’t factory-reset either Pendant. That may erase recordings"), text)
-                XCTAssertTrue(help.warning.contains("Don’t delete Keeper."), text)
-                XCTAssertTrue(help.explanation.hasPrefix("This is a Pendant you used earlier, not the one selected now."), text)
-                XCTAssertFalse(text.localizedCaseInsensitiveContains("your Pendant"), text)
-                XCTAssertTrue(text.contains("tap Sync now"), text)
-                XCTAssertEqual(help.steps.last, KeeperPairingHelp.report)
-                XCTAssertEqual(KeeperPairingHelp.notice(outlook, other: true),
-                               KeeperPairingHelp.notice(outlook).replacingOccurrences(of: "problem.", with: "problem with a different Pendant."))
-            }
-        }
-    }
-
-    func testTheWordingDoesNotPromiseRetriesWhileAutomaticSyncIsOff() async throws {
-        for problem in KeeperPairingProblem.allCases {
-            let h = try qualified(AutomationSpy())
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            h.engine.setAutomaticEnabled(false)
-            h.engine.syncNow()
-            h.radio.send(.found(device, "Synthetic"))
-            refuse(h, problem)
-            XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, .ownerOnly))
-            XCTAssertEqual(h.engine.syncInterruptionNotice, "Bluetooth pairing problem. Open Pendant › Sync for steps.")
-            h.engine.setAutomaticEnabled(true)
-            if h.engine.phase == .finding { h.engine.cancel() }
-            XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, problem == .removedByPendant ? .stopped : .usual))
-        }
-    }
-
-    func testARemovedPairingShowsItsStepsAndStopsAutomaticRetriesOnEveryPath() async throws {
+    func testEveryPathShowsTheHelpTheTodayLineAndTheReportLine() async throws {
         for path in Path.allCases {
-            let label = "\(path)"
-            let services = AutomationSpy()
-            let h = try qualified(services)
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            fail(h, .removedByPendant, on: path)
-            XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, .stopped), label)
-            XCTAssertEqual(h.engine.syncInterruptionNotice, KeeperPairingHelp.notice(.stopped), label)
-            XCTAssertEqual(h.engine.automaticExpectation, "After Bluetooth pairing is fixed", label)
-            XCTAssertFalse(h.engine.message.contains("retry automatically"), label)
-            XCTAssertTrue(services.state.enabled, "the owner's setting is untouched: \(label)")
-            XCTAssertEqual(services.notifications.filter { $0 == .pairing }.count, 1, label)
-            assertNothingConnects(h, label)
-            let report = KeeperDiagnosticReport.build(engine: h.engine)
-            XCTAssertTrue(report.contains("Bluetooth pairing problem: CBError 14 peerRemovedPairingInformation since="), report)
-            XCTAssertTrue(report.contains("automaticRetries=stopped"), label)
-        }
-    }
-
-    func testOneTemporaryErrorShowsItsStepsAndKeepsTheUsualBackoffOnEveryPath() async throws {
-        for path in Path.allCases {
-            for (_, _, problem) in Self.codes where problem != .removedByPendant {
+            for (_, code, problem) in Self.codes {
                 let label = "\(problem) on \(path)"
-                let services = AutomationSpy()
-                let h = try qualified(services)
+                let h = try qualified()
                 defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-                fail(h, problem, on: path)
-                // Unchanged: a START that was never confirmed waits for the owner's recovery.
-                XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, path == .startWrite ? .ownerOnly : .usual), label)
-                XCTAssertEqual(h.radio.standing, device, label)
-                XCTAssertFalse(services.notifications.contains(.pairing), label)
-                XCTAssertFalse(services.notifications.contains(.pairingLessOften), label)
-                if path == .startWrite {
-                    XCTAssertEqual(h.engine.automaticExpectation, "After recovery", label)
-                    continue
-                }
-                XCTAssertNotNil(h.scheduler.live, label)
-                h.clock.date += 7200
-                h.engine.wakeAutomatic(.foreground)
-                XCTAssertEqual(h.engine.phase, .finding, label)
+                XCTAssertTrue(KeeperDiagnosticReport.build(engine: h.engine).contains("Bluetooth pairing problem: none"))
+                failAutomatic(h, problem, on: path)
+                // As on `main`, a download with no saved page, or one the owner stopped, waits for the owner.
+                let retrying = h.engine.automaticExpectation != "After recovery"
+                XCTAssertEqual(retrying, ![.clockWrite, .startWrite, .stopWrite].contains(path), label)
+                XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, retrying: retrying, other: false), label)
+                XCTAssertEqual(h.engine.syncInterruptionNotice, KeeperPairingHelp.notice(retrying: retrying, other: false), label)
+                let lines = KeeperDiagnosticReport.build(engine: h.engine).split(separator: "\n").filter { $0.contains("pairing problem") }
+                XCTAssertEqual(lines.count, 1, label)
+                XCTAssertTrue(lines[0].contains("Error \(code) ") && lines[0].contains("firstSeen=") && lines[0].contains("lastSeen="), label)
             }
         }
     }
 
-    func testThreeSpacedErrorsSlowAutomaticSyncDownAndCheckEverySixHours() async throws {
-        for (_, _, problem) in Self.codes where problem != .removedByPendant {
-            let label = "\(problem)"
-            let services = AutomationSpy()
-            let h = try qualified(services)
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            slowDown(h, problem)
-            for round in 1...3 {
-                XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, .lessOften), label)
-                XCTAssertEqual(h.engine.syncInterruptionNotice, KeeperPairingHelp.notice(.lessOften), label)
-                XCTAssertTrue(KeeperDiagnosticReport.build(engine: h.engine).contains("automaticRetries=lessOften"), label)
-                XCTAssertEqual(h.scheduler.live?.seconds, 6 * 3600, label)
-                XCTAssertEqual(h.engine.automaticExpectation, (h.clock.date + 6 * 3600).formatted(), label)
-                assertNothingConnects(h, label, after: 5 * 3600, checking: true)
-                h.clock.date += 3600
-                // The timer, a background refresh or an idle wake, whichever comes first, makes the one attempt.
-                switch round {
-                case 1: h.scheduler.fire()
-                case 2: h.engine.backgroundRefresh { _ in }
-                default:
-                    services.isInBackground = true
-                    h.engine.backgroundRefresh(idle: true) { _ in }
-                    services.isInBackground = false
-                }
-                XCTAssertEqual(h.engine.phase, .finding, "\(label), check \(round)")
-                h.radio.send(.found(device, "Synthetic"))
-                refuse(h, problem)
-                XCTAssertEqual(h.engine.phase, .idle, label)
-                XCTAssertEqual(services.notifications, [.pairingLessOften], "one alert, and none for later failures: \(label)")
-            }
-            // An ordinary miss is one attempt too.
-            h.clock.date += 6 * 3600
-            h.engine.wakeAutomatic(.interval)
-            h.radio.send(.found(device, "Synthetic"))
-            h.radio.send(.unreachable("The Pendant didn’t answer the connection request."))
-            XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, .lessOften), label)
-            assertNothingConnects(h, label, after: 5 * 3600, checking: true)
-            h.clock.date += 3600
-            beginAutomatic(h)
-            h.radio.ready()
-            h.radio.send(.payload(status(oldest: 1, newest: 2, request: h.radio.lastRequest)))
-            XCTAssertNil(h.engine.pairingTrouble, label)
-            deliver(h, [1, 2])
-            confirmStop(h)
-            XCTAssertEqual(h.radio.standing, device, "normal syncing resumes: \(label)")
-            XCTAssertEqual(h.scheduler.live?.seconds, 1200, label)
-            XCTAssertNil(services.state.pairing, label)
-        }
+    func testTheWordingFollowsWhetherKeeperRetries() async throws {
+        let h = try qualified()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        failAutomatic(h, .removedByPendant)
+        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, retrying: true, other: false))
+        let retry = try XCTUnwrap(h.scheduler.live)
+        h.clock.date += retry.seconds
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .finding, "it does keep trying")
+        XCTAssertNil(h.engine.pairingHelp, "hidden while trying")
+        refuseWhileFinding(h, .removedByPendant)
+        h.engine.setAutomaticEnabled(false)
+        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, retrying: false, other: false))
+        XCTAssertNil(h.scheduler.live, "and nothing tries again while automatic sync is off")
+        XCTAssertEqual(h.engine.syncNow(), .running)
+        refuseWhileFinding(h, .notEncrypted)
+        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.notEncrypted, retrying: false, other: false), "the latest error decides")
     }
 
-    func testDifferentTemporaryErrorsCountTogetherAndRelaunchKeepsTheSchedule() async throws {
+    func testARelaunchForgetsTheProblemUntilItIsReportedAgain() async throws {
         let services = AutomationSpy()
         var h = try qualified(services)
         defer { try? FileManager.default.removeItem(at: h.root) }
-        for problem in [KeeperPairingProblem.notEncrypted, .tooManyDevices, .encryptionTimedOut] {
-            XCTAssertNotEqual(h.engine.pairingTrouble?.retries, .lessOften)
-            fail(h, problem, on: .connect)
-            h.clock.date += 7200
-        }
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.encryptionTimedOut, .lessOften))
-        services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(services.state))
-        let date = h.clock.date
+        failAutomatic(h, .removedByPendant)
+        let date = h.clock.date + 7200
         h.close()
         h = try Harness(root: h.root, services: services)
         h.clock.date = date
+        XCTAssertNil(h.engine.pairingHelp)
         h.engine.launch()
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.encryptionTimedOut, .lessOften))
-        XCTAssertTrue(h.radio.searches.isEmpty)
-        assertNothingConnects(h, "relaunch", after: 3 * 3600, checking: true)
-        h.clock.date += 3600
-        h.engine.wakeAutomatic(.refresh)
-        XCTAssertEqual(h.engine.phase, .finding)
-        XCTAssertEqual(services.notifications, [.pairingLessOften])
-        h.close()
-    }
-
-    func testAClockSetBackDoesNotBlockTheSixHourCheck() async throws {
-        for back: TimeInterval in [5 * 3600, 30 * 86_400] {
-            for route in 0..<3 {
-                let services = AutomationSpy()
-                let h = try qualified(services)
-                defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-                slowDown(h, .notAuthenticated)
-                h.clock.date -= back
-                XCTAssertGreaterThan(try XCTUnwrap(services.state.retryAt), h.clock.date)
-                switch route {
-                case 0: h.engine.wakeAutomatic(.interval)
-                case 1: h.engine.backgroundRefresh { _ in }
-                default:
-                    services.isInBackground = true
-                    h.engine.backgroundRefresh(idle: true) { _ in }
-                    services.isInBackground = false
-                }
-                XCTAssertEqual(h.engine.phase, .finding, "\(back), route \(route)")
-                h.radio.send(.found(device, "Synthetic"))
-                refuse(h, .notAuthenticated)
-                // Spaced again from the new time, not repeated.
-                assertNothingConnects(h, "\(back), route \(route)", after: 5 * 3600, checking: true)
-                h.clock.date += 3600
-                h.engine.wakeAutomatic(.interval)
-                XCTAssertEqual(h.engine.phase, .finding)
-            }
-        }
-    }
-
-    func testRepeatedErrorsCountOnlyWhenSpacedAndUnbroken() async throws {
-        let services = AutomationSpy()
-        let h = try qualified(services)
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        // The first failures follow the same retry delays as any other.
-        fail(h, .notEncrypted, on: .connect)
-        XCTAssertEqual(services.state.retryAt, h.clock.date + 300)
-        h.clock.date += 300
-        fail(h, .notEncrypted, on: .connect)
-        XCTAssertEqual(services.state.retryAt, h.clock.date + 600)
-        // Sync now a minute later meets the same error. That is not a third occurrence.
-        h.clock.date += 60
-        h.engine.syncNow()
-        h.radio.send(.found(device, "Synthetic"))
-        refuse(h, .notEncrypted)
-        XCTAssertEqual(h.engine.pairingTrouble?.occurrences, 2)
-        // A connection that works starts the count again.
-        h.clock.date += 7200
-        beginAutomatic(h)
-        h.radio.ready()
-        h.radio.send(.payload(status(oldest: 1, newest: 1, request: h.radio.lastRequest)))
-        XCTAssertNil(h.engine.pairingTrouble)
-        deliver(h, [1])
-        if h.engine.phase == .stopping { confirmStop(h) }
-        XCTAssertEqual(h.engine.phase, .idle)
-        h.clock.date += 3600
-        slowDown(h, .notEncrypted)
-        XCTAssertEqual(h.engine.pairingTrouble?.occurrences, 3)
-    }
-
-    func testABurstOfStandingEncryptionTimeoutsCountsOnce() async throws {
-        let h = try qualified(AutomationSpy())
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        for _ in 0..<20 {
-            h.radio.onConnection?(device, .pairingFailed(.encryptionTimedOut))
-            h.clock.date += 5
-        }
-        XCTAssertEqual(h.engine.pairingTrouble?.occurrences, 1)
-        XCTAssertEqual(h.radio.standing, device, "the standing connection stays")
+        XCTAssertEqual(h.engine.phase, .finding, "Keeper still tries")
+        refuseWhileFinding(h, .removedByPendant)
         XCTAssertNotNil(h.engine.pairingHelp)
-        h.radio.onConnection?(device, .returned)
-        XCTAssertEqual(h.engine.phase, .finding, "its return still starts a sync")
-    }
-
-    func testAStandingConnectionIsReleasedOnceKeeperStopsOrSlowsDown() async throws {
-        for (_, _, problem) in Self.codes {
-            let services = AutomationSpy()
-            let h = try qualified(services)
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            h.radio.onConnection?(UUID(), .pairingFailed(problem))
-            XCTAssertNil(h.engine.pairingTrouble, "another recorder's error is ignored")
-            if problem == .removedByPendant {
-                h.radio.onConnection?(device, .pairingFailed(problem))
-                XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, .stopped))
-                assertNothingConnects(h, "\(problem) while standing by")
-            } else {
-                for _ in 1...2 {
-                    h.radio.onConnection?(device, .pairingFailed(problem))
-                    XCTAssertEqual(h.radio.standing, device)
-                    h.clock.date += 301
-                }
-                h.radio.onConnection?(device, .pairingFailed(problem))
-                XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(problem, .lessOften))
-                assertNothingConnects(h, "\(problem) while standing by", after: 5 * 3600, checking: true)
-            }
-            XCTAssertEqual(services.notifications.count, 1)
-        }
-    }
-
-    func testSyncNowStillTriesAndOnlyAnAnswerResumesAutomaticSync() async throws {
-        let services = AutomationSpy()
-        let h = try qualified(services)
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        fail(h, .removedByPendant, on: .connect)
-        // Out of range: it tried, and nothing is known to have changed.
-        XCTAssertEqual(h.engine.syncNow(), .running)
-        XCTAssertNil(h.engine.pairingHelp, "hidden while trying")
-        h.radio.send(.found(device, "Synthetic"))
-        h.radio.send(.unreachable("The Pendant didn’t answer the connection request."))
-        XCTAssertEqual(h.engine.phase, .idle)
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, .stopped))
-        // A different error is not a reason to resume. Its own steps show, and Keeper only checks now and then.
-        h.engine.syncNow()
-        h.radio.send(.found(device, "Synthetic"))
-        refuse(h, .encryptionTimedOut)
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.encryptionTimedOut, .lessOften))
-        XCTAssertEqual(services.notifications, [.pairing, .pairingLessOften], "once for each state")
-        assertNothingConnects(h, "stopped, then one timeout", after: 5 * 3600, checking: true)
-        // Subscribing alone proves nothing: the first write can still be refused.
-        h.engine.syncNow()
-        h.radio.send(.found(device, "Synthetic"))
-        h.radio.ready()
-        XCTAssertNotNil(h.engine.pairingTrouble)
-        h.radio.send(.payload(status(oldest: 1, newest: 2, request: h.radio.lastRequest)))
-        XCTAssertNil(h.engine.pairingTrouble)
-        deliver(h, [1, 2])
-        confirmStop(h)
-        XCTAssertEqual(h.engine.phase, .idle)
-        XCTAssertNil(h.engine.pairingHelp)
-        XCTAssertNil(h.engine.syncInterruptionNotice)
-        XCTAssertNil(services.state.pairing)
-        XCTAssertEqual(h.radio.standing, device)
-        XCTAssertNotNil(h.scheduler.live)
-        h.clock.date += 3600
-        h.engine.wakeAutomatic(.interval)
-        XCTAssertEqual(h.engine.phase, .finding)
-    }
-
-    func testAnAnswerResumesAutomaticSyncEvenIfThatSyncThenDrops() async throws {
-        let h = try qualified(AutomationSpy())
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        fail(h, .removedByPendant, on: .connect)
-        h.engine.syncNow()
-        h.radio.send(.found(device, "Synthetic"))
-        h.radio.ready()
-        h.radio.send(.payload(status(oldest: 1, newest: 6, request: h.radio.lastRequest)))
-        deliver(h, [1, 2])
-        h.radio.drop(detail: "CBError 7: Peripheral disconnected")
-        h.radio.send(.found(device, "Synthetic"))
-        h.radio.send(.unreachable("Lost range"))
-        while h.engine.phase != .idle { h.scheduler.fire() }
-        XCTAssertNil(h.engine.pairingHelp)
-        XCTAssertEqual(h.radio.standing, device)
-    }
-
-    func testRelaunchKeepsTheStepsAndDoesNotTryUntilSyncNow() async throws {
-        let services = AutomationSpy()
-        var h = try qualified(services)
-        defer { try? FileManager.default.removeItem(at: h.root) }
-        fail(h, .removedByPendant, on: .connect)
-        // The saved state survives its own encoding, as in UserDefaults.
-        services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(services.state))
         h.close()
-        h = try Harness(root: h.root, services: services)
-        h.engine.launch()
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, .stopped))
-        XCTAssertTrue(h.radio.searches.isEmpty)
-        assertNothingConnects(h, "relaunch")
-        XCTAssertEqual(services.notifications.filter { $0 == .pairing }.count, 1, "not alerted again")
-        startSync(h, oldest: 1, newest: 2)
-        deliver(h, [1, 2])
-        confirmStop(h)
-        XCTAssertNil(h.engine.pairingHelp)
-        XCTAssertNil(services.state.pairing)
-        XCTAssertEqual(h.radio.standing, device)
-        h.close()
-    }
-
-    /// Review finding (PR #105): a saved stop kept the launch STOP from being sent, so an interrupted download could
-    /// leave the Pendant in download mode. The launch makes the attempt `main` makes, then waits.
-    func testLaunchStillStopsAnInterruptedDownloadWhateverIsSaved() async throws {
-        var expected: Int?
-        for problem in [nil] + KeeperPairingProblem.allCases {
-            for answers in [true, false] {
-                let label = "\(problem?.code ?? "none"), answers \(answers)"
-                let services = AutomationSpy()
-                var h = try qualified(services)
-                defer { try? FileManager.default.removeItem(at: h.root) }
-                beginAutomatic(h)
-                h.radio.ready()
-                accept(h)
-                deliver(h, [1, 2])
-                let batch = try XCTUnwrap(h.engine.journal.active?.id)
-                // iOS ends Keeper mid-download. The saved problem is from the connection that followed.
-                h.close()
-                if let problem {
-                    var trouble = KeeperPairingTrouble(problem, recorder: device, at: h.clock.date)
-                    trouble.add(problem, at: h.clock.date + 301)
-                    trouble.add(problem, at: h.clock.date + 602)
-                    _ = trouble.shouldAlert()
-                    var troubles = KeeperPairingTroubles()
-                    troubles[device] = trouble
-                    services.state.pairing = troubles
-                }
-                let date = h.clock.date + 700
-                h = try Harness(root: h.root, services: services)
-                h.clock.date = date
-                h.engine.launch()
-                XCTAssertEqual(h.engine.phase, .finding, label)
-                XCTAssertEqual(h.radio.lookups, [device], label)
-                h.radio.send(.found(device, "Synthetic"))
-                if answers {
-                    h.radio.ready()
-                    XCTAssertEqual(h.radio.commands, [.stopBatch], label)
-                    confirmStop(h)
-                    XCTAssertFalse(h.engine.recoveryNeeded, label)
-                    XCTAssertNil(h.engine.pairingTrouble, label)
-                    XCTAssertEqual(h.engine.journal.history.last?.id, batch, label)
-                } else {
-                    // Refused again. `main` makes one more search from the same launch, then waits.
-                    let again = problem ?? .notEncrypted
-                    for _ in 0..<5 where h.engine.phase != .idle {
-                        if h.radio.lookups.count > 1 || h.engine.phase == .finding { h.radio.send(.found(device, "Synthetic")) }
-                        if problem == nil { h.radio.send(.failed("Could not connect to the Pendant.")) } else { refuse(h, again) }
-                    }
-                    XCTAssertEqual(h.engine.phase, .idle, label)
-                    if let expected { XCTAssertEqual(h.radio.searches.count, expected, label) }
-                    else { expected = h.radio.searches.count }
-                    XCTAssertEqual(h.engine.journal.active?.id, batch, "the gate stays closed: \(label)")
-                    if problem == .removedByPendant { assertNothingConnects(h, label) }
-                    else if problem != nil {
-                        assertNothingConnects(h, label, after: 5 * 3600, checking: true)
-                        h.clock.date += 3600
-                        h.engine.wakeAutomatic(.interval)
-                        XCTAssertEqual(h.engine.phase, .finding, "the six-hour check covers the cleanup: \(label)")
-                        h.radio.send(.found(device, "Synthetic"))
-                        h.radio.ready()
-                        XCTAssertEqual(h.radio.commands, [.stopBatch], label)
-                    }
-                    XCTAssertEqual(services.notifications.filter { $0 == .pairing || $0 == .pairingLessOften }, [], label)
-                }
-                h.close()
-            }
-        }
     }
 
     // MARK: Another recorder
 
-    /// Review finding (PR #105): A's steps and A's stop followed the owner to another Pendant.
-    func testAnotherPendantNeitherShowsNorWaitsForThisOnesProblem() async throws {
-        let services = AutomationSpy()
-        let h = try qualified(services)
+    func testAnotherPendantDoesNotShowThisOnesProblem() async throws {
+        let h = try qualified()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         let other = UUID()
-        fail(h, .removedByPendant, on: .connect)
+        failAutomatic(h, .removedByPendant)
         h.engine.chooseDifferentPendant()
         h.radio.send(.found(other, "Other"))
         h.engine.choose(other)
-        // B is away. Nothing is known about B, so B gets an ordinary schedule.
-        h.radio.send(.unreachable("The Pendant didn’t answer the connection request."))
+        h.radio.ready()
+        accept(h)
+        deliver(h, Array(1...6))
+        confirmStop(h)
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertNil(h.engine.pairingHelp)
         XCTAssertNil(h.engine.syncInterruptionNotice)
-        XCTAssertTrue(KeeperDiagnosticReport.build(engine: h.engine).contains("Bluetooth pairing problem: none"))
-        XCTAssertEqual(h.radio.standing, other)
-        h.clock.date += 7200
-        h.engine.wakeAutomatic(.foreground)
-        XCTAssertEqual(h.engine.phase, .finding, "B syncs automatically")
-        XCTAssertEqual(h.radio.lookups.last, other)
-        h.radio.send(.found(other, "Other"))
-        h.radio.ready()
-        h.radio.send(.payload(status(oldest: 1, newest: 2, request: h.radio.lastRequest)))
-        deliver(h, [1, 2])
-        confirmStop(h)
-        XCTAssertEqual(h.engine.phase, .idle)
-        // B's own problem is separate from A's.
-        h.clock.date += 3600
-        h.engine.wakeAutomatic(.foreground)
-        h.radio.send(.found(other, "Other"))
-        refuse(h, .notEncrypted)
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.notEncrypted, .usual))
-        // Coming back to A: B's answer said nothing about A.
+        // Coming back: the other one's answer said nothing about this one.
         h.engine.chooseDifferentPendant()
         h.radio.send(.found(device, "Synthetic"))
         h.engine.choose(device)
         h.radio.send(.unreachable("The Pendant didn’t answer the connection request."))
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, .stopped))
-        assertNothingConnects(h, "back to A")
-        XCTAssertEqual(services.notifications.filter { $0 == .pairing }.count, 1)
-        h.engine.syncNow()
-        h.radio.send(.found(device, "Synthetic"))
-        h.radio.ready()
-        accept(h)
-        XCTAssertNil(h.engine.pairingTrouble)
-        XCTAssertNotNil(services.state.pairing?[other], "A's answer says nothing about B")
+        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, retrying: true, other: false))
     }
 
-    /// An interrupted batch can belong to a recorder other than the current one. The next connection goes to it.
-    func testAnInterruptedBatchUsesItsOwnRecordersProblem() async throws {
-        for (troubled, problem) in [(device, KeeperPairingProblem.removedByPendant), (UUID(), .removedByPendant)] {
-            let services = AutomationSpy()
-            var h = try qualified(services)
-            defer { try? FileManager.default.removeItem(at: h.root) }
-            beginAutomatic(h)
-            h.radio.ready()
-            accept(h)
-            deliver(h, [1, 2])
-            let current = troubled == device ? UUID() : troubled
-            try h.store.remember(.init(id: current, name: "Current"))
-            h.close()
-            var troubles = KeeperPairingTroubles()
-            troubles[troubled] = KeeperPairingTrouble(problem, recorder: troubled, at: h.clock.date)
-            services.state.pairing = troubles
-            let date = h.clock.date + 60
-            h = try Harness(root: h.root, services: services)
-            h.clock.date = date
-            XCTAssertEqual(h.engine.pendant?.id, current)
-            XCTAssertEqual(h.engine.pairingHelp, troubled == device ? KeeperPairingHelp(problem, .stopped, other: true) : nil,
-                           "the batch belongs to `device`, not to the selected Pendant")
-            XCTAssertEqual(h.engine.syncInterruptionNotice?.contains("with a different Pendant") ?? false, troubled == device)
-            h.engine.launch()
-            XCTAssertEqual(h.radio.lookups, [device], "the STOP goes to the batch's recorder")
-            h.radio.send(.found(device, "Synthetic"))
-            h.radio.ready()
-            confirmStop(h)
-            XCTAssertEqual(h.engine.phase, .idle)
-            XCTAssertFalse(h.engine.recoveryNeeded)
-            // The batch is retired, so the current Pendant decides again. It is the selected one, so it gets the Forget step.
-            XCTAssertEqual(h.engine.pairingHelp, troubled == current ? KeeperPairingHelp(problem, .stopped) : nil)
-            XCTAssertEqual(services.state.pairing?[troubled] == nil, troubled == device)
-            XCTAssertEqual(h.radio.standing, troubled == current ? nil : current)
-            h.close()
-        }
+    /// An interrupted batch can belong to a recorder other than the selected Pendant. The next connection goes to it.
+    func testAnInterruptedBatchOfAnotherPendantSaysSo() async throws {
+        let h = try qualified()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        failAutomatic(h, .removedByPendant, on: .transferDrop)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, retrying: true, other: false))
+        try h.store.remember(.init(id: UUID(), name: "Selected"))
+        h.engine.reloadJournal()
+        let help = try XCTUnwrap(h.engine.pairingHelp)
+        XCTAssertFalse(help.steps.contains { $0.contains("Forget This Device") })
+        XCTAssertTrue(help.title.hasPrefix("A different Pendant"))
+        XCTAssertEqual(h.engine.syncInterruptionNotice?.contains("with a different Pendant"), true)
+        // Its STOP is confirmed, so the selected Pendant decides again.
+        h.engine.stopInterruptedSync()
+        XCTAssertEqual(h.radio.lookups.last, device)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        confirmStop(h)
+        XCTAssertNil(h.engine.pairingHelp)
     }
 
     /// The same for a pending storage check, which also comes before any sync.
-    func testAPendingStorageCheckUsesItsOwnRecordersProblem() async throws {
-        for ownProblem in [true, false] {
-            let services = AutomationSpy()
-            let f = try StorageSyncFixture(services: services)
-            let h = f.h
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            try await f.initialSync()
-            let other = UUID()
-            if !ownProblem {
-                h.engine.chooseDifferentPendant()
-                h.radio.send(.found(other, "Other"))
-                h.engine.choose(other)
-                refuse(h, .removedByPendant)
-                XCTAssertNotNil(h.engine.pairingHelp)
-                h.engine.chooseDifferentPendant()
-                h.radio.send(.found(device, "Synthetic"))
-                h.engine.choose(device)
-                h.radio.send(.unreachable("The Pendant didn’t answer the connection request."))
-                XCTAssertNil(h.engine.pairingHelp)
-            }
-            let request = try await f.reachPrewrite(oldest: 1, trial: true)
-            h.radio.send(.statusWritten(request))
-            f.reply(oldest: 1)
-            try await f.until("pending request") { h.engine.storagePending }
-            h.radio.drop()
-            try await f.until("storage job relinquished the connection") { h.engine.canSync || h.engine.phase == .finding }
-            if h.engine.phase == .finding { h.engine.cancel() }
-            XCTAssertTrue(h.engine.storagePending)
-            if ownProblem {
-                h.engine.syncNow()
-                XCTAssertEqual(h.radio.lookups.last, device)
-                h.radio.send(.found(device, "Synthetic"))
-                refuse(h, .removedByPendant)
-                try await f.until("idle") { h.engine.phase == .idle }
-                XCTAssertNotNil(h.engine.pairingHelp)
-            }
-            try h.store.remember(.init(id: other, name: "Other"))
-            h.engine.reloadJournal()
-            XCTAssertEqual(h.engine.pendant?.id, other)
-            if !ownProblem { XCTAssertNotNil(services.state.pairing?[other]) }
-            XCTAssertEqual(h.engine.pairingHelp, ownProblem ? KeeperPairingHelp(.removedByPendant, .stopped, other: true) : nil)
-            let searches = h.radio.searches.count
-            h.clock.date += 7200
-            h.engine.wakeAutomatic(.foreground)
-            XCTAssertEqual(h.engine.phase, ownProblem ? .idle : .finding)
-            XCTAssertEqual(h.radio.searches.count, searches + (ownProblem ? 0 : 1))
-            if ownProblem {
-                h.engine.syncNow()
-                XCTAssertEqual(h.engine.phase, .finding, "Sync now always tries")
-            }
-            XCTAssertEqual(h.radio.lookups.last, device, "the check goes to its own recorder")
-        }
-    }
-
-    // MARK: A due check that can't start
-
-    /// The six-hour check is due and Bluetooth is off. Nothing is searched, the timer comes back every minute, other
-    /// wakes don't spend the check, and it runs once Bluetooth is back.
-    private func assertBluetoothOffKeepsTheCheck(_ h: Harness, _ label: String, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertEqual(h.engine.pairingTrouble?.retries, .lessOften, label, file: file, line: line)
-        XCTAssertEqual(h.scheduler.live?.seconds, 6 * 3600, label, file: file, line: line)
-        h.radio.unavailable = KeeperRadioPower.off
-        h.clock.date += 6 * 3600
-        let searches = h.radio.searches.count
-        for minute in 1...5 {
-            let timers = h.scheduler.timers.count
-            guard h.scheduler.live != nil else { return XCTFail("\(label): nothing left to try again", file: file, line: line) }
-            h.scheduler.fire()
-            XCTAssertEqual(h.engine.phase, .idle, "\(label), minute \(minute)", file: file, line: line)
-            XCTAssertEqual(h.scheduler.live?.seconds, 60, "\(label), minute \(minute)", file: file, line: line)
-            XCTAssertLessThanOrEqual(h.scheduler.timers.count, timers + 2, "no tight loop: \(label)", file: file, line: line)
-            h.clock.date += 60
-        }
-        for trigger in AutoSyncScheduler.Trigger.allCases { h.engine.wakeAutomatic(trigger) }
-        var finished = 0
-        h.engine.backgroundRefresh { _ in finished += 1 }
-        XCTAssertEqual(finished, 1, label, file: file, line: line)
-        XCTAssertEqual(h.engine.phase, .idle, label, file: file, line: line)
-        XCTAssertEqual(h.radio.searches.count, searches, "nothing to search with: \(label)", file: file, line: line)
-        XCTAssertEqual(h.engine.automaticExpectation, "Next available wake", label, file: file, line: line)
-        h.radio.unavailable = nil
-        h.scheduler.fire()
-        XCTAssertEqual(h.engine.phase, .finding, "Bluetooth is back: \(label)", file: file, line: line)
-        XCTAssertEqual(h.radio.searches.count, searches + 1, label, file: file, line: line)
-    }
-
-    /// Review finding (PR #105): the timer fired with Bluetooth off, the wake was only queued, and with no standing
-    /// connection nothing tried again.
-    func testADueCheckOutlastsBluetoothBeingOff() async throws {
-        let h = try qualified(AutomationSpy())
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        slowDown(h, .notEncrypted)
-        assertBluetoothOffKeepsTheCheck(h, "sync")
-        // That attempt counts, so the next one is six hours later.
-        h.radio.send(.found(device, "Synthetic"))
-        refuse(h, .notEncrypted)
-        assertNothingConnects(h, "after the check", after: 5 * 3600, checking: true)
-    }
-
-    func testADueCleanupOutlastsBluetoothBeingOff() async throws {
-        let h = try qualified(AutomationSpy())
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        fail(h, .notEncrypted, on: .transferDrop)
-        for _ in 1...2 {
-            h.clock.date += 7200
-            beginAutomatic(h)
-            refuse(h, .notEncrypted)
-        }
-        XCTAssertTrue(h.engine.recoveryNeeded)
-        assertBluetoothOffKeepsTheCheck(h, "interrupted batch")
-        h.radio.send(.found(device, "Synthetic"))
-        h.radio.ready()
-        XCTAssertEqual(h.radio.commands.last, .stopBatch, "it still only stops the old download")
-    }
-
-    func testADueStorageCheckOutlastsBluetoothBeingOff() async throws {
+    func testAPendingStorageCheckOfAnotherPendantSaysSo() async throws {
         let f = try StorageSyncFixture(services: AutomationSpy())
         let h = f.h
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -5600,313 +5264,29 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         h.radio.send(.statusWritten(request))
         f.reply(oldest: 1)
         try await f.until("pending request") { h.engine.storagePending }
-        h.radio.drop()
+        drop(h, .removedByPendant)
         try await f.until("storage job relinquished the connection") { h.engine.canSync || h.engine.phase == .finding }
         if h.engine.phase == .finding { h.engine.cancel() }
-        let writes = f.writes
-        for _ in 1...3 {
-            h.clock.date += 7200
-            h.engine.syncNow()
-            XCTAssertEqual(h.engine.phase, .finding)
-            h.radio.send(.found(device, "Synthetic"))
-            refuse(h, .notEncrypted)
-            try await f.until("idle") { h.engine.phase == .idle && !h.engine.maintainingStorage }
-        }
         XCTAssertTrue(h.engine.storagePending)
-        assertBluetoothOffKeepsTheCheck(h, "pending storage check")
-        XCTAssertTrue(h.engine.storagePending)
-        XCTAssertEqual(f.writes, writes, "nothing is sent again")
-    }
-
-    func testLosingBluetoothDuringTheCheckDoesNotUseItUp() async throws {
-        let h = try qualified(AutomationSpy())
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        slowDown(h, .notEncrypted)
-        h.clock.date += 6 * 3600
-        beginAutomatic(h)
-        h.radio.unavailable = KeeperRadioPower.off
-        h.radio.send(.failed(KeeperRadioPower.off))
-        XCTAssertEqual(h.engine.phase, .idle)
-        XCTAssertEqual(h.scheduler.live?.seconds, 60)
-        h.scheduler.fire()
-        XCTAssertEqual(h.engine.phase, .idle)
-        h.radio.unavailable = nil
-        h.scheduler.fire()
-        XCTAssertEqual(h.engine.phase, .finding)
-    }
-
-    /// An owner's attempt that Bluetooth cuts off neither brings the next check forward nor puts it off.
-    func testSyncNowCutOffByBluetoothDoesNotMoveTheCheck() async throws {
-        let h = try qualified(AutomationSpy())
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        slowDown(h, .notEncrypted)
-        h.clock.date += 3600
+        XCTAssertEqual(h.engine.pairingHelp?.steps.contains { $0.contains("Forget This Device") }, true)
+        try h.store.remember(.init(id: UUID(), name: "Selected"))
+        h.engine.reloadJournal()
+        XCTAssertEqual(h.engine.pairingHelp?.steps.contains { $0.contains("Forget This Device") }, false)
+        XCTAssertEqual(h.engine.pairingHelp?.title.hasPrefix("A different Pendant"), true)
         h.engine.syncNow()
-        XCTAssertEqual(h.engine.phase, .finding)
-        h.radio.unavailable = KeeperRadioPower.off
-        h.radio.send(.failed(KeeperRadioPower.off))
-        h.radio.unavailable = nil
-        XCTAssertEqual(h.engine.phase, .idle)
-        XCTAssertEqual(h.scheduler.live?.seconds, 5 * 3600)
-        assertNothingConnects(h, "not early", after: 4 * 3600, checking: true)
-        h.clock.date += 3600
-        h.scheduler.fire()
-        XCTAssertEqual(h.engine.phase, .finding)
-    }
-
-    func testAClockSetBackSlightlyRearmsTheCheck() async throws {
-        let h = try qualified(AutomationSpy())
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        slowDown(h, .notEncrypted)
-        h.clock.date += 6 * 3600 - 30
-        h.scheduler.fire()
-        XCTAssertEqual(h.engine.phase, .idle)
-        XCTAssertEqual(h.scheduler.live?.seconds, 30, "the rest of the wait")
-        h.clock.date += 30
-        h.scheduler.fire()
-        XCTAssertEqual(h.engine.phase, .finding)
-    }
-
-    func testADueCheckRunsAfterWhateverElseHeldIt() async throws {
-        // Too little background time.
-        do {
-            let h = try qualified(AutomationSpy())
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            slowDown(h, .notEncrypted)
-            h.clock.date += 6 * 3600
-            h.background.remainingBackgroundTime = 2
-            for _ in 1...3 {
-                h.scheduler.fire()
-                XCTAssertEqual(h.engine.phase, .idle)
-                XCTAssertEqual(h.scheduler.live?.seconds, 60)
-            }
-            h.background.remainingBackgroundTime = nil
-            h.scheduler.fire()
-            XCTAssertEqual(h.engine.phase, .finding, "background time")
-        }
-        // An export.
-        do {
-            let work = ExportHeldWork()
-            let h = try Harness(work: work, services: AutomationSpy())
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            h.engine.launch()
-            startSync(h, oldest: 1, newest: 1)
-            deliver(h, [1])
-            confirmStop(h)
-            h.clock.date += 3600
-            slowDown(h, .notEncrypted)
-            try FileManager.default.createDirectory(at: h.documents, withIntermediateDirectories: true)
-            work.holdNext = true
-            h.engine.exportArchive(documents: h.documents)
-            XCTAssertTrue(h.engine.exporting)
-            h.clock.date += 6 * 3600
-            h.scheduler.fire()
-            XCTAssertEqual(h.engine.phase, .idle)
-            work.release()
-            XCTAssertFalse(h.engine.exporting)
-            if h.engine.phase == .idle { h.scheduler.fire() }
-            XCTAssertEqual(h.engine.phase, .finding, "export")
-        }
-        // A locked iPhone.
-        do {
-            let h = try qualified(AutomationSpy())
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            slowDown(h, .notEncrypted)
-            h.engine.setProtectedDataAvailable(false)
-            h.clock.date += 6 * 3600
-            if h.scheduler.live != nil { h.scheduler.fire() }
-            if h.engine.phase == .idle { h.engine.setProtectedDataAvailable(true) }
-            XCTAssertEqual(h.engine.phase, .finding, "lock")
-        }
-        // Storage maintenance.
-        do {
-            let work = BufferedWork()
-            let f = try StorageSyncFixture(work: work, services: AutomationSpy())
-            let h = f.h
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            try await f.initialSync()
-            for _ in 1...3 {
-                h.clock.date += 7200
-                if h.engine.phase == .idle { h.engine.syncNow() }
-                h.radio.send(.found(device, "Synthetic"))
-                refuse(h, .notEncrypted)
-                try await f.until("idle") { h.engine.phase == .idle && !h.engine.maintainingStorage }
-            }
-            XCTAssertEqual(h.engine.pairingTrouble?.retries, .lessOften)
-            work.hold = true
-            h.engine.runStorageMaintenanceNow()
-            XCTAssertTrue(h.engine.maintainingStorage)
-            h.clock.date += 6 * 3600
-            h.scheduler.fire()
-            XCTAssertEqual(h.engine.phase, .idle)
-            work.drain()
-            try await f.until("maintenance ended") { !h.engine.maintainingStorage }
-            if h.engine.phase == .idle { h.scheduler.fire() }
-            XCTAssertEqual(h.engine.phase, .finding, "maintenance")
-        }
-        // The archive is still opening after a relaunch.
-        do {
-            let services = AutomationSpy()
-            var h = try qualified(services)
-            defer { try? FileManager.default.removeItem(at: h.root) }
-            slowDown(h, .notEncrypted)
-            let date = h.clock.date + 6 * 3600
-            h.close()
-            let work = BufferedWork()
-            work.hold = true
-            h = try Harness(root: h.root, work: work, services: services, cold: true)
-            h.clock.date = date
-            h.engine.launch()
-            XCTAssertEqual(h.engine.phase, .idle)
-            work.drain()
-            XCTAssertEqual(h.engine.phase, .finding, "archive")
-            h.close()
-        }
-    }
-
-    // MARK: Alerts
-
-    /// Review finding (PR #105): one flag covered both alerts, so a later full stop was silent.
-    func testEachChangeToAutomaticSyncAlertsOnce() async throws {
-        let services = AutomationSpy()
-        var h = try qualified(services)
-        defer { try? FileManager.default.removeItem(at: h.root) }
-        slowDown(h, .notEncrypted)
-        XCTAssertEqual(services.notifications, [.pairingLessOften])
-        h.clock.date += 6 * 3600
-        beginAutomatic(h)
-        refuse(h, .removedByPendant)
-        XCTAssertEqual(h.engine.pairingHelp, KeeperPairingHelp(.removedByPendant, .stopped))
-        XCTAssertEqual(services.notifications, [.pairingLessOften, .pairing])
-        assertNothingConnects(h, "stopped")
-        // Neither state is news again, whichever code comes next or after a relaunch.
-        for problem in [KeeperPairingProblem.notEncrypted, .removedByPendant, .removedByPendant] {
-            h.clock.date += 7200
-            h.engine.syncNow()
-            h.radio.send(.found(device, "Synthetic"))
-            refuse(h, problem)
-        }
-        services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(services.state))
-        let date = h.clock.date
-        h.close()
-        h = try Harness(root: h.root, services: services)
-        h.clock.date = date
-        h.engine.launch()
-        XCTAssertEqual(services.notifications, [.pairingLessOften, .pairing])
-        // An answer ends it, so the next stop is news.
-        h.engine.syncNow()
-        h.radio.send(.found(device, "Synthetic"))
-        h.radio.ready()
-        accept(h)
-        XCTAssertNil(h.engine.pairingTrouble)
-        drop(h, .removedByPendant)
-        h.radio.send(.found(device, "Synthetic"))
-        refuse(h, .removedByPendant)
-        XCTAssertEqual(h.engine.phase, .idle)
-        XCTAssertEqual(services.notifications.filter { $0 == .pairing }.count, 2)
-        h.close()
-    }
-
-    // MARK: A waiting Auto-free check
-
-    /// Review finding (PR #105): with automatic sync off, a waiting Auto-free check was skipped even when the
-    /// six-hour attempt was due.
-    func testAWaitingAutoFreeCheckTakesTheDueAttempt() async throws {
-        for byRefresh in [false, true] {
-            let services = AutomationSpy()
-            var h = try Harness(services: services)
-            defer { try? FileManager.default.removeItem(at: h.root) }
-            h.engine.setStorageForeground(true)
-            try h.store.remember(.init(id: device, name: "Synthetic"))
-            h.engine.reloadJournal()
-            h.engine.refreshSummary()
-            h.engine.setAutoFreeAfterSync(true)
-            h.radio.storageWriter = { _ in XCTFail("no storage write in this test") }
-            h.engine.launch()
-            if h.engine.phase == .idle { h.engine.syncNow() }
-            h.radio.send(.found(device, "Synthetic"))
-            h.radio.ready()
-            h.radio.send(.payload(status(oldest: 1000, newest: 1100, request: h.radio.lastRequest, free: 900, total: 1000, session: 52)))
-            XCTAssertEqual(h.engine.phase, .receiving)
-            h.radio.send(.wrote(.startBatch))
-            h.engine.setStorageForeground(false)
-            h.engine.setProtectedDataAvailable(false)
-            deliver(h, Array(1000...1099))
-            XCTAssertEqual(h.engine.phase, .stopping)
-            h.radio.send(.wrote(.stopBatch))
-            h.radio.send(.payload(status(oldest: 1000, newest: 1100, request: h.radio.lastRequest, free: 900, total: 1000, session: 52)))
-            XCTAssertEqual(h.engine.phase, .idle)
-            XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
-            // The iPhone stays locked while the Pendant's pairing keeps failing. Then the owner turns automatic sync off.
-            h.engine.setAutomaticEnabled(false)
-            var trouble = KeeperPairingTrouble(.notEncrypted, recorder: device, at: h.clock.date)
-            trouble.add(.notEncrypted, at: h.clock.date + 301)
-            trouble.add(.notEncrypted, at: h.clock.date + 602)
-            var troubles = KeeperPairingTroubles()
-            troubles[device] = trouble
-            services.state.pairing = troubles
-            let date = h.clock.date + 602
-            h.close()
-            h = try Harness(root: h.root, services: services)
-            h.radio.storageWriter = { _ in XCTFail("no storage write in this test") }
-            h.clock.date = date
-            func wake() { if byRefresh { h.engine.refreshSummary() } else { h.engine.wakeAutomatic(.foreground) } }
-            h.engine.setStorageForeground(true)
-            h.engine.launch()
-            XCTAssertEqual(h.engine.pairingTrouble?.retries, .lessOften)
-            h.clock.date += 5 * 3600
-            wake()
-            XCTAssertEqual(h.engine.phase, .idle, "held")
-            XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
-            h.clock.date += 3600
-            h.radio.unavailable = KeeperRadioPower.off
-            wake()
-            XCTAssertEqual(h.engine.phase, .idle, "Bluetooth is off")
-            XCTAssertTrue(h.engine.autoFreeWaitingForUnlock, "the check is not used up")
-            h.radio.unavailable = nil
-            wake()
-            XCTAssertEqual(h.engine.phase, .finding, "due")
-            XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
-            h.radio.send(.found(device, "Synthetic"))
-            h.radio.ready()
-            for _ in 0..<500 where h.radio.commands.isEmpty { await Task.yield() }
-            XCTAssertEqual(h.radio.commands, [.status], "a status check, not a sync")
-            h.radio.send(.statusWritten(h.radio.lastRequest))
-            h.radio.send(.payload(status(oldest: 1000, newest: 1100, request: h.radio.lastRequest, free: 900, total: 1000, session: 53)))
-            XCTAssertNil(h.engine.pairingTrouble)
-            for _ in 0..<500 where h.engine.phase != .idle { await Task.yield() }
-            XCTAssertEqual(h.engine.phase, .idle, "a changed session frees nothing, as before")
-            XCTAssertEqual(h.radio.commands, [.status])
-            h.close()
-        }
-    }
-
-    /// Review finding (PR #105): only a page new to this download counted as an answer.
-    func testAReplayAndAPageOutsideTheWindowClearTheProblem() async throws {
-        for (label, index) in [("replay", UInt32(1)), ("outside the window", 50)] {
-            let h = try qualified(AutomationSpy())
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            beginAutomatic(h)
-            h.radio.ready()
-            accept(h)
-            deliver(h, [1, 2])
-            h.radio.reportPairing(error(.removedByPendant))
-            XCTAssertNotNil(h.engine.pairingTrouble, label)
-            deliver(h, [index])
-            XCTAssertNil(h.engine.pairingTrouble, label)
-        }
+        XCTAssertEqual(h.radio.lookups.last, device, "the check goes to its own recorder")
     }
 
     // MARK: What counts as an answer
 
-    /// Review finding (PR #105): any payload cleared the problem before it was checked.
     func testOnlyAnAcceptedReplyClearsTheProblem() async throws {
-        let h = try qualified(AutomationSpy())
+        let h = try qualified()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        fail(h, .removedByPendant, on: .connect)
+        failAutomatic(h, .removedByPendant)
         h.engine.syncNow()
         h.radio.send(.found(device, "Synthetic"))
         h.radio.ready()
+        XCTAssertNotNil(h.engine.pairingTrouble, "subscribing alone proves nothing: the first write can still be refused")
         let request = h.radio.lastRequest
         for (label, bytes) in [("wrong request ID", status(oldest: 1, newest: 6, request: request &+ 40)),
                                ("no request ID", status(oldest: 1, newest: 6, request: nil)),
@@ -5922,9 +5302,9 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
     }
 
     func testOnlyAnAcceptedStopReplyClearsTheProblem() async throws {
-        let h = try qualified(AutomationSpy())
+        let h = try qualified()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        fail(h, .removedByPendant, on: .transferDrop)
+        failAutomatic(h, .removedByPendant, on: .transferDrop)
         h.engine.stopInterruptedSync()
         h.radio.send(.found(device, "Synthetic"))
         h.radio.ready()
@@ -5932,39 +5312,9 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         h.radio.send(.payload(offStatus(request: h.radio.lastRequest &+ 40)))
         h.radio.send(.payload(offStatus(request: h.radio.lastRequest, mode: 1)))
         XCTAssertNotNil(h.engine.pairingTrouble)
-        XCTAssertTrue(h.engine.recoveryNeeded)
         h.radio.send(.payload(offStatus(request: h.radio.lastRequest)))
         XCTAssertNil(h.engine.pairingTrouble)
         XCTAssertFalse(h.engine.recoveryNeeded)
-    }
-
-    func testAHealthyCaptureClearsARefusedClockWriteButNotALaterError() async throws {
-        for late in [false, true] {
-            let work = BufferedWork()
-            let services = AutomationSpy()
-            let h = try Harness(work: work, services: services)
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            h.engine.launch()
-            h.radio.clockResponse = .held
-            h.engine.syncNow()
-            h.radio.send(.found(device, "Synthetic"))
-            h.engine.choose(device)
-            h.radio.ready()
-            accept(h)
-            h.radio.reportPairing(error(.removedByPendant))
-            h.radio.send(.clockWriteFailed)
-            XCTAssertEqual(h.engine.phase, .receiving)
-            XCTAssertNotNil(h.engine.pairingTrouble)
-            work.hold = true
-            deliver(h, [1, 2])
-            XCTAssertNotNil(h.engine.pairingTrouble, "the archive has not accepted the page yet")
-            if late { h.radio.reportPairing(error(.removedByPendant)) }
-            work.drain()
-            XCTAssertEqual(h.engine.progress?.received, 2)
-            XCTAssertEqual(h.engine.pairingTrouble != nil, late, "a page from before an error is no proof after it")
-            deliver(h, [3])
-            XCTAssertNil(h.engine.pairingTrouble)
-        }
     }
 
     func testOnlyAnAcceptedStorageReplyClearsTheProblem() async throws {
@@ -5978,14 +5328,12 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         h.engine.refreshSummary()
         h.radio.storageWriter = { _ in XCTFail("no storage write in this test") }
         h.engine.syncNow()
-        h.radio.send(.found(device, "Synthetic"))
-        refuse(h, .removedByPendant)
+        refuseWhileFinding(h, .removedByPendant)
         XCTAssertNotNil(h.engine.pairingTrouble)
         h.engine.freeArchivedPendantStorage()
         h.radio.send(.found(device, "Synthetic"))
         h.radio.ready()
-        for _ in 0..<500 where h.radio.commands.isEmpty { await Task.yield() }
-        XCTAssertEqual(h.radio.commands, [.status])
+        await waitForStatusRequest(h, after: 0)
         let request = h.radio.lastRequest
         h.radio.send(.statusWritten(request))
         h.radio.send(.payload(status(oldest: 5000, newest: 5001, request: request &+ 40)))
@@ -5994,191 +5342,84 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(h.engine.pairingTrouble)
     }
 
-    // MARK: Saved state
-
-    /// Review finding (PR #105): one unknown value in the saved problem reset every automatic sync setting.
-    func testAnUnreadableSavedProblemIsDroppedAlone() async throws {
-        var state = AutoSyncScheduler.State()
-        state.enabled = true
-        state.qualified = true
-        state.requestedPermission = true
-        state.dailyEnabled = true
-        state.lastCheck = Date(timeIntervalSince1970: 1_796_000_000)
-        state.failures = 2
-        var troubles = KeeperPairingTroubles()
-        troubles[device] = KeeperPairingTrouble(.removedByPendant, recorder: device, at: Date(timeIntervalSince1970: 1_796_000_000))
-        state.pairing = troubles
-        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(state)) as? [String: Any])
-        let entry = try XCTUnwrap((saved["pairing"] as? [[String: Any]])?.first)
-        func load(_ pairing: Any) throws -> AutoSyncScheduler.State {
-            var next = saved
-            next["pairing"] = pairing
-            return try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONSerialization.data(withJSONObject: next))
-        }
-        XCTAssertEqual(try load([entry]).pairing, troubles)
-        var damaged: [(String, Any)] = [("an object", entry), ("text", "removedByPendant"), ("a number", 3), ("null", NSNull()),
-                                        ("a list of text", ["x"])]
-        for key in ["problem", "retries"] {
-            var next = entry
-            next[key] = "somethingNewer"
-            damaged.append(("unknown \(key)", [next]))
-        }
-        for key in entry.keys where key != "countedAt" {
-            var next = entry
-            next[key] = nil
-            damaged.append(("missing \(key)", [next]))
-        }
-        for (label, pairing) in damaged {
-            let loaded = try load(pairing)
-            XCTAssertTrue(loaded.enabled, label)
-            XCTAssertTrue(loaded.qualified, label)
-            XCTAssertTrue(loaded.requestedPermission, label)
-            XCTAssertTrue(loaded.dailyEnabled, label)
-            XCTAssertEqual(loaded.lastCheck, state.lastCheck, label)
-            XCTAssertEqual(loaded.failures, 2, label)
-            XCTAssertTrue(loaded.pairing?.isEmpty ?? true, label)
-        }
-    }
-
-    func testStateSavedByAnEarlierBuildStillLoads() async throws {
-        let old = try JSONSerialization.jsonObject(with: JSONEncoder().encode(AutoSyncScheduler.State())) as? [String: Any]
-        XCTAssertNil(old?["pairing"])
-        var state = try XCTUnwrap(old)
-        state["enabled"] = true
-        let decoded = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONSerialization.data(withJSONObject: state))
-        XCTAssertTrue(decoded.enabled)
-        XCTAssertNil(decoded.pairing)
-    }
-
-    /// The same drop during a transfer, with and without a pairing error: same commands, same cleanup, same journal.
-    func testAPairingErrorDoesNotChangeStopOrRecovery() async throws {
-        var runs: [[KeeperCommand]] = []
-        for problem in [nil, KeeperPairingProblem.removedByPendant] {
-            let h = try qualified(AutomationSpy())
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            let before = h.radio.commands.count
-            beginAutomatic(h)
-            h.radio.ready()
-            h.radio.send(.payload(status(oldest: 1, newest: 6, request: h.radio.lastRequest)))
-            deliver(h, [1, 2])
-            let batch = h.engine.journal.active?.id
-            if let problem { drop(h, problem) } else { h.radio.drop(detail: "CBError 7: Peripheral disconnected") }
-            XCTAssertEqual(h.engine.phase, .finding)
-            XCTAssertEqual(h.engine.journal.active?.id, batch)
-            h.radio.send(.found(device, "Synthetic"))
-            h.radio.ready()
-            confirmStop(h)
-            XCTAssertFalse(h.engine.recoveryNeeded)
-            XCTAssertEqual(h.engine.lastOutcome?.result, .interrupted)
-            XCTAssertNil(h.engine.pairingTrouble, "the Pendant answered the STOP")
-            runs.append(Array(h.radio.commands.dropFirst(before)))
-        }
-        XCTAssertEqual(runs[0], runs[1])
-    }
-
-    func testAManualSyncReconnectsAfterEveryDropExceptARemovedPairing() async throws {
-        for (detail, problem) in [("CBError 6", nil), ("CBError 7", nil), ("CBError 10", nil),
-                                  ("CBError 15", KeeperPairingProblem.encryptionTimedOut),
-                                  ("CBError 14", .removedByPendant), ("CBATTError 5", .notAuthenticated)] {
-            let h = try qualified(AutomationSpy())
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            h.engine.setStorageForeground(true)
-            h.engine.syncNow()
-            h.radio.send(.found(device, "Synthetic"))
-            h.radio.ready()
-            if let problem { h.radio.reportPairing(error(problem)) }
-            h.radio.drop(detail: detail)
-            let stops = problem == .removedByPendant
-            XCTAssertEqual(h.engine.phase, stops ? .idle : .finding, detail)
-            if problem == nil { XCTAssertNil(h.engine.pairingTrouble, detail) }
-            if stops { assertNothingConnects(h, detail) }
-        }
-    }
-
-    func testFreeingReconnectsAfterEveryDropExceptARemovedPairing() async throws {
-        for (detail, problem) in [("CBError 6", nil), ("CBError 7", nil), ("CBError 10", nil),
-                                  ("CBError 14", KeeperPairingProblem.removedByPendant), ("CBATTError 15", .notEncrypted)] {
-            let h = try Harness(services: AutomationSpy())
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            h.engine.setStorageForeground(true)
-            let library = try XCTUnwrap(h.engine.library)
-            for i in UInt32(1000)...1099 { _ = try library.ingest(page(i), device: device) }
-            try h.store.remember(.init(id: device, name: "Synthetic"))
-            h.engine.reloadJournal()
-            h.engine.refreshSummary()
-            h.radio.storageWriter = { _ in XCTFail("no storage write in this test") }
-            h.engine.freeArchivedPendantStorage()
-            h.radio.send(.found(device, "Synthetic"))
-            h.radio.ready()
-            for _ in 0..<500 where h.radio.commands.isEmpty { await Task.yield() }
-            XCTAssertEqual(h.radio.commands, [.status])
-            if let problem { h.radio.reportPairing(error(problem)) }
-            h.radio.drop(detail: detail)
-            let stops = problem == .removedByPendant
-            XCTAssertEqual(h.engine.phase, stops ? .idle : .finding, detail)
-            XCTAssertEqual(h.engine.isFreeingBacklog, !stops, detail)
-            for _ in 0..<50 { await Task.yield() }
-            XCTAssertEqual(h.engine.phase, stops ? .idle : .finding, detail)
-            XCTAssertEqual(h.engine.pairingTrouble?.problem, problem)
-            XCTAssertEqual(h.radio.commands, [.status], "nothing else is sent")
-        }
-    }
-
-    func testOrdinaryFailuresNeverTouchPairingState() async throws {
-        let services = AutomationSpy()
-        let h = try qualified(services)
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        for code in [6, 7, 10] {
-            beginAutomatic(h)
-            h.radio.reportPairing(NSError(domain: "CBErrorDomain", code: code))
-            if code == 6 { h.radio.send(.unreachable("The Pendant didn’t answer the connection request.")) }
-            else { h.radio.send(.failed("CBError \(code)")) }
-            XCTAssertEqual(h.engine.phase, .idle)
-            XCTAssertNil(h.engine.pairingTrouble)
-            XCTAssertEqual(h.radio.standing, device)
-            XCTAssertNotNil(h.scheduler.live)
-            h.clock.date += 7200
-        }
-        XCTAssertEqual(services.state.failures, 2, "7 and 10 back off, 6 is out of range")
-        XCTAssertTrue(KeeperDiagnosticReport.build(engine: h.engine).contains("Bluetooth pairing problem: none"))
-    }
-
-    func testAnErrorFromAnEarlierConnectionIsIgnored() async throws {
-        let h = try qualified(AutomationSpy())
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        beginAutomatic(h)
-        let stale = h.radio.event
-        h.radio.send(.unreachable("Lost range"))
-        stale?(.pairing(.removedByPendant))
-        XCTAssertNil(h.engine.pairingTrouble)
+    /// A download that is running although an earlier write on this connection met a pairing error.
+    private func receivingAfterAnError(_ work: any ArchiveWork = ImmediateWork()) throws -> Harness {
+        let h = try Harness(work: work, services: AutomationSpy())
+        h.engine.launch()
+        h.radio.clockResponse = .held
         h.engine.syncNow()
-        stale?(.pairing(.removedByPendant))
-        XCTAssertNil(h.engine.pairingTrouble)
+        h.radio.send(.found(device, "Synthetic"))
+        h.engine.choose(device)
+        h.radio.ready()
+        accept(h)
+        report(.removedByPendant, h)
+        h.radio.send(.clockWriteFailed)
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertNotNil(h.engine.pairingTrouble)
+        h.clock.date += 1
+        return h
     }
 
-    /// The adapter needs CoreBluetooth, so its source is checked here: every error path reports the pairing error
-    /// just before the event that ends the connection, and the standing connection checks that it was not released.
-    func testTheAdapterReportsPairingErrorsOnEveryPath() async throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        let radio = try String(contentsOf: root.appendingPathComponent("App/KeeperBluetooth.swift"), encoding: .utf8)
-            .replacingOccurrences(of: "\r\n", with: "\n")
-        for next in ["event?(.failed(\"Pendant service discovery failed.\"",
-                     "event?(.failed(\"The expected Pendant command and notification characteristics are unavailable.\"",
-                     "event?(.failed(\"Pendant notifications unavailable.\"",
-                     "if case .clock = completed { event?(.clockWriteFailed) }",
-                     "event?(.failed(\"Pendant notification failed.\"",
-                     "switch KeeperConnectFailure(domain: reason?.domain, code: reason?.code) {",
-                     "event?(.disconnected(nil, detail: detail))",
-                     "event?(.disconnected(nil, detail: wasClosing ? nil : disconnectDetail(error, reconnecting: false)))"] {
-            let parts = radio.components(separatedBy: next)
-            XCTAssertEqual(parts.count, 2, next)
-            XCTAssertTrue(parts[0].split(separator: "\n").last { !$0.allSatisfy(\.isWhitespace) }?.contains("reportPairing(error)") == true, next)
+    /// Review finding (PR #105): one saved page cleared the help even if the rest of its notification failed.
+    func testOnlyACleanNotificationClearsTheProblem() async throws {
+        var truncated = notification([page(3)])
+        truncated.append(contentsOf: [0x12, 0x7f])
+        for (label, bytes) in [("then an unverified page", notification([page(3), Data([0xff, 0xff])])),
+                               ("then a conflicting page", notification([page(3), page(3, stamp: 1_767_000_000_000)])),
+                               ("then a cut-off page", truncated)] {
+            let h = try receivingAfterAnError()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.radio.send(.payload(bytes))
+            XCTAssertEqual(h.engine.progress?.received, 1, "one page was saved, \(label)")
+            XCTAssertNotNil(h.engine.pairingTrouble, "one saved page, \(label)")
         }
-        XCTAssertTrue(radio.contains("onConnection?(p.identifier, .pairingFailed(problem))"))
-        XCTAssertTrue(radio.contains("guard central === self.central, watching == p.identifier, target === p else { return }"))
-        // A restored request is cancelled only while nothing wants a connection, and only if it is still pending.
-        XCTAssertTrue(radio.contains("guard standbyReleased, watching == nil, event == nil, let central, central.state == .poweredOn else { return }"))
-        XCTAssertTrue(radio.contains("for (id, p) in restored where p.state == .connecting {"))
+        // Clean ones do, including a page that was already saved and one outside the window.
+        for (label, index) in [("new", UInt32(3)), ("outside the window", 50)] {
+            let h = try receivingAfterAnError()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            deliver(h, [index])
+            XCTAssertNil(h.engine.pairingTrouble, label)
+            report(.removedByPendant, h)
+            XCTAssertNotNil(h.engine.pairingTrouble, label)
+            h.clock.date += 1
+            deliver(h, [index])
+            XCTAssertNil(h.engine.pairingTrouble, "\(label), again")
+        }
+    }
+
+    func testAPageFromBeforeTheLatestErrorDoesNotClearIt() async throws {
+        for late in [false, true] {
+            let work = BufferedWork()
+            let h = try receivingAfterAnError(work)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            work.hold = true
+            deliver(h, [1, 2])
+            XCTAssertNotNil(h.engine.pairingTrouble, "the archive has not accepted the page yet")
+            h.clock.date += 1
+            if late { report(.removedByPendant, h) }
+            work.drain()
+            XCTAssertEqual(h.engine.progress?.received, 2)
+            XCTAssertEqual(h.engine.pairingTrouble != nil, late)
+            h.clock.date += 1
+            deliver(h, [3])
+            XCTAssertNil(h.engine.pairingTrouble)
+        }
+        // A page held until START is confirmed keeps the time it arrived.
+        let h = try qualified()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.radio.startResponse = .held
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        accept(h)
+        XCTAssertEqual(h.radio.commands.last, .startBatch)
+        deliver(h, [2])
+        h.clock.date += 1
+        report(.removedByPendant, h)
+        h.clock.date += 1
+        h.radio.respondToStart(.success)
+        XCTAssertEqual(h.engine.progress?.received, 1, "the held page was saved")
+        XCTAssertNotNil(h.engine.pairingTrouble)
     }
 }
 

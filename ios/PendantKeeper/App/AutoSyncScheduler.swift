@@ -26,7 +26,7 @@ final class AutoSyncScheduler {
     static let catchUpSpacing: TimeInterval = 30 * 60
     enum Trigger: CaseIterable { case launch, foreground, reconnect, refresh, interval, unlock, appSwitch }
     enum Decision: Equatable { case start, wait, busy, recovery, diskFull }
-    enum Alert: String, Codable { case storage75, storage90, recovery, diskFull, failures, pairing, pairingLessOften }
+    enum Alert: String, Codable { case storage75, storage90, recovery, diskFull, failures }
 
     struct State: Codable {
         var enabled = false
@@ -51,8 +51,6 @@ final class AutoSyncScheduler {
         var retryAt: Date?
         /// The last automatic attempt that could not reach the recorder, cleared once it is reached.
         var lastUnreachable: Date?
-        /// Unresolved pairing problems, by recorder.
-        var pairing: KeeperPairingTroubles?
         var alerts: Set<Alert> = []
         var audioDay: Date?
         var audioSeconds: Double = 0
@@ -187,17 +185,13 @@ final class AutoSyncScheduler {
         return (0..<min(interval, Self.appSwitchSpacing)).contains(now.timeIntervalSince(saved.finished))
     }
 
-    /// `pairing` is the unresolved problem of the recorder this attempt would connect to.
     func decision(_ trigger: Trigger, now: Date, busy: Bool, ready: Bool,
-                  recovery: Bool, diskFull: Bool, pairing: KeeperPairingTrouble? = nil) -> Decision {
+                  recovery: Bool, diskFull: Bool) -> Decision {
         guard state.enabled else { return .wait }
         if busy { return .busy }
-        if pairing?.holds(at: now) == true { return .wait }
         if recovery { return .recovery }
         if diskFull { return .diskFull }
         guard ready else { return .wait }
-        // Its own, longer spacing has passed. It replaces the ones below, which a clock set back could stretch.
-        if pairing?.limited == true { return .start }
         if let retry = state.retryAt, retry > now { return .wait }
         if trigger == .interval, let nextExpected, nextExpected > now { return .wait }
         return .start
@@ -313,26 +307,14 @@ final class AutoSyncScheduler {
         checkStorageAlerts()
     }
 
-    /// `alerting` is false for an attempt that Keeper already makes less often. The owner was told why.
-    func failed(now: Date, alerting: Bool = true) {
+    func failed(now: Date) {
         var next = state
         next.failures = min(32, next.failures + 1)
         let delay = min(7200, 300 * pow(2, Double(next.failures - 1)))
         next.retryAt = now.addingTimeInterval(delay)
         next.lastUnreachable = nil
         state = next
-        if alerting { alert(.failures, active: next.failures > 3) }
-    }
-
-    func setPairing(_ troubles: KeeperPairingTroubles) {
-        let next = troubles.isEmpty ? nil : troubles
-        if next != state.pairing { state.pairing = next }
-    }
-
-    /// Automatic sync stopped or slowed down. The engine calls this once per problem
-    /// (`KeeperPairingTrouble.alerted`), so it is not kept in `alerts`.
-    func alertPairing(stopped: Bool) {
-        if state.requestedPermission { services.notify(stopped ? .pairing : .pairingLessOften) }
+        alert(.failures, active: next.failures > 3)
     }
 
     /// Out of range is not a failure: no backoff and no alert. The check counts for spacing, so

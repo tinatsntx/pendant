@@ -96,12 +96,7 @@ While a storage-free request is waiting to be checked against its recorder, that
 
 Out-of-range checks never delay the return sync or the check that starts when Keeper opens. A retry delay from a real failure still applies to both. These still count as failures: Bluetooth off or not allowed for Keeper, any other connection error such as a pairing or encryption error, and a Pendant that connects but never becomes ready, errors, stalls, fails verification or leaves the downloads-off gate unresolved.
 
-Pairing and encryption errors also get their own steps at the top of **Sync** and a line in the diagnostic report. Keeper recognizes Apple's `CBError` 14, 15 and 16 and `CBATTError` 5, 12 and 15. None has been seen from a real Pendant yet. Everything below applies only to the Pendant that had the error, so choosing another one neither shows its steps nor holds its syncs. If Keeper still has unfinished work with a Pendant that isn't the selected one, the steps say so and don't suggest forgetting a Bluetooth device.
-
-- **`CBError` 14** means the Pendant no longer has this iPhone's pairing, which trying again can't fix. Automatic attempts stop at once.
-- **The other five** can be temporary. The usual retry delays apply until three errors, each at least five minutes after the last, with no accepted answer in between. After that Keeper makes one automatic attempt about every 6 hours, when iOS lets it run. Bluetooth being off doesn't use that attempt up. Keeper looks again every minute while it's running.
-
-In both cases Keeper releases its reconnect request and sends a local alert, once for stopping and once for trying less often. An accepted status reply or a saved page from that Pendant returns automatic sync to normal. **Sync now** always tries. All of this is saved, so relaunching Keeper doesn't start it trying again, with one exception: if a download was interrupted, each launch still tries to stop it.
+Pairing and encryption errors (`CBError` 14, 15 and 16, `CBATTError` 5, 12 and 15) also get their own steps at the top of **Sync**, a line on Today and a line in the diagnostic report. None has been seen from a real Pendant yet. This is only information: Keeper connects, retries and frees storage as for any other connection error. The steps go away once that Pendant answers with a status Keeper accepts or a saved page, and aren't kept when Keeper closes. If the problem is with a Pendant that isn't the selected one, the steps say so and don't suggest forgetting a Bluetooth device.
 
 ## Transcript store
 
