@@ -124,7 +124,7 @@ struct SyncTab: View {
                             .confirmationDialog("Free space on Pendant?", isPresented: $confirmingBacklogFree) {
                                 Button("Free space on Pendant", role: .destructive) { engine.freeArchivedPendantStorage() }
                             } message: {
-                                Text("Deletes older recordings from your Pendant that are already saved on this iPhone, while keeping the newest 64 pages on your Pendant.")
+                                Text("Deletes older recordings from your Pendant once their checked copies on this iPhone are a day old, while keeping the newest 64 pages on your Pendant.")
                             }
                         }
                     } else if [.choosing, .finding, .connecting, .checkingStatus, .receiving].contains(engine.phase)
@@ -207,7 +207,7 @@ struct SyncTab: View {
                         .confirmationDialog("Turn on auto-free?", isPresented: $confirmingAutoFree) {
                             Button("Turn on auto-free", role: .destructive) { engine.setAutoFreeAfterSync(true) }
                         } message: {
-                            Text("After a complete sync, Keeper checks the recordings saved on this iPhone before clearing older pages from your Pendant. It keeps at least the newest 64 pages. If your iPhone locks, Keeper can check again after unlock.")
+                            Text("After a complete sync, Keeper checks the recordings saved on this iPhone before clearing older pages from your Pendant. It waits until each checked copy is a day old, and keeps at least the newest 64 pages. If your iPhone locks, Keeper can check again after unlock.")
                         }
                         if engine.autoFreeWaitingForUnlock {
                             Text("Auto-free is waiting to recheck your saved recordings. Keep your Pendant nearby when you unlock your iPhone.")

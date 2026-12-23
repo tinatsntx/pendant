@@ -58,7 +58,7 @@ struct StorageFreeingSettings: View {
                     .confirmationDialog("Free space on Pendant?", isPresented: $confirmingBacklog) {
                         Button("Free space on Pendant", role: .destructive, action: startBacklogFree)
                     } message: {
-                        Text("Deletes older recordings from your Pendant that are already saved on this iPhone, while keeping the newest 64 pages on your Pendant.")
+                        Text("Deletes older recordings from your Pendant once their checked copies on this iPhone are a day old, while keeping the newest 64 pages on your Pendant.")
                     }
             }
             Toggle("Auto-free Pendant space", isOn: Binding(
@@ -71,7 +71,7 @@ struct StorageFreeingSettings: View {
             .confirmationDialog("Turn on auto-free?", isPresented: $confirmingAutoFree) {
                 Button("Turn on auto-free", role: .destructive) { setAutoFree(true) }
             } message: {
-                Text("After a complete sync, Keeper checks the recordings saved on this iPhone before clearing older pages from your Pendant. It keeps at least the newest 64 pages. If your iPhone locks, Keeper can check again after unlock.")
+                Text("After a complete sync, Keeper checks the recordings saved on this iPhone before clearing older pages from your Pendant. It waits until each checked copy is a day old, and keeps at least the newest 64 pages. If your iPhone locks, Keeper can check again after unlock.")
             }
             if hasPassedTrial || pending {
                 if pending && !hasPassedTrial && ownerWantsAutomatic {
@@ -98,7 +98,7 @@ struct StorageFreeingSettings: View {
         } header: {
             Text("Pendant storage")
         } footer: {
-            Text("Auto-free checks the copies on this iPhone before clearing older pages from your Pendant. It keeps at least the newest 64 pages and can resume after unlock.")
+            Text("Auto-free checks the copies on this iPhone before clearing older pages from your Pendant. It waits until each checked copy is a day old. It keeps at least the newest 64 pages and can resume after unlock.")
         }
     }
 }

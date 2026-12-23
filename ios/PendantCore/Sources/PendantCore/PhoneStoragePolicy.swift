@@ -225,6 +225,10 @@ struct PhoneAge: Codable {
     let hash: String
     let verified: Date
     let uptime: TimeInterval
+    /// False when backlog freeing started this wait: it checks the bytes, but never decodes the audio. Records from
+    /// before this field have none, and were only written after decoding.
+    var decoded: Bool?
+    var isDecoded: Bool { decoded ?? true }
 
     /// Elapsed time since boot including suspend, so a locked phone ages overnight.
     static func bootElapsed() -> TimeInterval {
@@ -246,4 +250,19 @@ struct PhoneAge: Codable {
         let elapsed = current >= uptime ? current - uptime : current
         return elapsed >= minimum && date.timeIntervalSince(verified) >= minimum
     }
+
+    /// Time until `isOldEnough` could pass on this boot. Only for deciding when to look again, never as permission.
+    func remaining(at date: Date, uptime current: TimeInterval, minimum: TimeInterval) -> TimeInterval {
+        guard uptime > 0, current > 0 else { return minimum }
+        let elapsed = current >= uptime ? current - uptime : current
+        return max(0, minimum - elapsed, minimum - date.timeIntervalSince(verified))
+    }
+}
+
+/// The two clocks that prove a phone copy's age. Never the Pendant's clock, a page timestamp or a file date.
+struct PhoneClock: Sendable {
+    let date: @Sendable () -> Date
+    let uptime: @Sendable () -> TimeInterval
+
+    static let system = PhoneClock(date: { Date() }, uptime: { PhoneAge.bootElapsed() })
 }

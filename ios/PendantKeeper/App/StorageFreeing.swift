@@ -70,6 +70,26 @@ final class KeeperFreeing {
                                                                   completedSyncStatusCopies: completedSyncStatusCopies))
     }
 
+    /// Which of the plan's copies are old enough to free. Writes nothing.
+    nonisolated static func checkBacklogAges(archive: Archive, plan: KeeperBacklogPlan,
+                                             in range: ClosedRange<UInt32>) throws -> KeeperBacklogAges {
+        let check = try archive.checkBacklogAges(plan: plan.core, in: range)
+        return KeeperBacklogAges(readyThrough: check.readyThrough, hold: check.hold.map(KeeperBacklogAges.Hold.init))
+    }
+
+    /// Starts the wait for a few copies that have none. Returns the last page checked, and any copy it stopped at.
+    nonisolated static func startBacklogWaits(archive: Archive, plan: KeeperBacklogPlan, in range: ClosedRange<UInt32>) throws
+        -> (checkedThrough: UInt32, problem: KeeperBacklogAges.Hold?) {
+        let progress = try archive.startBacklogWaits(plan: plan.core, in: range)
+        return (progress.checkedThrough, progress.problem.map(KeeperBacklogAges.Hold.init))
+    }
+
+    /// Drops a batch of age records for pages `status` confirms are gone from the Pendant. Returns where to continue.
+    nonisolated static func pruneBacklogAges(archive: Archive, plan: KeeperBacklogPlan, from: UInt32,
+                                             confirmedBy status: StorageFreeingStatus) throws -> UInt32 {
+        try archive.pruneBacklogAges(plan: plan.core, from: from, confirmedBy: status)
+    }
+
     static func authorizeBacklogAck(archive: Archive, status: StorageFreeingStatus,
                                     plan: KeeperBacklogPlan, through: UInt32,
                                     keepMargin: UInt32 = 64, on link: KeeperFreeingConnection,
@@ -87,6 +107,30 @@ struct KeeperBacklogPlan: Sendable {
     var eligibleUpTo: UInt32? { core.eligibleUpTo }
     var eligibleCount: Int { core.eligibleCount }
     var verifiedPendingCount: Int { core.verifiedPendingCount }
+}
+
+/// How far a backlog plan can go now, and what stops it there. Core decides again at each write.
+struct KeeperBacklogAges: Sendable {
+    enum Hold: Equatable, Sendable {
+        case tooYoung(UInt32, wait: TimeInterval), offloaded(UInt32), damaged(UInt32), unrecorded(UInt32)
+
+        fileprivate init(_ hold: Archive.BacklogHold) {
+            switch hold {
+            case let .tooYoung(index, wait): self = .tooYoung(index, wait: wait)
+            case .offloaded(let index): self = .offloaded(index)
+            case .damaged(let index): self = .damaged(index)
+            case .unrecorded(let index): self = .unrecorded(index)
+            }
+        }
+
+        var index: UInt32 {
+            switch self {
+            case .tooYoung(let index, _), .offloaded(let index), .damaged(let index), .unrecorded(let index): index
+            }
+        }
+    }
+    let readyThrough: UInt32?
+    let hold: Hold?
 }
 
 /// The general packet allowlist stays closed to operation 7. This overload accepts
