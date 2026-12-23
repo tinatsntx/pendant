@@ -2291,14 +2291,15 @@ final class SyncEngine {
         } catch {
             recordBluetoothDiagnostic(detail: "Backlog copies not all checked: \(error)")
             // Stop and background expiry end as usual. A lost link or a locked phone has already said its part.
-            if error is CancellationError, !radioClosed, protectedDataAvailable { throw error }
+            // A slice still queued at Stop can fail for its own reason, which matters less than the Stop.
+            if error is CancellationError || Task.isCancelled, !radioClosed, protectedDataAvailable { throw CancellationError() }
         }
         return nil
     }
 
     /// Age records are only needed while the Pendant still holds the page. Losing this work is harmless.
     private func pruneBacklogAges(_ status: StorageFreeingStatus, library: KeeperArchive) async {
-        while let (plan, from) = backlogPrune, from < status.state.oldest {
+        while !Task.isCancelled, let (plan, from) = backlogPrune, from < status.state.oldest {
             let next: UInt32? = await withCheckedContinuation { waiter in
                 work.submit({ try KeeperFreeing.pruneBacklogAges(archive: library.archive, plan: plan, from: from, confirmedBy: status) }) {
                     waiter.resume(returning: try? $0.get())
@@ -2370,6 +2371,7 @@ final class SyncEngine {
                         ? "\(verb) \(self.backlogSessionFreed.formatted()) archived pages on Pendant (100% free)."
                         : "Your Pendant has no stored pages to free."
                     self.storageFreeingNotice = notice
+                    await self.pruneBacklogAges(currentStatus, library: library)
                     finalMessage = self.formatBacklogFinalMessage(notice)
                     if self.reserved === link { self.end(finalMessage) }
                     return
@@ -2393,6 +2395,7 @@ final class SyncEngine {
                         ? "\(verb) \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(initialStored.count.formatted()) pages remain (\(percentFree)% free)."
                         : "Your Pendant only has \(initialStored.count.formatted()) stored pages (keeping the newest \(keepMargin))."
                     self.storageFreeingNotice = notice
+                    await self.pruneBacklogAges(currentStatus, library: library)
                     finalMessage = self.formatBacklogFinalMessage(notice)
                     if self.reserved === link { self.end(finalMessage) }
                     return
@@ -2619,7 +2622,8 @@ final class SyncEngine {
                 finalMessage = self.backlogSessionFreed > 0
                     ? "Stopped after freeing \(self.backlogSessionFreed.formatted()) pages on Pendant."
                     : "Stopped."
-                self.storageFreeingNotice = finalMessage
+                // A session that already ended has said why, for example a storage lock.
+                if self.reserved === link { self.storageFreeingNotice = finalMessage }
             } catch StorageTransportError.timedOut {
                 if self.canAutoRetryBacklog {
                     shouldAutoRetry = true

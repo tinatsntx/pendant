@@ -13338,6 +13338,109 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testReconnectThatFindsTooFewPagesStillDropsTheFreedRecords() async throws {
+        // At reconnect: exactly the 64 pages Keeper always leaves, then an empty Pendant.
+        for oldest in [UInt32(1036), 1100] {
+            let p = try AgingPendant()
+            defer { p.close() }
+            try p.save(1000...1099)
+            try p.h.ageCopies(1000...1035)
+            await p.startManual()
+            await p.until { p.acks == [1031] }
+            let asked = p.h.radio.commands.count
+            p.h.radio.send(.storageFreeWritten)
+            await p.answer(after: asked)
+            await p.until { p.acks == [1031, 1035] }
+            XCTAssertTrue(try p.stamped(1035))
+            p.oldest = oldest
+            p.h.radio.send(.disconnected(nil, detail: nil))
+            await p.until { p.h.engine.phase == .finding }
+            p.h.scheduler.fire()
+            await p.openLink()
+            await p.settle()
+            XCTAssertFalse(try (UInt32(1000)...1035).contains { try p.stamped($0) }, "oldest \(oldest)")
+            XCTAssertEqual(p.acks, [1031, 1035])
+        }
+    }
+
+    @MainActor
+    func testStopEndsPruningAfterItsBatch() async throws {
+        let work = BufferedWork()
+        let p = try AgingPendant(pages: 400, work: work)
+        defer { p.close() }
+        try p.save(1000...1399)
+        try p.h.ageCopies(1000...1335)
+        await p.startManual()
+        await p.until { p.acks == [1031] }
+        // By the reconnect the Pendant has dropped more than one batch of pages.
+        p.oldest = 1300
+        p.h.radio.send(.disconnected(nil, detail: nil))
+        await p.until { p.h.engine.phase == .finding }
+        p.h.scheduler.fire()
+        work.hold = true
+        await p.openLink()
+        await p.until {
+            if work.pendingCount > 0 { work.runNext() }
+            return (try? p.stamped(1000)) == false
+        }
+        p.h.engine.cancel()
+        await p.until {
+            if work.pendingCount > 0 { work.runNext() }
+            return p.h.engine.phase == .idle || p.h.engine.phase == .disconnecting
+        }
+        work.drain()
+        await p.settle()
+        XCTAssertFalse(try p.stamped(1255))
+        XCTAssertTrue(try p.stamped(1256) && p.stamped(1299), "the second batch never ran")
+        XCTAssertEqual(p.acks, [1031])
+    }
+
+    @MainActor
+    func testStopWinsOverAQueuedSliceThatThenFails() async throws {
+        let work = BufferedWork()
+        let p = try AgingPendant(pages: 200, work: work)
+        defer { p.close() }
+        try p.save(1000...1199)
+        work.hold = true
+        await p.startManual()
+        await p.until {
+            if work.pendingCount > 0 { work.runNext() }
+            return (try? p.stamped(1000)) == true
+        }
+        await p.until { work.pendingCount == 1 }
+        p.h.engine.cancel()
+        // The archive changes before the queued slice runs, so it throws an error of its own.
+        _ = try XCTUnwrap(p.h.engine.library).ingest(p.page(1200), device: device)
+        work.drain()
+        await p.settle()
+        XCTAssertFalse(try p.stamped(1004))
+        XCTAssertEqual(p.diagnosed("Backlog copies not all checked: changedWindow"), 1)
+        XCTAssertEqual(p.h.engine.storageFreeingNotice, "Stopped.")
+    }
+
+    @MainActor
+    func testSessionThatAlreadyEndedKeepsItsNotice() async throws {
+        let work = BufferedWork()
+        let p = try AgingPendant(pages: 200, work: work)
+        defer { p.close() }
+        try p.save(1000...1199)
+        work.hold = true
+        await p.startManual()
+        await p.until {
+            if work.pendingCount > 0 { work.runNext() }
+            return (try? p.stamped(1000)) == true
+        }
+        await p.until { work.pendingCount == 1 }
+        let notice = try XCTUnwrap(p.h.engine.storageFreeingNotice)
+        p.h.radio.send(.invalidPayload(Data([1]), "synthetic fragment"))
+        work.drain()
+        await p.settle()
+        for _ in 0..<100 { await Task.yield() }
+        XCTAssertEqual(p.h.engine.storageFreeingNotice, notice)
+        XCTAssertTrue(p.acks.isEmpty)
+    }
+
+    @MainActor
     func testAutoFreeWaitsADaySaysWhyAndDoesNotKeepTrying() async throws {
         let p = try AgingPendant()
         defer { p.close() }
