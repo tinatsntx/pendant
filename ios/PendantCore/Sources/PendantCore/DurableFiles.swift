@@ -129,6 +129,14 @@ final class LocalFiles: DurableFiles {
     }
 
     func writeOnce(_ bytes: Data, to url: URL) throws {
+        try writeOnce(bytes, to: url, cleanUpOnFailure: false)
+    }
+
+    func writeBackfillMarker(in root: URL) throws {
+        try writeOnce(RecordingTime.backfillVersion, to: RecordingTime.backfillMarker(in: root), cleanUpOnFailure: true)
+    }
+
+    private func writeOnce(_ bytes: Data, to url: URL, cleanUpOnFailure: Bool) throws {
         try Self.checkPath(url)
         let parent = url.deletingLastPathComponent()
         try Self.directory(parent)
@@ -143,7 +151,11 @@ final class LocalFiles: DurableFiles {
 
         let temporary = parent.appendingPathComponent(".pending-" + UUID().uuidString)
         let handle = try create(temporary)
-        defer { try? handle.close() }
+        var published = false
+        defer {
+            try? handle.close()
+            if cleanUpOnFailure && !published { _ = unlink(temporary.path) }
+        }
         try handle.write(contentsOf: bytes)
         if url.pathExtension == "page" { stage(.pageWritten) }
         try Self.sync(handle)
@@ -152,6 +164,7 @@ final class LocalFiles: DurableFiles {
         try handle.close()
         beforePublish(url)
         try FileManager.default.moveItem(at: temporary, to: url)
+        published = true
         if url.pathExtension == "page" { stage(.pageRenamed) }
         try Self.syncDirectory(parent)
     }

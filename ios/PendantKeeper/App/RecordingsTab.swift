@@ -440,6 +440,12 @@ struct KeeperLibraryUnavailable: View {
                 Button("Retry after freeing space") { engine.retryAfterFreeingSpace() }
                     .buttonStyle(.borderedProminent)
             }
+        } else if engine.archiveStoppedForProtection {
+            ContentUnavailableView {
+                Label("Archive Stopped", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text("The archive stopped to protect your recordings. Do not delete Keeper. Open Pendant → Archive for details.")
+            }
         } else if engine.archivePausedUnlocked {
             ContentUnavailableView {
                 Label("Archive Paused", systemImage: "pause.circle")

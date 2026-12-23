@@ -760,6 +760,47 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         try FileManager.default.removeItem(at: h.archiveRoot.appending(path: "clock-holds/backfill-v1"))
     }
 
+    func testProtectedArchiveFaultsHaveNoGenericRetry() async throws {
+        for fault in [ArchiveFault.integrity, .legacyWriter, .conflictingReplay] {
+            let h = try Harness(cold: true)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            try Archive(root: h.archiveRoot, backupRoot: nil).close()
+            try Data(fault.rawValue.utf8).write(to: h.archiveRoot.appending(path: ".fault"))
+            h.engine.launch()
+            XCTAssertTrue(h.engine.archiveStoppedForProtection)
+            XCTAssertFalse(h.engine.diskFull || h.engine.ioFaulted || h.engine.archivePausedUnlocked)
+            XCTAssertFalse(h.engine.archiveReady)
+        }
+    }
+
+    func testDiskFullRetrySchedulesOnceWithCompletedDates() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work, cold: true)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let archive = try Archive(root: h.archiveRoot, backupRoot: nil)
+        let scope = try PageScope(device: device.uuidString, session: 3, epoch: KeeperArchive.epoch)
+        try archive.capture(storageBuffer: page(1), scope: scope, index: 1, day: "2025-06-15")
+        archive.close()
+        XCTAssertTrue(try RecordingTime.backfillComplete(in: h.archiveRoot))
+        try Data("diskFull".utf8).write(to: h.archiveRoot.appending(path: ".fault"))
+        var schedules = 0
+        h.engine.onArchiveNeedsScheduling = { [weak engine = h.engine] _ in
+            XCTAssertTrue(engine?.archiveReady == true && engine?.recordingDatesComplete == true)
+            schedules += 1
+        }
+        h.engine.launch()
+        XCTAssertTrue(h.engine.diskFull)
+        XCTAssertEqual(schedules, 0)
+        work.hold = true
+        h.engine.retryAfterFreeingSpace()
+        h.engine.retryAfterFreeingSpace()
+        XCTAssertEqual(work.pendingCount, 1)
+        work.drain()
+        h.engine.refreshSummary()
+        XCTAssertTrue(h.engine.archiveReady)
+        XCTAssertEqual(schedules, 1)
+    }
+
     func testDateUpdateDoesNotCoverFaultRecovery() async throws {
         for fault in ["io", "diskFull"] {
             let work = BufferedWork()
@@ -767,6 +808,8 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
             defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
             try seedDateUpdate(h)
             try Data(fault.utf8).write(to: h.archiveRoot.appending(path: ".fault"))
+            var schedules = 0
+            h.engine.onArchiveNeedsScheduling = { _ in schedules += 1 }
             h.engine.launch()
             XCTAssertTrue(h.engine.ioFaulted || h.engine.diskFull)
             XCTAssertFalse(h.engine.showsRecordingUpdate)
@@ -779,8 +822,10 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
             while work.pendingCount > 0 && !h.engine.archiveReady { work.runNext() }
             XCTAssertTrue(h.engine.showsRecordingUpdate)
             XCTAssertEqual(RecentSpeechObserver.access(engine: h.engine, available: true), .blocked)
+            XCTAssertEqual(schedules, 0)
             work.drain()
             XCTAssertTrue(try RecordingTime.backfillComplete(in: h.archiveRoot))
+            XCTAssertEqual(schedules, 1)
             XCTAssertFalse(h.engine.showsRecordingUpdate)
         }
     }
@@ -806,12 +851,29 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    func testDateUpdateThrottlesDisplayButNotDiagnosticOrFinalCounts() async throws {
+    func testDateUpdatePublishesThrottledCountOnPause() async throws {
         let work = BufferedWork()
         work.hold = true
         let h = try Harness(work: work, cold: true)
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         try seedDateUpdate(h, pages: 100)
+        h.engine.launch()
+        while work.pendingCount > 0 && h.engine.recordingDates.done == 0 { work.runNext() }
+        work.runNext()
+        let done = h.engine.recordingDates.done
+        XCTAssertLessThan(h.engine.displayedRecordingDates.done, done)
+        h.engine.pauseRecordingUpdate()
+        XCTAssertEqual(h.engine.displayedRecordingDates.done, done)
+        work.drain()
+        XCTAssertEqual(h.engine.displayedRecordingDates.done, done)
+    }
+
+    func testDateUpdateThrottlesDisplayButNotDiagnosticOrFinalCounts() async throws {
+        let work = BufferedWork()
+        work.hold = true
+        let h = try Harness(work: work, cold: true)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try seedDateUpdate(h, pages: 160)
         h.engine.launch()
         while work.pendingCount > 0 && h.engine.recordingDates.done == 0 { work.runNext() }
         let first = h.engine.displayedRecordingDates.done
@@ -823,7 +885,10 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         let current = h.engine.recordingDates.done
         XCTAssertGreaterThan(current, first)
         XCTAssertEqual(h.engine.displayedRecordingDates.done, first)
-        XCTAssertTrue(KeeperDiagnosticReport.build(engine: h.engine).contains("Recording dates: \(current)/100 pages"))
+        XCTAssertTrue(KeeperDiagnosticReport.build(engine: h.engine).contains("Recording dates: \(current)/160 pages"))
+        h.clock.date -= 60
+        work.runNext()
+        XCTAssertEqual(h.engine.displayedRecordingDates.done, h.engine.recordingDates.done)
         h.clock.date += 0.25
         work.runNext()
         XCTAssertEqual(h.engine.displayedRecordingDates.done, h.engine.recordingDates.done)
@@ -831,7 +896,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         work.drain()
         XCTAssertTrue(invalidated.isCancelled)
         XCTAssertTrue(h.engine.recordingDates.complete)
-        XCTAssertEqual(h.engine.displayedRecordingDates.done, 100)
+        XCTAssertEqual(h.engine.displayedRecordingDates.done, 160)
     }
 
     func testDateUpdateYieldsToFreeingSyncStopLockAndExpiryWhileReadersWait() async throws {
