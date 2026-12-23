@@ -157,6 +157,8 @@ struct KeeperPairingTrouble: Codable, Equatable {
     static let limit = 3
     static let spacing: TimeInterval = 5 * 60
     static let checkSpacing: TimeInterval = 6 * 3600
+    /// How soon to look again when that attempt is due but can't start, such as while Bluetooth is off.
+    static let blockedSpacing: TimeInterval = 60
 
     let recorder: UUID
     /// The latest one.
@@ -166,10 +168,10 @@ struct KeeperPairingTrouble: Codable, Equatable {
     private(set) var occurrences = 0
     private var countedAt: Date?
     private(set) var retries = Retries.usual
-    /// The last attempt to reach this recorder, whoever started it and however it ended.
+    /// The last attempt to reach this recorder, whoever started it.
     private var lastTry: Date
-    /// The owner was alerted that automatic sync changed. Nothing later alerts again until the Pendant answers.
-    var alerted = false
+    /// What the owner was alerted about. Each state alerts once until the Pendant answers.
+    private(set) var alerted: Set<Retries> = []
 
     init(_ problem: KeeperPairingProblem, recorder: UUID, at date: Date) {
         self.recorder = recorder
@@ -194,6 +196,9 @@ struct KeeperPairingTrouble: Codable, Equatable {
     }
 
     mutating func tried(at date: Date) { lastTry = date }
+
+    /// True once for each state that limits automatic work.
+    mutating func shouldAlert() -> Bool { limited && alerted.insert(retries).inserted }
 
     /// Automatic work no longer follows the normal schedule.
     var limited: Bool { retries != .usual }
@@ -253,8 +258,8 @@ struct KeeperPairingHelp: Equatable {
         + "Don’t delete Keeper."
     static let keepPaired = " Leave the Pendant in your iPhone’s Bluetooth list. It may not accept a new pairing."
 
-    /// One line on Today.
-    static func notice(_ outlook: Outlook) -> String {
+    /// One line on Today. `other` as in `init`.
+    static func notice(_ outlook: Outlook, other: Bool = false) -> String {
         let next: String
         switch outlook {
         case .usual: next = "Keeper will try again. "
@@ -262,41 +267,55 @@ struct KeeperPairingHelp: Equatable {
         case .stopped: next = "Keeper has stopped retrying. "
         case .ownerOnly: next = ""
         }
-        return "Bluetooth pairing problem. " + next + "Open Pendant › Sync for steps."
+        return "Bluetooth pairing problem\(other ? " with a different Pendant" : ""). " + next + "Open Pendant › Sync for steps."
     }
 
-    init(_ problem: KeeperPairingProblem, _ outlook: Outlook) {
-        let cause: String
+    /// `other` is a problem with a recorder that isn't the selected Pendant. Keeper keeps only the selected one's
+    /// name, so the owner can't be told which Bluetooth entry it is, and must not be sent to forget one.
+    init(_ problem: KeeperPairingProblem, _ outlook: Outlook, other: Bool = false) {
+        let reason: String
+        let subject = other ? "A different Pendant" : "Your Pendant"
+        let its = other ? "that Pendant" : "your Pendant"
         switch problem {
         case .removedByPendant:
-            title = "Your Pendant no longer has this iPhone’s pairing"
-            cause = "The iPhone needs to pair with it again."
+            title = "\(subject) no longer has this iPhone’s pairing"
+            reason = "The iPhone needs to pair with it again."
         case .encryptionTimedOut:
-            title = "Bluetooth couldn’t secure the connection"
-            cause = "Setting up encryption with your Pendant took too long."
+            title = "Bluetooth couldn’t secure the connection\(other ? " to a different Pendant" : "")"
+            reason = "Setting up encryption with \(its) took too long."
         case .tooManyDevices:
             title = "Too many Bluetooth devices are paired"
-            cause = "iOS reported this when Keeper tried to connect to your Pendant."
+            reason = "iOS reported this when Keeper tried to connect to \(its)."
         case .notAuthenticated:
-            title = "Your Pendant refused Keeper’s request"
-            cause = "It said the Bluetooth connection isn’t authenticated."
+            title = "\(subject) refused Keeper’s request"
+            reason = "It said the Bluetooth connection isn’t authenticated."
         case .keyTooShort:
-            title = "Your Pendant refused Keeper’s request"
-            cause = "It said the Bluetooth encryption key is too short."
+            title = "\(subject) refused Keeper’s request"
+            reason = "It said the Bluetooth encryption key is too short."
         case .notEncrypted:
-            title = "Your Pendant refused Keeper’s request"
-            cause = "It said the Bluetooth connection isn’t encrypted."
+            title = "\(subject) refused Keeper’s request"
+            reason = "It said the Bluetooth connection isn’t encrypted."
         }
+        let about = other ? "This is a Pendant you used earlier, not the one selected now. Keeper still has unfinished work with it. " : ""
+        let cause = about + reason
         switch outlook {
         case .usual: explanation = cause + " Keeper will keep trying. If this continues, try these steps."
         case .lessOften:
             explanation = cause + " Keeper is trying less often, about every 6 hours when iOS allows it. "
-                + "Normal syncing resumes once your Pendant answers."
+                + "Normal syncing resumes once \(its) answers."
         case .stopped:
-            explanation = cause + " Keeper has stopped retrying. Automatic sync resumes once your Pendant answers."
+            explanation = cause + " Keeper has stopped retrying. Automatic sync resumes once \(its) answers."
         case .ownerOnly: explanation = cause + " Keeper won’t sync again until you tap Sync now."
         }
-        if problem == .removedByPendant {
+        if other {
+            steps = ["Move that Pendant closer to this iPhone.",
+                     "Open iPhone Settings › Bluetooth. Turn Bluetooth off, then on.",
+                     "Restart this iPhone.",
+                     "Open Keeper near that Pendant and tap Sync now.",
+                     Self.report]
+            warning = "Don’t forget any Pendant in iPhone Settings if you can’t tell which one it is. "
+                + "Don’t factory-reset either Pendant. That may erase recordings that haven’t been copied yet. Don’t delete Keeper."
+        } else if problem == .removedByPendant {
             steps = ["Open iPhone Settings › Bluetooth. Tap the info button beside the Pendant, then Forget This Device.",
                      "Turn Bluetooth off, then on.",
                      "Open Keeper near the Pendant and tap Sync now. If a pairing request appears, accept it.",
