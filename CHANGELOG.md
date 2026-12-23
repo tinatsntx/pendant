@@ -2,6 +2,10 @@
 
 What changed in Pendant Keeper, newest first, by the day it reached `main`. Numbers are pull requests. To see which build you have, open **Pendant → Archive → About**; the commit there tells you what it includes.
 
+## 2026-12-23
+
+- Keeper no longer gets stuck on "Updating recordings" after an update. You can sync and free space on the Pendant straight away while recording dates finish updating, and the app shows how far along it is. ([#102](https://github.com/tinatsntx/pendant/pull/102))
+
 ## 2026-12-22
 
 - A longer transcription run pauses for a sync or a locked phone instead of showing as failed, and Keeper continues it later. ([#95](https://github.com/tinatsntx/pendant/pull/95))
