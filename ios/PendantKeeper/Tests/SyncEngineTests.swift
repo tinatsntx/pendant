@@ -13252,22 +13252,28 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
     @MainActor
     func testLostLinkOrStopWhileStartingWaitsNeverReconnects() async throws {
         for stop in [false, true] {
-            let p = try AgingPendant(pages: 200)
+            let work = BufferedWork()
+            let p = try AgingPendant(pages: 200, work: work)
             defer { p.close() }
             try p.save(1000...1199)
+            work.hold = true
             await p.startManual()
-            // The second call has started, with most of the backlog still to go.
-            await p.until { (try? p.stamped(1004)) == true }
+            // Run one archive job at a time, up to the second one that starts waits. Its result is not yet handled.
+            await p.until {
+                if work.pendingCount > 0 { work.runNext() }
+                return (try? p.stamped(1004)) == true
+            }
             XCTAssertEqual(p.h.engine.phase, .freeing)
-            XCTAssertFalse(try p.stamped(1135))
+            XCTAssertFalse(try p.stamped(1008))
             let lookups = p.h.radio.lookups.count
             if stop { p.h.engine.cancel() } else { p.h.radio.send(.disconnected(nil, detail: nil)) }
+            work.drain()
             await p.until { p.h.engine.phase == .idle }
             for _ in 0..<100 { await Task.yield() }
             XCTAssertEqual(p.h.engine.phase, .idle)
             XCTAssertEqual(p.h.radio.lookups.count, lookups, "stop \(stop)")
             XCTAssertEqual(p.diagnosed("Backlog free auto-reconnecting"), 0)
-            XCTAssertFalse(try p.stamped(1135))
+            XCTAssertFalse(try p.stamped(1008))
             XCTAssertTrue(p.acks.isEmpty)
             let notice = p.h.engine.storageFreeingNotice ?? ""
             XCTAssertTrue(stop ? notice == "Stopped." : notice.contains("Waiting until copies are a day old"), notice)
