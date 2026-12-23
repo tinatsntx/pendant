@@ -1624,8 +1624,11 @@ extension Archive {
 
     /// The recorded age, only if it belongs to these exact file incarnations and bytes.
     private func savedAge(_ entry: LedgerEntry, copies: PhoneCopies) throws -> PhoneAge? {
-        // A record is a few hundred bytes. A longer file is cut off, so it fails to decode.
-        guard let bytes = try LocalFiles.readRegular(ageStamp(entry), upTo: 4_096) else { return nil }
+        let stamp = ageStamp(entry)
+        // Anything but a regular file refuses the page, and stays as it is.
+        if let type = try LocalFiles.entryType(stamp), type != S_IFREG { throw StorageFreeingError.unsafePage(entry.index) }
+        // A record is a few hundred bytes. A longer file is no record.
+        guard let bytes = try LocalFiles.readRegular(stamp, upTo: 4_097), bytes.count <= 4_096 else { return nil }
         let age = try JSONDecoder().decode(PhoneAge.self, from: bytes)
         return age.primary == copies.primary && age.backup == copies.backup && age.hash == entry.sha256 ? age : nil
     }
@@ -1646,6 +1649,8 @@ extension Archive {
 
     private func saveAge(_ age: PhoneAge, _ entry: LedgerEntry) throws {
         let stamp = ageStamp(entry)
+        // Replace only a regular file. Beside anything else, recovery would refuse an interrupted write's temporary file.
+        if let type = try LocalFiles.entryType(stamp), type != S_IFREG { throw CoreError.unsafePath }
         try LocalFiles.directory(stamp.deletingLastPathComponent())
         try DurableReplacement.write(JSONEncoder().encode(age), to: stamp, protection: .completeFileProtection)
     }
@@ -1942,7 +1947,6 @@ extension Archive {
                 let decoded = (try? savedAge(entry, copies: copies))?.isDecoded ?? false
                 started += 1
                 do {
-                    try clearBlockedStamp(entry)
                     try startAge(entry, copies: copies, bytes: bytes, decoded: decoded,
                                  date: phoneClock.date, uptime: phoneClock.uptime)
                 } catch where !Self.isAccessError(error as NSError) && error as? CoreError != .conflict {
@@ -1975,7 +1979,7 @@ extension Archive {
         for index in from..<end {
             guard let entry = plan.entries[index], entry.scope == status.scope else { continue }
             let stamp = ageStamp(entry)
-            try LocalFiles.checkPath(stamp.deletingLastPathComponent())
+            guard try LocalFiles.entryType(stamp) == S_IFREG else { continue }
             guard unlink(stamp.path) == 0 || errno == ENOENT else { throw LocalFiles.posixError() }
         }
         return end
@@ -2012,14 +2016,6 @@ extension Archive {
                   age.verified <= phoneClock.date() else { return nil }
             return age
         } catch where !Self.isAccessError(error as NSError) { return nil }
-    }
-
-    /// A new record replaces a damaged file, link or pipe, but not a directory. Removes one only if it is empty.
-    private func clearBlockedStamp(_ entry: LedgerEntry) throws {
-        let stamp = ageStamp(entry)
-        try LocalFiles.checkPath(stamp.deletingLastPathComponent())
-        guard try LocalFiles.exists(stamp), try fileType(stamp) == .typeDirectory else { return }
-        guard rmdir(stamp.path) == 0 else { throw LocalFiles.posixError() }
     }
 
     /// Re-reads the ledger record and the bytes. A capture-time flag, a lookup file or a cloud receipt alone

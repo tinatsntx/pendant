@@ -2450,9 +2450,12 @@ final class SyncEngine {
                 var unchecked: UInt32? = initialStored.lowerBound
                 while let start = unchecked, ages.hold == nil {
                     let slice = start...(start + min(archivedUpTo - start, 63))
-                    let next = try await self.reservedWork(link) {
-                        try KeeperFreeing.checkBacklogAges(archive: library.archive, plan: plan, in: slice)
-                    }
+                    let next: KeeperBacklogAges
+                    do {
+                        next = try await self.reservedWork(link) {
+                            try KeeperFreeing.checkBacklogAges(archive: library.archive, plan: plan, in: slice)
+                        }
+                    } catch where Task.isCancelled { throw CancellationError() }
                     ages = KeeperBacklogAges(readyThrough: next.readyThrough ?? ages.readyThrough, hold: next.hold)
                     unchecked = slice.upperBound < archivedUpTo ? slice.upperBound + 1 : nil
                 }
@@ -2609,7 +2612,7 @@ final class SyncEngine {
                 if haltNotice == nil, let hold = ages.hold {
                     let freed = noticeText
                     noticeText = "\(freed) \(Self.backlogHoldNotice(hold))"
-                    self.storageFreeingNotice = noticeText
+                    if self.reserved === link { self.storageFreeingNotice = noticeText }
                     self.recordBluetoothDiagnostic(detail: "Backlog free held after \(eligibleUpTo): \(Self.backlogHoldDetail(hold))")
                     if let problem = try await self.startBacklogWaits(plan, hold: hold, through: archivedUpTo,
                                                                       target: target, library: library, on: link) {

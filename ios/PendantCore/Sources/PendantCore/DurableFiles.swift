@@ -115,15 +115,21 @@ final class LocalFiles: DurableFiles {
         return try Data(contentsOf: url)
     }
 
-    /// Nil unless a regular file is there. Nothing else is opened, because reading a pipe could block for good.
-    static func readRegular(_ url: URL, upTo limit: Int) throws -> Data? {
+    /// The type of the entry itself, never of a link's target, or nil if nothing is there. Throws for a link on the way.
+    static func entryType(_ url: URL) throws -> mode_t? {
+        try checkPath(url.deletingLastPathComponent())
         var info = stat()
         guard lstat(url.path, &info) == 0 else {
             if errno == ENOENT { return nil }
             throw posixError()
         }
-        guard info.st_mode & S_IFMT == S_IFREG else { return nil }
-        try checkPath(url)
+        return info.st_mode & S_IFMT
+    }
+
+    /// Nil if nothing is there. Only a regular file is opened, because reading a pipe could block for good.
+    static func readRegular(_ url: URL, upTo limit: Int) throws -> Data? {
+        guard let type = try entryType(url) else { return nil }
+        guard type == S_IFREG else { throw CoreError.unsafePath }
         let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw posixError() }
         return try FileHandle(fileDescriptor: fd, closeOnDealloc: true).read(upToCount: limit) ?? Data()

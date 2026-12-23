@@ -13440,6 +13440,52 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testStopWinsOverAQueuedAgeCheckThatThenFails() async throws {
+        let work = BufferedWork()
+        let p = try AgingPendant(pages: 200, work: work)
+        defer { p.close() }
+        try p.save(1000...1199)
+        work.hold = true
+        await p.startManual()
+        // The plan, then the read-only age check.
+        await p.until { work.pendingCount == 1 }
+        work.runNext()
+        await p.until { work.pendingCount == 1 }
+        p.h.engine.cancel()
+        // The archive changes before the queued check runs, so it throws an error of its own.
+        _ = try XCTUnwrap(p.h.engine.library).ingest(p.page(1200), device: device)
+        work.drain()
+        await p.settle()
+        XCTAssertFalse(try p.stamped(1000))
+        XCTAssertEqual(p.h.engine.storageFreeingNotice, "Stopped.")
+    }
+
+    @MainActor
+    func testSessionThatEndsWhilePruningKeepsItsNotice() async throws {
+        let work = BufferedWork()
+        let p = try AgingPendant(work: work)
+        defer { p.close() }
+        try p.save(1000...1031)
+        try p.h.ageCopies(1000...1031)
+        try p.save(1032...1099)
+        await p.startManual()
+        await p.until { p.acks == [1031] }
+        work.hold = true
+        let asked = p.h.radio.commands.count
+        p.h.radio.send(.storageFreeWritten)
+        await p.answer(after: asked)
+        await p.until { work.pendingCount == 1 }
+        p.h.radio.send(.invalidPayload(Data([1]), "synthetic fragment"))
+        let notice = try XCTUnwrap(p.h.engine.storageFreeingNotice)
+        XCTAssertTrue(notice.hasPrefix("Freed 32 archived pages"), notice)
+        work.drain()
+        await p.settle()
+        for _ in 0..<100 { await Task.yield() }
+        XCTAssertEqual(p.h.engine.storageFreeingNotice, notice)
+        XCTAssertFalse(try p.stamped(1032), "no wait starts after the session ended")
+    }
+
+    @MainActor
     func testAutoFreeWaitsADaySaysWhyAndDoesNotKeepTrying() async throws {
         let p = try AgingPendant()
         defer { p.close() }
