@@ -186,6 +186,23 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertTrue(published.isEmpty, "no clock writes on the second launch")
     }
 
+    func testFailedBackfillPublicationRemovesOnlyItsOwnPendingFile() throws {
+        let f = try Fixture(self)
+        defer { f.archive.close() }
+        let receipt = try RecordingTime.hold(in: f.root, scope: f.scope, index: 1)
+        let directory = receipt.deletingLastPathComponent()
+        let other = directory.appending(path: ".pending-" + UUID().uuidString)
+        try Data([7]).write(to: other)
+        let original = try Data(contentsOf: receipt)
+        let before = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertThrowsError(try LocalFiles().publishBackfill(Data([1]), to: receipt, replacingTorn: false)) {
+            XCTAssertEqual(($0 as NSError).code, CocoaError.fileWriteFileExists.rawValue)
+        }
+        XCTAssertEqual(try Data(contentsOf: receipt), original)
+        XCTAssertEqual(try Data(contentsOf: other), Data([7]))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(), before.sorted())
+    }
+
     func testDateSlicesYieldAndResumeWithoutReadingFinishedPagesOrReplacingLiveDecisions() throws {
         final class Reads: DurableFiles {
             let base = LocalFiles()
@@ -215,7 +232,7 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertEqual(f.archive.state, .ready)
         XCTAssertTrue(reads.pages.isEmpty)
         XCTAssertFalse(try RecordingTime.backfillComplete(in: f.root))
-        guard !f.archive.recordingTimeProgress.complete else { return }
+        XCTAssertFalse(f.archive.recordingTimeProgress.complete)
         f.archive.setOffloadStore(f.drive)
         f.drive.uploaded = true
         XCTAssertEqual(try f.run(), .kept)
