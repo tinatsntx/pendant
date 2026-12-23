@@ -287,14 +287,22 @@ final class SyncEngine {
     private var waitForUnlock = false
     private(set) var archiveOpening = false { didSet { notifyKeepScreenAwakeIfNeeded() } }
     private var openingGeneration = 0
-    private(set) var recordingDates = (done: 0, total: 0, complete: false)
+    // Keep every slice for diagnostics. Only the progress screen needs the counts.
+    @ObservationIgnored private(set) var recordingDates = (done: 0, total: 0, complete: false)
+    private(set) var recordingDatesComplete = false
+    private(set) var displayedRecordingDates = (done: 0, total: 0)
+    private var lastDatePublish: Date?
     private(set) var recordingUpdateError: String?
     private(set) var lastRecordingUpdateError: String?
     private var dateSlice: Foundation.Progress?
     private var datesSuspended = false
 
+    var showsRecordingUpdate: Bool {
+        !recordingDatesComplete && library != nil && (archiveReady || !protectedDataAvailable)
+    }
+
     var recordingUpdatePause: String? {
-        if recordingDates.complete { return nil }
+        if recordingDatesComplete { return nil }
         if !protectedDataAvailable { return "Unlock this iPhone to continue." }
         if datesSuspended { return "Waiting for Keeper to return to the foreground." }
         if !archiveReady || archiveOpening { return "Waiting for the archive to open." }
@@ -805,6 +813,8 @@ final class SyncEngine {
     }
 
     func pauseRecordingUpdate() {
+        // Either background task can deliver its expiration after the scene became active again.
+        guard !foreground else { return }
         datesSuspended = true
         dateSlice?.cancel()
         if !recordingDates.complete && !archiveOpening { finishReaders(.failure(KeeperArchiveError.notIndexed)) }
@@ -813,6 +823,19 @@ final class SyncEngine {
     func retryRecordingUpdate() {
         recordingUpdateError = nil
         continueRecordingUpdate()
+    }
+
+    private func updateRecordingDates(_ progress: (done: Int, total: Int, complete: Bool), failed: Bool = false) {
+        recordingDates = progress
+        if recordingDatesComplete != progress.complete { recordingDatesComplete = progress.complete }
+        let counts = (done: progress.done, total: progress.total)
+        guard displayedRecordingDates != counts else { return }
+        let time = now()
+        let due = lastDatePublish.map { time.timeIntervalSince($0) >= 0.25 } ?? true
+        if due || failed || progress.complete || progress.done == progress.total || progress.done == 0 {
+            displayedRecordingDates = counts
+            lastDatePublish = time
+        }
     }
 
     // Enqueue at most one slice. The main actor and the serial queue both
@@ -834,7 +857,7 @@ final class SyncEngine {
             guard let self else { return }
             self.dateSlice = nil
             guard case let .success((progress, failure)) = result else { return }
-            self.recordingDates = progress
+            self.updateRecordingDates(progress, failed: failure != nil)
             if let failure, !slice.isCancelled {
                 self.lastRecordingUpdateError = failure
                 self.recordingUpdateError = failure
@@ -1444,7 +1467,7 @@ final class SyncEngine {
             }
             if case .success(let readiness) = result, available == self.protectedDataAvailable {
                 self.lastFaultDetail = readiness.lastFault
-                self.recordingDates = readiness.dates
+                self.updateRecordingDates(readiness.dates)
                 self.updateArchiveReadiness(state: readiness.state, indexed: readiness.indexed)
             }
             if available && self.recordingDates.complete { library.notifyConsumers() }
@@ -1524,7 +1547,7 @@ final class SyncEngine {
                 if hadFreeing, self.storageLockOutstanding { _ = self.applyPendingStorageLock() }
                 self.freeingAvailable = self.freeing != nil
                 self.updateArchiveReadiness(state: readiness.state, indexed: readiness.indexed)
-                self.recordingDates = readiness.dates
+                self.updateRecordingDates(readiness.dates)
                 if self.recordingDates.complete {
                     library.notifyConsumers()
                     self.onArchiveNeedsScheduling?(library)
@@ -1558,7 +1581,7 @@ final class SyncEngine {
         work.submit({ (library.summary(), library.state, library.indexed, library.archive.lastFaultDetail,
                        library.archive.recordingTimeProgress) }) { [weak self] result in
             guard let self, case let .success((summary, state, indexed, lastFault, dates)) = result else { return }
-            self.recordingDates = dates
+            self.updateRecordingDates(dates)
             defer {
                 if self.archiveReady { self.continueRecordingUpdate() }
                 else if !self.archiveOpening { self.finishReaders(.failure(KeeperArchiveError.notIndexed)) }
@@ -1795,7 +1818,7 @@ final class SyncEngine {
     }
 
     private var canMaintainStorage: Bool {
-        recordingDates.complete && phase == .idle && protectedDataAvailable && journalProblem == nil && !recoveryNeeded &&
+        recordingDatesComplete && phase == .idle && protectedDataAvailable && journalProblem == nil && !recoveryNeeded &&
             journal.active == nil && !exporting && !storagePending && reserved == nil && activeFreeingJobs == 0
     }
 

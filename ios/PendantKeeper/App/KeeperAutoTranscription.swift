@@ -16,7 +16,7 @@ final class RecentSpeechObserver {
     static func access(engine: SyncEngine, available: Bool) -> Work.Access {
         // Track the engine's observable lock even when UIKit's synchronous
         // protected-data check (included in available) is false.
-        guard engine.protectedDataAvailable, available, engine.archiveReady, engine.recordingDates.complete,
+        guard engine.protectedDataAvailable, available, engine.archiveReady, engine.recordingDatesComplete,
               !engine.archiveOpening, !engine.exporting, !engine.diskFull, !engine.ioFaulted,
               engine.journalProblem == nil else { return .blocked }
         // A live batch sets recoveryNeeded until STOP is verified. It must

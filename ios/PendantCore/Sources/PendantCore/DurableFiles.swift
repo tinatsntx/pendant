@@ -168,7 +168,11 @@ final class LocalFiles: DurableFiles {
         }
         try Self.checkPath(temporary)
         let handle = try create(temporary)
-        defer { try? handle.close() }
+        var published = false
+        defer {
+            try? handle.close()
+            if !published { _ = unlink(temporary.path) }
+        }
         try handle.write(contentsOf: bytes)
         while fsync(handle.fileDescriptor) != 0 {
             if errno != EINTR { throw Self.posixError() }
@@ -180,6 +184,7 @@ final class LocalFiles: DurableFiles {
         } else {
             try FileManager.default.moveItem(at: temporary, to: url)
         }
+        published = true
     }
 
     // Called after the writer has synced every scope directory, including

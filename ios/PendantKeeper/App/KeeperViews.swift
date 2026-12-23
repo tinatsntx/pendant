@@ -413,10 +413,15 @@ struct ArchiveTab: View {
                         Text("Under 10s").tag(10.0)
                     }
                     .onChange(of: minTranscriptionSeconds) { _, _ in
+                        // Completion schedules a scan with the latest setting.
+                        guard engine.recordingDatesComplete else { return }
                         if let library = engine.library { automation.schedule(in: library) }
                         automation.retryRecent()
                     }
-                    if let problem = automation.problem ?? engine.libraryProblem {
+                    if engine.showsRecordingUpdate && engine.protectedDataAvailable {
+                        Text("Recordings are still updating. This setting will apply when the update finishes.")
+                            .font(.footnote)
+                    } else if let problem = automation.problem ?? engine.libraryProblem {
                         Text(problem).font(.footnote)
                         Button("Retry") {
                             if engine.ioFaulted { engine.retryAfterIOFault() }

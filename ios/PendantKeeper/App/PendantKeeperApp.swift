@@ -30,7 +30,7 @@ private struct KeeperRootView: View {
     @State private var aiState = KeeperAIState.shared
 
     private var libraryWorkActive: Bool {
-        engine.archiveOpening || (!engine.recordingDates.complete && engine.recordingUpdatePause == nil)
+        engine.archiveOpening || (!engine.recordingDatesComplete && engine.recordingUpdatePause == nil)
             || automation.media?.recordingLibrary.isLoading == true
     }
 
@@ -123,8 +123,8 @@ private struct KeeperRootView: View {
         // receipt migration. Library tabs must never render a partial date scan.
         if tab != .pendant && engine.archiveOpening && !engine.archiveReady {
             ProgressView("Updating recordings")
-        } else if tab != .pendant && !engine.recordingDates.complete && engine.library != nil {
-            let dates = engine.recordingDates
+        } else if tab != .pendant && engine.showsRecordingUpdate {
+            let dates = engine.displayedRecordingDates
             VStack(spacing: 14) {
                 Text("Updating recordings").font(.headline)
                 ProgressView(value: Double(dates.done), total: Double(max(1, dates.total)))
@@ -139,6 +139,8 @@ private struct KeeperRootView: View {
             }
             .multilineTextAlignment(.center)
             .padding()
+        } else if tab != .pendant && !engine.recordingDatesComplete && engine.library != nil {
+            KeeperLibraryUnavailable()
         } else {
             switch tab {
             case .today: KeeperLibraryTab(section: .today)
