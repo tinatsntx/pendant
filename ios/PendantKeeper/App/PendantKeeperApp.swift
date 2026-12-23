@@ -30,7 +30,8 @@ private struct KeeperRootView: View {
     @State private var aiState = KeeperAIState.shared
 
     private var libraryWorkActive: Bool {
-        engine.archiveOpening || automation.media?.recordingLibrary.isLoading == true
+        engine.archiveOpening || (!engine.recordingDates.complete && engine.recordingUpdatePause == nil)
+            || automation.media?.recordingLibrary.isLoading == true
     }
 
     private var keepScreenAwake: Bool {
@@ -122,6 +123,22 @@ private struct KeeperRootView: View {
         // receipt migration. Library tabs must never render a partial date scan.
         if tab != .pendant && engine.archiveOpening && !engine.archiveReady {
             ProgressView("Updating recordings")
+        } else if tab != .pendant && !engine.recordingDates.complete && engine.library != nil {
+            let dates = engine.recordingDates
+            VStack(spacing: 14) {
+                Text("Updating recordings").font(.headline)
+                ProgressView(value: Double(dates.done), total: Double(max(1, dates.total)))
+                Text("\(dates.done.formatted()) of \(dates.total.formatted()) pages").monospacedDigit()
+                if let pause = engine.recordingUpdatePause { Text(pause) }
+                if engine.recordingUpdateError != nil {
+                    Button("Retry date update") { engine.retryRecordingUpdate() }
+                }
+                if engine.archiveReady {
+                    Text("You can still sync and free space in the Pendant tab.").foregroundStyle(.secondary)
+                }
+            }
+            .multilineTextAlignment(.center)
+            .padding()
         } else {
             switch tab {
             case .today: KeeperLibraryTab(section: .today)
@@ -188,6 +205,7 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         // A Shortcut can run while Keeper is still opening its archive after a cold launch.
         KeeperMedia.waitForArchiveUpdate = { [engine] in try await engine.waitForRecordingUpdate() }
         KeeperMedia.opener = { [automation, engine] in try await automation.openMedia(engine: engine) }
+        if application.applicationState == .background { engine.pauseRecordingUpdate() }
         if options?[.bluetoothCentrals] != nil { radio.openForRestoration() }
         engine.launch()
         NotificationCenter.default.addObserver(self, selector: #selector(handleDidBecomeActive),
@@ -224,8 +242,7 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         applyIdleTimer(resetTimer: started)
         if active {
             guard UIApplication.shared.applicationState != .background else { return }
-            // Expiration releases the assertion. Work resumes with the process if iOS suspends it.
-            libraryBackground.begin(expiration: {})
+            libraryBackground.begin { [weak self] in self?.engine.pauseRecordingUpdate() }
         } else {
             libraryBackground.end()
         }

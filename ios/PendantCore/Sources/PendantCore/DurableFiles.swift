@@ -182,10 +182,9 @@ final class LocalFiles: DurableFiles {
         }
     }
 
-    static func finishBackfill(scopes: Set<URL>, lastReceipt: URL) throws {
-        // Include scopes published during an interrupted run. Even if every
-        // receipt exists, its rename may still need the directory sync.
-        for directory in scopes { try syncDirectory(directory) }
+    // Called after the writer has synced every scope directory, including
+    // those published on a previous launch.
+    static func finishBackfill(lastReceipt: URL) throws {
         let handle = try FileHandle(forUpdating: lastReceipt)
         defer { try? handle.close() }
         try sync(handle)

@@ -98,7 +98,7 @@ extension Archive {
                  journalAllowsRemoval: () throws -> Bool,
                  checkpoint: (OffloadStep) throws -> Void) throws -> OffloadDisposition {
         try lock.withLock {
-            guard state == .ready, let store = offloadStore, store.available, entry.verified,
+            guard state == .ready, recordingTimeProgress.complete, let store = offloadStore, store.available, entry.verified,
                   try committedEntry(scope: entry.scope, index: entry.index) == entry else { return .kept }
             let raw = try rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index)
             let eviction = receiptURL(entry).appendingPathExtension("eviction")

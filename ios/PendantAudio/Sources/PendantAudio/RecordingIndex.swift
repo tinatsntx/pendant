@@ -60,6 +60,7 @@ public struct RecordingIndex: Sendable {
     }
 
     private func refresh(reporting: ((IndexProgress) -> Void)?, progress: ((Int) -> Void)?) throws -> Snapshot {
+        guard try RecordingTime.backfillComplete(in: source.root) else { throw CoreError.storageFailure }
         reporting?(.readingLedger(entries: 0))
         let directory = try workingDirectory()
         let cacheDirectory = directory.appending(path: "page-index", directoryHint: .isDirectory)

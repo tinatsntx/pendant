@@ -50,10 +50,15 @@ final class RecordingIndexTests: XCTestCase {
             try files.setAttributes([.modificationDate: start.addingTimeInterval(-48 * 3600)],
                                     ofItemAtPath: scope.appending(path: "\(page).json").path)
         }
-        for _ in 0..<2 {
+        for launch in 0..<2 {
             let archive = try Archive(root: root, backupRoot: nil)
             defer { archive.close() }
             let index = try RecordingIndex(archive: archive, derivedRoot: rig.derivedRoot)
+            if launch == 0 {
+                XCTAssertThrowsError(try index.refresh())
+                XCTAssertFalse(files.fileExists(atPath: rig.derivedRoot.path))
+                while !archive.recordingTimeProgress.complete { try archive.updateRecordingTimes() }
+            }
             let snapshot = try index.refresh()
             XCTAssertEqual(snapshot.recordings.compactMap(\.calendarStart), [start])
             XCTAssertEqual(snapshot.recordings.filter { !$0.hasTrustedDate }.map(\.firstIndex), [2])

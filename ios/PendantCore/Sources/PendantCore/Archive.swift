@@ -149,7 +149,7 @@ public final class Archive {
                 try recoverRawRoutes(using: recovered)
                 try files.writeOnce(Self.rawLayoutVersion, to: rawLayoutMarker)
             }
-            try backfillRecordingTimes(using: recovered)
+            prepareRecordingTimes(using: recovered)
             ledger = recovered
             try prepareReserve()
             currentState = .ready
@@ -384,7 +384,7 @@ public final class Archive {
         try recoverPendingFiles()
         let recovered = try Ledger(root: root, files: files, local: local, verifyAllLookups: true)
         try recoverRawRoutes(using: recovered, verifySecondCopies: true)
-        try backfillRecordingTimes(using: recovered)
+        prepareRecordingTimes(using: recovered)
         try prepareReserve()
         try files.writeOnce(Self.rawLayoutVersion, to: rawLayoutMarker)
         try preserveFaultMarker()
@@ -392,43 +392,107 @@ public final class Archive {
         currentState = .ready
     }
 
-    /// Runs under the exclusive archive writer on Keeper's serial archive queue.
-    /// A pre-migration backup restored with newer lookup mtimes can admit a fast
-    /// recorder clock. After this pass, restored mtimes never change a decision.
-    private func backfillRecordingTimes(using recovered: Ledger) throws {
-        guard try !RecordingTime.backfillComplete(in: root) else { return }
-        var scopes = Set<URL>()
-        var lastReceipt: URL?
-        try recovered.forEachEntry { entry in
-            // Class B can still create a veto while locked, but cannot read
-            // the closed page needed to make that decision. Resume on unlock.
-            if protection == .completeUnlessOpen && (!dataAvailable || !isProtectedDataAvailable) {
-                throw POSIXError(.EPERM)
+    // The cursor belongs to this recovered ledger only. After relaunch the durable
+    // receipts themselves are the checkpoints, independent of segment order.
+    private var dateCursor = 0
+    private var dateScopes = Set<URL>()
+    private var directoriesToSync: [URL] = []
+    private var lastDateReceipt: URL?
+    private var datesComplete = false
+
+    private func prepareRecordingTimes(using recovered: Ledger) {
+        dateCursor = 0
+        dateScopes.removeAll()
+        directoriesToSync.removeAll()
+        lastDateReceipt = nil
+        datesComplete = false
+        do {
+            if try !RecordingTime.backfillComplete(in: root) {
+                // An empty archive has no legacy pages. Seal it before live capture
+                // so a subsequently lost live receipt can never be reconstructed.
+                guard recovered.entryCount == 0 else { return }
+                try local.writeOnce(RecordingTime.backfillVersion, to: RecordingTime.backfillMarker(in: root))
             }
-            let receipt = try RecordingTime.hold(in: root, scope: entry.scope, index: entry.index)
-            let directory = receipt.deletingLastPathComponent()
-            if scopes.insert(directory).inserted {
-                try LocalFiles.checkPath(directory)
-                try LocalFiles.directory(directory)
-            }
-            lastReceipt = receipt
-            if try LocalFiles.exists(receipt) {
-                guard try fileType(receipt) == .typeRegular else { throw CoreError.unsafePath }
-                let bytes = try local.read(receipt)
-                guard bytes != Data([1]), RecordingTime.date(fromReceipt: bytes) == nil else { return }
-                // Never infer a positive decision from a torn receipt on resume.
-                try local.publishBackfill(Data([1]), to: receipt, replacingTorn: true)
+            datesComplete = true
+        } catch {
+            // Surface marker errors on the first slice, never as an archive fault.
+        }
+    }
+
+    public var recordingTimeProgress: (done: Int, total: Int, complete: Bool) {
+        lock.withLock {
+            let total = ledger?.entryCount ?? 0
+            return (datesComplete ? total : dateCursor, total, datesComplete)
+        }
+    }
+
+    /// Run one bounded slice on the serial archive queue. A single page or
+    /// durability barrier can exceed the time budget. Never fault capture here.
+    public func updateRecordingTimes(shouldYield: () -> Bool = { false }) throws {
+        #if canImport(Darwin)
+        try autoreleasepool { try updateDateSlice(shouldYield: shouldYield) }
+        #else
+        try updateDateSlice(shouldYield: shouldYield)
+        #endif
+    }
+
+    private func updateDateSlice(shouldYield: () -> Bool) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, currentState == .ready, let ledger else { throw CoreError.storageFailure }
+        guard !datesComplete else { return }
+        let deadline = ContinuousClock.now + .milliseconds(40)
+        if dateCursor == 0, try RecordingTime.backfillComplete(in: root) {
+            datesComplete = true
+            return
+        }
+        for step in 0..<32 {
+            guard !shouldYield(), step == 0 || ContinuousClock.now < deadline else { return }
+            guard dataAvailable, isProtectedDataAvailable else { throw POSIXError(.EPERM) }
+            if dateCursor < ledger.entryCount {
+                try updateDate(ledger.entry(at: dateCursor), ledger: ledger)
+                dateCursor += 1
+            } else if let scope = directoriesToSync.last {
+                // Include directories of receipts found on resume. Bound this
+                // stage too, even for archives with thousands of sessions.
+                try LocalFiles.checkPath(scope)
+                try LocalFiles.syncDirectory(scope)
+                directoriesToSync.removeLast()
+                dateScopes.remove(scope)
+            } else {
+                if let lastDateReceipt {
+                    try LocalFiles.checkPath(lastDateReceipt)
+                    try LocalFiles.finishBackfill(lastReceipt: lastDateReceipt)
+                }
+                try local.writeOnce(RecordingTime.backfillVersion, to: RecordingTime.backfillMarker(in: root))
+                datesComplete = true
                 return
             }
-            let decision = try recovered.legacyReceiptTime(entry).map { received in
-                RecordingTime.receipt(try legacyPageTimestamp(entry), receivedAt: received)
-            } ?? Data([1])
-            try local.publishBackfill(decision, to: receipt, replacingTorn: false)
         }
-        if let lastReceipt {
-            try LocalFiles.finishBackfill(scopes: scopes, lastReceipt: lastReceipt)
+    }
+
+    private func updateDate(_ entry: LedgerEntry, ledger: Ledger) throws {
+        let receipt = try RecordingTime.hold(in: root, scope: entry.scope, index: entry.index)
+        let directory = receipt.deletingLastPathComponent()
+        if !dateScopes.contains(directory) {
+            try LocalFiles.checkPath(directory)
+            try LocalFiles.directory(directory)
+            dateScopes.insert(directory)
+            directoriesToSync.append(directory)
         }
-        try local.writeOnce(RecordingTime.backfillVersion, to: RecordingTime.backfillMarker(in: root))
+        lastDateReceipt = receipt
+        if try LocalFiles.exists(receipt) {
+            guard try fileType(receipt) == .typeRegular else { throw CoreError.unsafePath }
+            let bytes = try local.read(receipt)
+            guard bytes != Data([1]), RecordingTime.date(fromReceipt: bytes) == nil else { return }
+            // Never infer a positive decision from a torn receipt on resume.
+            try local.publishBackfill(Data([1]), to: receipt, replacingTorn: true)
+            return
+        }
+        let decision = try ledger.legacyReceiptTime(entry).map { received in
+            RecordingTime.receipt(try legacyPageTimestamp(entry), receivedAt: received)
+        } ?? Data([1])
+        try local.publishBackfill(decision, to: receipt, replacingTorn: false)
     }
 
     /// Only page evidence is optional. Unsafe paths, ledger recovery and

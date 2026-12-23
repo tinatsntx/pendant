@@ -20,6 +20,12 @@ private final class FakeDrive: ArchiveCloudStore, @unchecked Sendable {
     func evictCachedPage(for entry: LedgerEntry) { downloaded = false }
 }
 
+private extension Archive {
+    func finishDates() throws {
+        while !recordingTimeProgress.complete { try updateRecordingTimes() }
+    }
+}
+
 final class ArchiveOffloadTests: XCTestCase {
     private struct Fixture {
         let root: URL
@@ -48,6 +54,7 @@ final class ArchiveOffloadTests: XCTestCase {
             archive.close()
             archive = try Archive(root: root, backupRoot: backup, decodeVerified: { _, _ in true })
             archive.setOffloadStore(drive)
+            try archive.finishDates()
         }
     }
 
@@ -161,6 +168,8 @@ final class ArchiveOffloadTests: XCTestCase {
         })
         f.archive = try Archive(root: f.root, backupRoot: nil, local: local)
         XCTAssertEqual(f.archive.state, .ready)
+        XCTAssertTrue(published.isEmpty)
+        try f.archive.finishDates()
         XCTAssertEqual(published.last, marker)
         XCTAssertEqual(Set(published.dropLast()), [decisions[0], decisions[3]])
         XCTAssertFalse(files.fileExists(atPath: pending.path))
@@ -175,6 +184,64 @@ final class ArchiveOffloadTests: XCTestCase {
         f.archive = try Archive(root: f.root, backupRoot: nil, local: local)
         XCTAssertEqual(f.archive.state, .ready)
         XCTAssertTrue(published.isEmpty, "no clock writes on the second launch")
+    }
+
+    func testDateSlicesYieldAndResumeWithoutReadingFinishedPagesOrReplacingLiveDecisions() throws {
+        final class Reads: DurableFiles {
+            let base = LocalFiles()
+            var pages: [String] = []
+            func read(_ url: URL) throws -> Data {
+                if url.pathExtension == "page" { pages.append(url.lastPathComponent) }
+                return try base.read(url)
+            }
+            func writeOnce(_ bytes: Data, to url: URL) throws { try base.writeOnce(bytes, to: url) }
+            func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws {
+                try base.append(bytes, through: handle, at: url)
+            }
+        }
+        var f = try Fixture(self)
+        for i: UInt32 in 2...70 {
+            try f.archive.capture(storageBuffer: synthetic(i), scope: f.scope, index: i, day: "2025-06-15")
+        }
+        f.archive.close()
+        let receipt = { [root = f.root, scope = f.scope] (i: UInt32) in
+            try RecordingTime.hold(in: root, scope: scope, index: i)
+        }
+        // Build 369 stopped halfway through publication, before its directory barriers.
+        try FileManager.default.removeItem(at: RecordingTime.backfillMarker(in: f.root))
+        for i: UInt32 in 36...70 { try FileManager.default.removeItem(at: receipt(i)) }
+        let reads = Reads()
+        f.archive = try Archive(root: f.root, backupRoot: nil, files: reads)
+        XCTAssertEqual(f.archive.state, .ready)
+        XCTAssertTrue(reads.pages.isEmpty)
+        XCTAssertFalse(try RecordingTime.backfillComplete(in: f.root))
+        guard !f.archive.recordingTimeProgress.complete else { return }
+        f.archive.setOffloadStore(f.drive)
+        f.drive.uploaded = true
+        XCTAssertEqual(try f.run(), .kept)
+        XCTAssertNil(f.drive.bytes)
+        try f.archive.updateRecordingTimes()
+        XCTAssertTrue((1...32).contains(f.archive.recordingTimeProgress.done))
+        while reads.pages.count < 3 {
+            try f.archive.updateRecordingTimes { reads.pages.count == 3 }
+        }
+        XCTAssertEqual(reads.pages.count, 3)
+        XCTAssertFalse(try RecordingTime.backfillComplete(in: f.root))
+        // A new page would look trustworthy at lookup time, but arrived with a fast clock.
+        _ = try f.archive.captureEntry(storageBuffer: synthetic(71), scope: f.scope, index: 71,
+                                       day: "2023-11-14", receivedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        XCTAssertEqual(f.archive.recordingTimeProgress.total, 71)
+        XCTAssertEqual(try Data(contentsOf: receipt(71)), Data([1]))
+        f.archive.close()
+        f.archive = try Archive(root: f.root, backupRoot: nil, files: reads)
+        try f.archive.finishDates()
+        XCTAssertEqual(reads.pages.count, 35)
+        XCTAssertEqual(Set(reads.pages).count, 35)
+        XCTAssertTrue(try RecordingTime.backfillComplete(in: f.root))
+        for i: UInt32 in 1...70 {
+            XCTAssertEqual(try Data(contentsOf: receipt(i)), Data("trusted 1750000000000".utf8))
+        }
+        XCTAssertEqual(try Data(contentsOf: receipt(71)), Data([1]))
     }
 
     func testLockDuringBackfillPausesWithoutVetoingUnreadPagesAndResumesOnUnlock() throws {
@@ -214,13 +281,17 @@ final class ArchiveOffloadTests: XCTestCase {
             defer { archive.close() }
             opening = archive
             try archive.setProtectedDataAvailable(true)
-            XCTAssertEqual(archive.state, .paused)
+            XCTAssertEqual(archive.state, .ready)
+            XCTAssertThrowsError(try archive.finishDates())
+            XCTAssertEqual(archive.state, .ready)
+            XCTAssertEqual(archive.recordingTimeProgress.done, 3)
             XCTAssertFalse(try RecordingTime.backfillComplete(in: f.root))
             for url in receipts.prefix(3) { XCTAssertTrue(try LocalFiles.exists(url)) }
             for url in receipts.dropFirst(3) { XCTAssertFalse(try LocalFiles.exists(url)) }
 
             files.denied = nil
             try archive.setProtectedDataAvailable(true)
+            try archive.finishDates()
             XCTAssertEqual(archive.state, .ready)
             XCTAssertTrue(try RecordingTime.backfillComplete(in: f.root))
             for index: UInt32 in 1...8 {
@@ -315,7 +386,9 @@ final class ArchiveOffloadTests: XCTestCase {
         try files.createSymbolicLink(at: hold, withDestinationURL: target)
         try files.removeItem(at: RecordingTime.backfillMarker(in: f.root))
         let reopened = try Archive(root: f.root, backupRoot: nil)
-        XCTAssertNotEqual(reopened.state, .ready)
+        XCTAssertEqual(reopened.state, .ready)
+        XCTAssertThrowsError(try reopened.updateRecordingTimes())
+        XCTAssertEqual(reopened.state, .ready)
         XCTAssertFalse(try RecordingTime.backfillComplete(in: f.root))
         XCTAssertEqual(try Data(contentsOf: target), Data("trusted 1750000000000".utf8))
     }
@@ -374,7 +447,7 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertNotNil(RecordingTime.trustedDate(in: f.root, scope: scope, index: count))
         let directory = try RecordingTime.hold(in: f.root, scope: scope, index: count).deletingLastPathComponent()
         XCTAssertEqual(try files.contentsOfDirectory(atPath: directory.path).count, Int(count) - 1)
-        if large { print("First archive open including \(count) clock decisions took \(elapsed)") }
+        if large { print("Archive open plus slices including \(count) clock decisions took \(elapsed)") }
     }
 
     func testRestoredLedgerTimesNeverGrantTrustToMissingOrHeldReceipts() throws {

@@ -155,6 +155,7 @@ final class Ledger {
     /// Committed entries are append-only after this writer finishes opening.
     let writerID = UUID()
     var entryCount: Int { committedEntries.count }
+    func entry(at offset: Int) -> LedgerEntry { committedEntries[offset] }
     private var lastValidatedScope: PageScope?
     private var lastValidatedScopeDirectory: String = ""
 
