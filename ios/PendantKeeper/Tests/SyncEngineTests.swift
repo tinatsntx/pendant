@@ -446,7 +446,9 @@ private struct Harness {
             openArchive = nil
         }
         let journalStore = SyncJournalStore(directory: base.appending(path: "Support"), policy: policy, now: { clock.date })
+        #if SWIFT_PACKAGE
         journalStore.afterCommit = afterJournalWrite
+        #endif
         store = journalStore
         engine = SyncEngine(radio: self.radio, store: journalStore,
                             library: library, work: work, openArchive: openArchive, background: self.background, scheduler: scheduler,
@@ -5509,6 +5511,7 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(h.engine.pairingHelp)
     }
 
+    #if SWIFT_PACKAGE
     /// The same for a pending storage check, which also comes before any sync.
     func testAPendingStorageCheckOfAnotherPendantSaysSo() async throws {
         let f = try StorageSyncFixture(services: AutomationSpy())
@@ -5531,6 +5534,7 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         h.engine.syncNow()
         XCTAssertEqual(h.radio.lookups.last, device, "the check goes to its own recorder")
     }
+    #endif
 
     // MARK: What counts as an answer
 
@@ -5638,6 +5642,7 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    #if SWIFT_PACKAGE
     /// The check of a pending storage-free request, whichever way it settles.
     func testAnAcceptedStatusForAPendingRequestClearsTheProblemInEitherOrder() async throws {
         for replyFirst in [false, true] {
@@ -5702,6 +5707,7 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
             XCTAssertNotNil(h.engine.pairingTrouble, "reply first \(replyFirst)")
         }
     }
+    #endif
 
     /// Review finding (PR #105): the help cleared before the status was checked for a contradiction.
     func testAContradictoryStatusDoesNotClearTheProblem() async throws {
@@ -5759,6 +5765,7 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
             try? FileManager.default.removeItem(at: h.root)
         }
 
+        #if SWIFT_PACKAGE
         // Verified recently, with archived pages to free on the same connection.
         let f = try StorageSyncFixture()
         defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
@@ -5774,6 +5781,7 @@ final class PairingHelpTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(f.h.engine.pairingTrouble, "backlog freeing")
         f.h.engine.cancel()
         try await f.until("backlog exit") { f.h.engine.phase == .idle }
+        #endif
     }
 
     /// A download that is running although an earlier write on this connection met a pairing error.
@@ -13923,6 +13931,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(scheduled, 1, "returning to foreground unlocked opens the archive and schedules once")
     }
 
+    #if SWIFT_PACKAGE
     @MainActor
     func testFreeArchivedBacklogProgressiveChunksWithOpenNewestAndMultiSession() async throws {
         let h = try Harness()
@@ -14105,6 +14114,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(h.engine.storageFreeingNotice?.contains("kept oldest at 1000") == true,
                       h.engine.storageFreeingNotice ?? "")
     }
+    #endif
 
     @MainActor
     func testRetryAfterIOFaultRecoversEngineAndDiagnosticReportExportsCleanly() async throws {
@@ -14208,6 +14218,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(second.summary().pages, 11)
     }
 
+    #if SWIFT_PACKAGE
     @MainActor
     func testFreeArchivedBacklogAutoReconnectsOnCBError6AndTimeoutAndShrinksChunkCap() async throws {
         let h = try Harness()
@@ -14694,6 +14705,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         // Ensure no legacy single-session lock noise was created.
         XCTAssertFalse(h.engine.storageFreeingNotice?.contains("Run the first storage-free trial again") == true)
     }
+    #endif
 
     @MainActor
     func testAutoFreeAfterSyncSkipsFreeingWhenSyncHasConflict() async throws {
@@ -14890,6 +14902,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(library.summary().pages, 1)
     }
 
+    #if SWIFT_PACKAGE
     @MainActor
     func testErasedGhostHeadersForArchivedPagesSkipUnverifiedAndAllowAutoFree() async throws {
         let h = try Harness()
@@ -15006,8 +15019,10 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try library.ingest(unarchivedGhost, device: device), .unverified(2000))
         XCTAssertEqual(library.summary().unverifiedFiles, 1)
     }
+    #endif
 }
 
+#if SWIFT_PACKAGE
 /// Today's pull (review round 3 on #42): what the pull reports must follow what `syncNow` did, not engine state
 /// read afterwards. Each test drives the real engine and feeds `TodayPullTracker` exactly as `RecordingsTab` does.
 @MainActor
@@ -15259,3 +15274,4 @@ final class TodayPullEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(shown(tracker, h.engine))
     }
 }
+#endif
