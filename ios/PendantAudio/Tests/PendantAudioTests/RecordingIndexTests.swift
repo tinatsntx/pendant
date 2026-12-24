@@ -135,6 +135,24 @@ final class RecordingIndexTests: XCTestCase {
         }
     }
 
+    /// A copy in iCloud Drive isn't transcribed automatically or played offline, so one on this iPhone stays listed beside it.
+    func testARecordingOnThisIPhoneIsNotGivenUpForOneInICloudDrive() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try saveAgain([1], as: "synthetic", in: rig)
+        try saveAgain([1], as: "new", in: rig)
+        rig.archive.setOffloadStore(Drive())
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        XCTAssertEqual(names(try index.refresh().listedRecordings), ["synthetic 1-1"])
+        for (device, listed) in [("synthetic", ["new 1-1", "synthetic 1-1"]), ("new", ["synthetic 1-1"])] {
+            let entry = try XCTUnwrap(rig.archive.entries.first { $0.scope.device == device })
+            XCTAssertEqual(try rig.archive.offload(entry, now: Date(timeIntervalSince1970: 1_800_000_000)) { true }, .offloaded)
+            let scan = try index.refresh()
+            XCTAssertEqual(scan.recordings.first { $0.scope.device == device }?.inICloudDrive, true)
+            XCTAssertEqual(names(scan.listedRecordings), listed)
+        }
+    }
+
     /// Three IDs with some copies missing: only listed recordings of earlier IDs count, together if need be.
     func testSeveralListedRecordingsCanCoverOne() throws {
         let rig = try SyntheticArchive()
