@@ -467,7 +467,7 @@ public enum HistoryWording {
     public static let todayButtonAccessibility = "Limitless history"
     public static let about = "Text you exported from Limitless with api_export.py and imported here. Keeper keeps its own copy on this iPhone, apart from your recordings, and only shows it: it can't be changed, copied or shared here."
     public static let onDevice = "Limitless history stays on this iPhone and out of its iCloud backup. Ask on this iPhone can quote its words, labelled Limitless history, and an Ask chat that quotes them is backed up with your other chats. Recaps and reminders don't use it, and it is never sent off this iPhone, handed to another app or exported."
-    public static let privateMarks = "Private switches cover Keeper's own recordings and days. They don't hide Limitless history here, but Ask leaves out Limitless history from days marked Private."
+    public static let privateMarks = "Private switches cover Keeper's own recordings and days. They don't hide Limitless history here, but Ask leaves out Limitless history from days marked Private and from pauses."
     public static let audioHere = "Audio from the export plays only here, on this iPhone. It can't be shared, saved elsewhere or used by Ask, recaps or reminders."
     public static let audioSection = "Audio windows"
     public static let audioFooter = "Each window is the stretch of time the exporter asked for, up to two hours. Its sound isn't matched to the words, so a time inside it is counted from the window's start and may not line up with an entry."

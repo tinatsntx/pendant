@@ -419,6 +419,8 @@ final class SyncEngine {
     /// A scheduling hint only. A locked sync can ask iOS for a later speech pass
     /// without opening protected files or waiting for Today to be visible.
     var onNewAudioArchived: (@MainActor () -> Void)?
+    /// Whether to leave the Pendant's clock as it is instead of setting it to this time. Answers at once, from memory.
+    var leavesPendantClock: (@MainActor (Date) -> Bool)?
     let automation: AutoSyncScheduler?
     private var attempt: SyncOrigin?
     private var checkedSnapshot: TrialStorageSnapshot?
@@ -3495,6 +3497,12 @@ final class SyncEngine {
         guard let value = UInt64(exactly: (phone.timeIntervalSince1970 * 1_000).rounded(.down)),
               RecordingTime.trusted(value, receivedAt: phone) != nil else {
             recordBluetoothDiagnostic(detail: "Skipped Pendant clock update: invalid phone time.")
+            resume()
+            return
+        }
+        // Judged by the time that would be sent, not by another look at the clock, which may have changed meanwhile.
+        if leavesPendantClock?(phone) == true {
+            recordBluetoothDiagnostic(detail: "Skipped Pendant clock update for this sync.")
             resume()
             return
         }

@@ -4,6 +4,7 @@ What changed in Pendant Keeper, newest first, by the day it reached `main`. Numb
 
 ## Unreleased
 
+- **Pause** at the top of Today marks time as Private until you tap **Resume**, including audio that syncs later. The Pendant keeps recording, and Keeper still copies and keeps the audio. A recording only partly inside a pause is Private as a whole. Finished pauses are listed under **Pauses**, where you can remove one. During a pause, a sync doesn't set the Pendant's clock while the iPhone's is more than 30 seconds off the clock you paused by. If you go back to an older build while Keeper holds a pause, that build treats every recording as Private.
 - A name you give a speaker stays with that moment when the recording is transcribed again, even if the words change. If a new passage is mostly someone else, or no one you named, it shows no name. Names that already disappeared before this update do not come back. ([#110](https://github.com/tinatsntx/pendant/pull/110))
 
 ## 2026-12-23

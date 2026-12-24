@@ -27,6 +27,7 @@ After one complete sync, Keeper turns **Automatic sync** on and asks whether it 
 
 Today is the feed. It starts with **Recent conversations** from today and yesterday, then lists earlier days.
 
+- **Pause**, at the top, marks time as Private until you resume. The Pendant keeps recording. See [Pause](#pause).
 - **A conversation** shows a summary or highlights, possible decisions and follow-ups, and the transcript. Tap any time to hear it. You can ask about just that conversation, or turn a follow-up into a reminder.
 - **A day** shows its conversations, daily note, passages and **Private** switch. Swipe sideways or use the arrows for the day before or after. **Go to Date** opens any day.
 - **Pull down** to sync.
@@ -87,15 +88,32 @@ What Private does **not** do:
 - It does not stop you sharing the audio yourself.
 - It does not erase Ask chats made earlier, or to-dos you already accepted. Delete those yourself. An accepted to-do keeps its own text, but the lines it came from are hidden.
 - It does not change a backup you already have. That still holds whatever was in Keeper when it was made.
-- It does not hide imported Limitless history on the phone. Ask does skip history from days you marked Private.
+- It does not hide imported Limitless history on the phone. Ask does skip history from days you marked Private and from pauses.
 
 Some details worth knowing:
 
 - After you turn Private on, Keeper tries to remove what it made from those words: conversation cards, to-do suggestions you haven't accepted or dismissed, recap text and the results of scheduled prompts. It usually does this soon afterwards, in the background, and doesn't tell you if it fails. An iPhone backup made before it finishes, or if it fails, may still contain some of that text.
 - A day's mark covers the hours that day had when you turned it on, so changing time zone does not uncover anything.
-- A transcript counts as Private if any part of its audio falls inside a marked day.
+- A transcript counts as Private if any part of its audio falls inside a marked day or a pause.
 - Turning a recording's mark off affects that recording only.
 - If Keeper says **Private wasn't saved**, turn the switch on again. The recording stays protected only until Keeper closes.
+
+### Pause
+
+Tap **Pause** at the top of Today when you want the next stretch of time to be Private, and **Resume** when it's over. A pause ends at your tap on **Resume**. Today shows **Ending…** until that is saved. **The Pendant keeps recording during a pause**, and Keeper still copies and keeps the audio. To stop the recording itself, turn the Pendant off with its button.
+
+- Everything recorded between the two taps is Private, as if you had marked it yourself, including audio that syncs later.
+- A recording only partly inside a pause is Private as a whole. A long recording can therefore disappear from Ask and recaps because of a short pause.
+- Keeper adds 2 minutes on each side, because the Pendant's clock and the iPhone's can differ. That is an estimate: the Pendant's drift hasn't been measured, and it can differ by more after many days without a sync.
+- Today shows when the pause started and how long it has been on. It stays on if you close Keeper, restart the iPhone or change time zone. Keeper never ends it for you and doesn't remind you, so remember to resume.
+- **Pauses** lists the finished ones. Removing one asks first, then lets Keeper use the words from that time again, unless another Private mark covers them.
+- The **Private** switch on a day or recording doesn't change a pause. If a pause keeps it Private, the page says so.
+- If Keeper says **Pause wasn't saved**, tap **Save Again**. Until then the pause lasts only until Keeper closes. If it says the pause wasn't ended, it is still on; tap **Resume** again.
+- If the Pendant's battery ran flat, its clock can be wrong until the next sync, and a pause can miss what it recorded. Mark those recordings Private yourself.
+- Keeper normally sets the Pendant's clock at each sync. During a pause it skips that whenever the iPhone's clock is more than 30 seconds off the clock you paused by, so everything from the pause keeps matching. The download goes on. The pause may then look longer than it was, and Keeper says so. iOS doesn't tell Keeper when the iPhone restarted, so the same note can appear after a restart.
+- A pause can miss some audio in these cases, so check its times under **Pauses** and mark the day Private too:
+  - The clock is changed and the iPhone also restarts during one pause, and the clock is set back at some point.
+  - The clock is changed before a pause, and Keeper hasn't set the Pendant's clock since. Keeper sets it when it syncs outside such a pause.
 
 The full list of what can leave the phone is in the [README](../README.md#what-leaves-your-iphone).
 

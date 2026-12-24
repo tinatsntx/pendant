@@ -315,7 +315,7 @@ final class HandoffSourceGuardTests: XCTestCase {
     /// can widen the change.
     func testARecordingSwitchRemovesOnlyTheRecordingShown() throws {
         let views = try source("HandoffViews.swift")
-        XCTAssertTrue(views.contains("case let .recording(_, range?): state.setPrivate(value, recording: range)"))
+        XCTAssertTrue(views.contains("case let .recording(_, range?, _): state.setPrivate(value, recording: range)"))
         let state = try source("KeeperHandoff.swift")
         XCTAssertTrue(state.contains("try library.setPrivate(value, range: range)\n"))
         for name in ["HandoffViews.swift", "KeeperHandoff.swift", "RecordingsTab.swift"] {

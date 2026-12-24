@@ -6,8 +6,8 @@ import Foundation
 // (page, packet) stored with each recording mark, and for each transcript the archive audio it was made
 // from and the wall-clock span of its pages in the current archive index. It never reads a time zone, never maps
 // a transcript to the recording that holds its ID now, and never uses an archive index that may be out
-// of date: when an answer is uncertain, the transcript counts as Private, and while a day is marked and
-// the index is not current, exports are refused.
+// of date: when an answer is uncertain, the transcript counts as Private, and while a day or a pause is
+// marked and the index is not current, exports are refused. Pauses are in PrivatePause.swift.
 
 /// One Private day: the absolute stretch of time the owner saw listed under that day, with the day's
 /// name and time zone for display.
@@ -285,7 +285,7 @@ public struct RecordingRange: Codable, Hashable, Sendable {
     }
 }
 
-/// The owner's Private marks on days and recordings.
+/// The owner's Private marks on days, recordings and pauses.
 ///
 /// Stored in `Assistant Library/private-marks.json`, which is backed up with the rest of the folder.
 /// A day mark keeps the interval it was listed with (`PrivateDayMark`). A recording mark is the page
@@ -295,13 +295,19 @@ public struct RecordingRange: Codable, Hashable, Sendable {
 public struct PrivateMarkSet: Sendable, Equatable {
     /// Schema 4 stores recording marks as position ranges. Schemas 1 to 3 are still read.
     public static let schema = 4
+    /// Schema 5 adds pauses. It is written only while there is one, so a build from before pauses still
+    /// reads the marks of an owner who has none.
+    public static let pauseSchema = 5
     public var dayMarks: Set<PrivateDayMark>
     /// Marked audio, as the fewest ranges.
     public private(set) var recordingRanges: Set<RecordingRange>
+    /// Pauses, finished and running (`PrivateStretch`). The file holds at most one that is running.
+    public private(set) var stretches: Set<PrivateStretch>
 
-    public init(dayMarks: Set<PrivateDayMark> = [], recordingRanges: [RecordingRange] = []) {
+    public init(dayMarks: Set<PrivateDayMark> = [], recordingRanges: [RecordingRange] = [], stretches: Set<PrivateStretch> = []) {
         self.dayMarks = dayMarks
         self.recordingRanges = RecordingRange.merged(recordingRanges)
+        self.stretches = stretches
     }
 
     /// Days with no zone, as a schema 1 file holds them.
@@ -312,10 +318,43 @@ public struct PrivateMarkSet: Sendable, Equatable {
     /// The marked day names, whatever interval each was marked with.
     public var days: Set<String> { Set(dayMarks.map(\.day)) }
 
-    public var isEmpty: Bool { dayMarks.isEmpty && recordingRanges.isEmpty }
+    public var isEmpty: Bool { dayMarks.isEmpty && recordingRanges.isEmpty && stretches.isEmpty }
 
-    /// Adds every mark of `other`.
+    /// Whether anything is marked by time: a day or a pause. Judging those needs each transcript's times.
+    public var marksTime: Bool { !dayMarks.isEmpty || !stretches.isEmpty }
+
+    /// The pause still running.
+    public var runningPause: PrivateStretch? { stretches.first(where: \.isRunning) }
+
+    /// Starts a pause, unless one is running: that one already covers it.
+    mutating func startPause(_ stretch: PrivateStretch) {
+        if runningPause == nil { stretches.insert(stretch) }
+    }
+
+    /// Ends the running pause as `finished`, from the earlier of their starts. Adds `finished` even when none is
+    /// running here, since the write that started it may have failed.
+    mutating func endPause(as finished: PrivateStretch) {
+        guard let end = finished.end else { return }
+        let start = min(runningPause?.start ?? finished.start, finished.start)
+        stretches = stretches.filter { !$0.isRunning }
+        stretches.insert(PrivateStretch(start: start, end: end, clockChanged: finished.clockChanged))
+    }
+
+    /// Removes exactly this finished pause. Every other mark stays, one over the same time included.
+    mutating func removePause(_ stretch: PrivateStretch) {
+        if !stretch.isRunning { stretches.remove(stretch) }
+    }
+
+    /// Pauses that keep something in `span` Private, earliest first: why it stays Private with its own switch off.
+    public func pauses(covering span: DateInterval) -> [PrivateStretch] {
+        stretches.filter { StoredPrivacyMarks.overlaps(span, $0.covered) }.sorted { $0.start < $1.start }
+    }
+
+    /// Adds every mark of `other`. The file's running pause and the held one are the same pause, so the earlier start stays.
     public mutating func formUnion(_ other: PrivateMarkSet) {
+        let running = [runningPause, other.runningPause].compactMap { $0 }.min { $0.start < $1.start }
+        stretches = stretches.union(other.stretches).filter { !$0.isRunning }
+        if let running { stretches.insert(running) }
         dayMarks.formUnion(other.dayMarks)
         recordingRanges = RecordingRange.merged(recordingRanges.union(other.recordingRanges))
     }
@@ -333,10 +372,11 @@ public struct PrivateMarkSet: Sendable, Equatable {
         recordingRanges = RecordingRange.merged(recordingRanges.flatMap { $0.subtracting(range) })
     }
 
-    /// Whether this set already holds every mark of `other`: each day mark, and all of each range.
+    /// Whether this set already holds every mark of `other`: each day mark, and all of each range and pause.
     public func contains(_ other: PrivateMarkSet) -> Bool {
         other.dayMarks.isSubset(of: dayMarks)
             && other.recordingRanges.allSatisfy { run in recordingRanges.contains { $0.contains(run) } }
+            && other.stretches.allSatisfy { pause in stretches.contains { $0.contains(pause) } }
     }
 
     /// Whether the day as it is listed (`shown`) is wholly covered by a mark on that day name. The
@@ -431,9 +471,10 @@ public struct PrivateMarkSet: Sendable, Equatable {
     public var isValid: Bool {
         dayMarks.allSatisfy { Self.isDay($0.day) && ($0.timeZone.map(Self.isTimeZoneID) ?? true) && $0.hasValidInterval }
             && recordingRanges.allSatisfy(\.isValid)
+            && stretches.allSatisfy(\.isValid) && stretches.filter(\.isRunning).count <= 1
     }
 
-    /// Every stretch of time the day marks cover. Nil when a mark cannot be read, which callers treat
+    /// Every stretch of time the day marks and pauses cover. Nil when a mark cannot be read, which callers treat
     /// as covering everything. No time zone is read: each mark's stretch is fixed by what it stores.
     public var coveredIntervals: [DateInterval]? {
         var result: [DateInterval] = []
@@ -441,6 +482,7 @@ public struct PrivateMarkSet: Sendable, Equatable {
             guard let interval = mark.covered else { return nil }
             result.append(interval)
         }
+        result += stretches.map(\.covered)
         return result
     }
 }
@@ -870,12 +912,12 @@ public enum PrivacyIndexRefresh {
 /// yet landed (`PendingPrivateMarks`).
 ///
 /// A transcript is Private when its own source audio overlaps any marked range (when its end is not
-/// known: when any marked range in its session reaches its first position or later), or when any day
-/// is marked and the wall-clock span of its pages in the current archive index, joined with its own
-/// times, overlaps a day mark's stretch. Whenever that span cannot be known (no current index, pages
-/// the index does not hold, an unknown last page) and a day is marked, it is Private, and
+/// known: when any marked range in its session reaches its first position or later), or when any time
+/// is marked (a day or a pause) and the wall-clock span of its pages in the current archive index, joined
+/// with its own times, overlaps it. Whenever that span cannot be known (no current index, pages
+/// the index does not hold, an unknown last page) and any time is marked, it is Private, and
 /// `unavailable` tells callers to refuse with a message. A transcript whose pages include one the last
-/// accepted scan could not read is Private while a day is marked. An ID that is not a Keeper recording
+/// accepted scan could not read is Private while any time is marked. An ID that is not a Keeper recording
 /// ID, and a transcript whose saved provenance contradicts itself (`TranscriptSource.untrusted`), count
 /// as Private whether or not anything is marked. A marks file that cannot be read makes every recording
 /// Private. No time zone is read.
@@ -886,8 +928,10 @@ public struct StoredPrivacyMarks: PrivacyMarks {
     public let pending: PendingPrivateMarks
     /// The epoch hand-offs and Shortcuts results are checked against at the last moment (`PrivacyEpoch`).
     public let epoch: PrivacyEpoch
+    /// Reads the marks file. Tests replace it to tap during the read.
+    var loadMarks: @Sendable () throws -> PrivateMarkSet
 
-    /// The refusal while the archive index is not current and a day is marked.
+    /// The refusal while the archive index is not current and a day or a pause is marked.
     public static let stillChecking = "Keeper is still checking new recordings. Try again in a moment."
 
     /// `epoch` defaults to Assistant Library's (`AssistantLibrary.privacyEpoch`). Keeper passes the same
@@ -895,10 +939,25 @@ public struct StoredPrivacyMarks: PrivacyMarks {
     public init(library: AssistantLibrary, transcripts: any TranscriptSourceReader, archive: ArchivePageIndex,
                 pending: PendingPrivateMarks = PendingPrivateMarks(), epoch: PrivacyEpoch? = nil) {
         self.library = library
+        loadMarks = library.loadPrivateMarks
         self.transcripts = transcripts
         self.archive = archive
         self.pending = pending
         self.epoch = epoch ?? library.privacyEpoch
+    }
+
+    /// What `answer` gives for every mark as it stands now, held and saved. A mark that changes meanwhile, such as a tap
+    /// between reading the holds and the file, makes it look again. Nil when the file can't be read or the marks don't
+    /// settle, which callers treat as everything being Private. Only marks are watched, not the whole privacy epoch: a sync
+    /// or a transcription moves that all the time.
+    private func settled<Answer>(_ answer: (PrivateMarkSet) -> Answer) -> Answer? {
+        for _ in 0..<3 {
+            let revision = handoffRevision()
+            guard let marks = try? pending.effective(loadMarks()) else { return nil }
+            let result = answer(marks)
+            if handoffRevision() == revision { return result }
+        }
+        return nil
     }
 
     /// The check with each transcript's source looked up by its ID, for the outbound gate.
@@ -916,14 +975,18 @@ public struct StoredPrivacyMarks: PrivacyMarks {
     private func judge(_ ids: Set<String>,
                        sources: (Set<String>) async -> [String: TranscriptSource]) async -> Set<String> {
         let invalid = ids.filter { !PrivateMarkSet.isRecordingID($0) }
-        guard var marks = try? library.loadPrivateMarks() else { return ids }
-        marks.formUnion(pending.snapshot)
         let valid = ids.subtracting(invalid)
-        guard !valid.isEmpty else { return invalid }
-        let read = await sources(valid)
+        let read = valid.isEmpty ? [:] : await sources(valid)
+        // The marks and the archive's clock are read after the sources, which can take a while, so a tap meanwhile counts.
+        return settled { judge(valid, marks: $0, sources: read) }.map { $0.union(invalid) } ?? ids
+    }
+
+    /// One pass on what was read.
+    private func judge(_ valid: Set<String>, marks: PrivateMarkSet, sources read: [String: TranscriptSource]) -> Set<String> {
+        guard !valid.isEmpty else { return [] }
         let clock = archive.current
         if archive.requiresTrustedDates {
-            guard let clock else { return ids }
+            guard let clock else { return valid }
             // Without complete current coverage, a stale transcript could
             // span a quarantined page that the latest scan could not read.
             let unplaced = valid.filter { id in
@@ -931,9 +994,9 @@ public struct StoredPrivacyMarks: PrivacyMarks {
                 return clock.touchesUnreadable(source.range) || clock.span(of: source.range) == nil
             }
             return Self.privateRecordings(among: valid, marks: marks, sources: read, clock: clock)
-                .union(unplaced).union(invalid)
+                .union(unplaced)
         }
-        return Self.privateRecordings(among: valid, marks: marks, sources: read, clock: clock).union(invalid)
+        return Self.privateRecordings(among: valid, marks: marks, sources: read, clock: clock)
     }
 
     /// The archive index's generation (`ArchivePageIndex.generation`), which a hand-off records when it
@@ -942,28 +1005,22 @@ public struct StoredPrivacyMarks: PrivacyMarks {
         { [archive] in archive.generation }
     }
 
-    /// Date quarantine, like a day mark, depends on the current archive scan.
+    /// Date quarantine, like a day mark or a pause, depends on the current archive scan.
     public func dependsOnArchive() async -> Bool {
         if archive.requiresTrustedDates { return true }
-        guard var marks = try? library.loadPrivateMarks() else { return true }
-        marks.formUnion(pending.snapshot)
-        return !marks.dayMarks.isEmpty
+        return settled(\.marksTime) ?? true
     }
 
     public func unavailable() async -> String? {
         if archive.requiresTrustedDates && archive.current == nil { return Self.stillChecking }
-        guard var marks = try? library.loadPrivateMarks() else { return nil }
-        marks.formUnion(pending.snapshot)
-        return !marks.dayMarks.isEmpty && archive.current == nil ? Self.stillChecking : nil
+        return settled { archive.current == nil && $0.marksTime } == true ? Self.stillChecking : nil
     }
 
-    /// The stretches the stored and held day marks cover now (phase 6a-4), for imported Limitless history in on-device
+    /// The stretches the stored and held day marks and pauses cover now (phase 6a-4), for imported Limitless history in on-device
     /// Ask. They are absolute times fixed by what each mark stores, so no time zone or archive index is read. Nil when
-    /// the marks file can't be read or a mark's stretch can't be (`PrivateMarkSet.coveredIntervals`).
+    /// the marks can't be read or keep changing, or a mark's stretch can't be read (`PrivateMarkSet.coveredIntervals`).
     public func privateDayStretches() async -> [DateInterval]? {
-        guard var marks = try? library.loadPrivateMarks() else { return nil }
-        marks.formUnion(pending.snapshot)
-        return marks.coveredIntervals
+        settled(\.coveredIntervals) ?? nil
     }
 
     /// The check itself, on what was read. `clock` is nil when the archive index is not current.
@@ -991,7 +1048,7 @@ public struct StoredPrivacyMarks: PrivacyMarks {
                 result.insert(id)
                 continue
             }
-            guard !marks.dayMarks.isEmpty else { continue }
+            guard marks.marksTime else { continue }
             guard source.endKnown, let covered, let clock, !clock.touchesUnreadable(source.range),
                   var span = clock.span(of: source.range) else {
                 result.insert(id)
@@ -1005,7 +1062,7 @@ public struct StoredPrivacyMarks: PrivacyMarks {
         return result
     }
 
-    /// A span touching a day's stretch anywhere, its first instant included, overlaps it.
+    /// A span touching a day's or a pause's stretch anywhere, its first instant included, overlaps it.
     static func overlaps(_ span: DateInterval, _ day: DateInterval) -> Bool {
         span.start < day.end && span.end >= day.start
     }
@@ -1058,6 +1115,15 @@ public final class PendingPrivateMarks: @unchecked Sendable {
             counter &+= 1
         }
         epoch.advance()
+    }
+
+    /// The file's marks with every held one: the one answer for every check and screen. The holds are read before the
+    /// file, since one is dropped only once the file has its mark.
+    public func effective(_ stored: @autoclosure () throws -> PrivateMarkSet) rethrows -> PrivateMarkSet {
+        let held = snapshot
+        var marks = try stored()
+        marks.formUnion(held)
+        return marks
     }
 
     /// Drops the hold under a key: the owner turned that switch off.

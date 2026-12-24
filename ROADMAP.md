@@ -6,7 +6,6 @@ What is planned, what might come later, and what we decided against. The [README
 
 **Safety**
 
-- Set the Pendant's clock on connecting. Show recordings with an impossible date as "Date unknown" and treat them as Private.
 - Make freeing Pendant space wait until a checked copy is 24 hours old, and warn when the Pendant is above about 80% full.
 - Say clearly when the Pendant has forgotten this iPhone, and what to do about it.
 - Check that a new iPhone doesn't store the same recordings twice.
@@ -20,9 +19,8 @@ What is planned, what might come later, and what we decided against. The [README
 **Then, in the app, in this order**
 
 1. Ask can use your to-dos as sources.
-2. A **Pause** button that marks time as Private until you resume. The Pendant keeps recording, and the button will say so.
-3. Transcript export, after its [privacy review](https://github.com/tinatsntx/pendant/issues/32), including an export for the web viewer. Private recordings are always left out.
-4. Recording with the iPhone's microphone, then choices about how long to keep recordings, then translation.
+2. Transcript export, after its [privacy review](https://github.com/tinatsntx/pendant/issues/32), including an export for the web viewer. Private recordings are always left out.
+3. Recording with the iPhone's microphone, then choices about how long to keep recordings, then translation.
 
 ## Later
 
