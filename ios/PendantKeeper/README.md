@@ -104,6 +104,22 @@ Saving a transcript survives a full disk or the app being killed partway ([issue
 
 The `transcripts-macos.yml` workflow runs the store against a full disk and a kill at every write step.
 
+## Speaker names
+
+Names given by hand are in `Saved Speakers/speakers.json`. That file can't be opened while the iPhone is locked and is left out of its backup. It has three parts, and none holds a passage's words:
+
+- `people`: each name.
+- `labels`: a SHA-256 of a passage's recording ID, start, end and words, and who said it.
+- `spans`: the recording ID, start and end each label was given for. An entry without a person marks a name that was removed.
+
+`SpeakerBook.person(at:)` finds the name for both the recording screen and a Today conversation. The exact passage comes first. Otherwise the name needs more than half of the passage's time in the same recording, and a newer label beats an older one where they overlap. Nothing runs when a transcript is replaced, so it makes no difference if the iPhone was locked.
+
+Times are safe to compare because a recording's ID names its first page and packet, and a recording has no gaps. New pages at the end keep the ID and every offset. An earlier page gives the recording a new ID, and names do not follow it there. A change in how Keeper reads pages (`FlashPage.interpretationRevision`) could move offsets inside a recording, so each span records that number, and spans with another number are not matched.
+
+Labels from builds before `spans` get their times once from the saved transcripts, before Keeper transcribes anything. If the iPhone is locked, or a transcript can't be read, Keeper tries again after the next unlock. A label whose transcript has already been replaced still names only its exact passage.
+
+An older build still reads the file and uses `people` and `labels`. When it saves a change it drops `spans`. After you update again, Keeper finds the times again for passages in the current transcripts; names on passages that were already replaced are not shown.
+
 ## Freeing Pendant storage
 
 **Auto-free Pendant space** is an optional setting in Sync. When it is on and a download finishes with the phone locked, Keeper saves a reminder to check that sync again. It does the same if you unlock before the download finishes. Leave your Pendant nearby. When iOS gives Keeper time to run with the archive unlocked, it reconnects to the same Pendant and checks that downloads are off. It can do this without downloading the batch again. Switching Auto-free off cancels the waiting check.

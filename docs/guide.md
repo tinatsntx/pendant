@@ -67,7 +67,7 @@ Keeper filters out vague or incomplete suggestions, so it can miss a real one. T
 
 Recordings are grouped by day. Open one to play it, change speed, transcribe it, star passages, share the audio or mark it **Private**. **Search** looks through every transcript; tap a result to hear it.
 
-**Who's speaking?** Tap a passage, then **Who's speaking?**, and choose **This is me** or a person. The name belongs to those words only. Keeper does not learn voices or recognize the same person elsewhere. Names are not sent with a meeting, and Keeper marks them to be left out of iPhone backups.
+**Who's speaking?** Tap a passage, then **Who's speaking?**, and choose **This is me** or a person. The name belongs to that passage only. If the recording is transcribed again, Keeper shows the name on a new passage when more than half of it is time you gave that name. Otherwise it shows no name, and keeps yours in case a later transcript fits. Changing or removing a name also counts for later transcripts. Keeper does not learn voices or recognize the same person elsewhere. Names are not sent with a meeting, and Keeper marks them to be left out of iPhone backups.
 
 ## The Pendant tab
 

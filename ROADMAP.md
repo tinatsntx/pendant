@@ -20,10 +20,9 @@ What is planned, what might come later, and what we decided against. The [README
 **Then, in the app, in this order**
 
 1. Ask can use your to-dos as sources.
-2. Speaker names survive transcribing a recording again.
-3. A **Pause** button that marks time as Private until you resume. The Pendant keeps recording, and the button will say so.
-4. Transcript export, after its [privacy review](https://github.com/tinatsntx/pendant/issues/32), including an export for the web viewer. Private recordings are always left out.
-5. Recording with the iPhone's microphone, then choices about how long to keep recordings, then translation.
+2. A **Pause** button that marks time as Private until you resume. The Pendant keeps recording, and the button will say so.
+3. Transcript export, after its [privacy review](https://github.com/tinatsntx/pendant/issues/32), including an export for the web viewer. Private recordings are always left out.
+4. Recording with the iPhone's microphone, then choices about how long to keep recordings, then translation.
 
 ## Later
 
