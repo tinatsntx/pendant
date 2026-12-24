@@ -5,6 +5,7 @@ struct SyncTab: View {
     @Environment(SyncEngine.self) private var engine
     @State private var confirmingBacklogFree = false
     @State private var confirmingAutoFree = false
+    @State private var confirmingSetAside = false
 
     var body: some View {
         NavigationStack {
@@ -32,6 +33,15 @@ struct SyncTab: View {
                                 Button("Retry sync now") { engine.syncNow() }.disabled(!engine.canSync)
                                 Button("Stop interrupted sync") { engine.stopInterruptedSync() }
                                 Button("Check connection") { engine.checkOnFreshConnection() }
+                                if engine.canSetDownloadAside {
+                                    Button("Set aside and choose a Pendant") { confirmingSetAside = true }
+                                        .confirmationDialog("Set this download aside?", isPresented: $confirmingSetAside,
+                                                            titleVisibility: .visible) {
+                                            Button("Set aside", role: .destructive) { engine.setDownloadAside() }
+                                        } message: {
+                                            Text(SyncEngine.setAsideWarning)
+                                        }
+                                }
                                 // The pairing steps above can say otherwise about pairing, and already cover a reset.
                                 if engine.pairingHelp == nil {
                                     Text("Keep your Pendant paired. A factory reset erases recordings that haven’t synced.")
@@ -81,6 +91,12 @@ struct SyncTab: View {
                     } else if engine.phase == .idle, engine.pendant != nil {
                         Button("Switch Pendant") { engine.chooseDifferentPendant() }
                             .disabled(engine.recoveryNeeded || engine.storagePending || !engine.canSync)
+                        if engine.storagePending {
+                            Text(SyncEngine.storageWaitReason).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    if let note = engine.setAsideNote {
+                        Text(note).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
 

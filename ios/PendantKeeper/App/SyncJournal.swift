@@ -119,10 +119,10 @@ enum SyncOrigin: String, Codable { case manual, automatic }
 
 /// Written durably before the batch request and cleared only by a correlated OFF reply.
 struct SyncRecord: Codable, Equatable {
-    let id: UUID
+    var id: UUID
     /// Nil only when an unreadable journal was replaced. Cleanup then needs a chosen Pendant.
     var peripheral: UUID?
-    let window: SyncWindow?
+    var window: SyncWindow?
     let started: Date
     var batchMayBeActive: Bool
     var origin: SyncOrigin?
@@ -214,6 +214,10 @@ struct SyncJournal: Codable, Equatable {
     /// Identifies `storageLockPending`, so a coordinator that already recorded it writes nothing when it is reported
     /// again because removing it from the journal failed. Absent in journals written before it existed.
     var storageLockIncident: UUID?
+    /// Unfinished downloads the owner set aside because that Bluetooth ID never answered, at most one for each ID, each
+    /// record exactly as it was: still possibly active and never an outcome. Choosing that ID again makes it `active`
+    /// first. Absent when there are none. A build without this field finds an unknown key and locks storage freeing.
+    var setAside: [SyncRecord]?
 
     static let historyLimit = 200
     static let eventLimit = 2_000
@@ -222,13 +226,48 @@ struct SyncJournal: Codable, Equatable {
     /// so no other key is tolerated.
     static let fieldKeys: Set<String> = [
         "version", "pendant", "active", "history", "events", "outstanding", "storageLockPending", "storageLockIncident",
+        "setAside",
     ]
 
     /// The reason recorded for a lock whose incident survived without its reason.
     static let incompleteLockReason = "Recovered: the sync journal's storage-freeing lock record was incomplete."
 
+    /// The reason when a set-aside download was damaged or contradicted another record.
+    static let damagedSetAsideReason = "Recovered: a download set aside in the sync journal was damaged, so a storage-freeing safeguard may have been lost."
+
     /// Either lock field means a lock is pending: a damaged journal may keep only one of them.
     var storageLockIsPending: Bool { storageLockPending != nil || storageLockIncident != nil }
+
+    func isSetAside(_ recorder: UUID?) -> Bool { recorder != nil && (setAside ?? []).contains { $0.peripheral == recorder } }
+
+    /// Settles contradictions so that every ID stays blocked exactly once, and reports whether there were any. A possibly
+    /// active batch already blocks its ID, and takes the pages from that ID's entry if its own are unknown. Of two
+    /// entries for one ID, the first that names its pages stays. An entry that shares its sync's ID with another record
+    /// gets a new one, because history is matched by it. A set-aside ID is not the current Pendant, so it has to be
+    /// chosen, which starts its recovery.
+    mutating func resolveSetAside() -> Bool {
+        guard let saved = setAside else { return false }
+        let current = active?.batchMayBeActive == true ? active?.peripheral : nil
+        var kept: [SyncRecord] = []
+        for record in saved where record.peripheral != current {
+            if let i = kept.firstIndex(where: { $0.peripheral == record.peripheral }) {
+                if kept[i].window == nil { kept[i] = record }
+            } else { kept.append(record) }
+        }
+        if let current, active?.window == nil {
+            active?.window = saved.first { $0.peripheral == current && $0.window != nil }?.window
+        }
+        // Missing pages outlive their history row, which is trimmed.
+        var used = Set(history.map(\.id) + (outstanding ?? []).map(\.id) + [active].compactMap { $0?.id }), shared = false
+        for i in kept.indices where !used.insert(kept[i].id).inserted {
+            kept[i].id = UUID()
+            shared = true
+        }
+        setAside = kept.isEmpty ? nil : kept
+        let chosen = isSetAside(pendant?.id)
+        if chosen { pendant = nil }
+        return chosen || shared || kept.count != saved.count
+    }
 
     var hasValidWindows: Bool {
         let windows = history.compactMap(\.window) + (active?.window.map { [$0] } ?? [])
@@ -252,6 +291,11 @@ final class SyncJournalStore {
     let policy: any KeeperFilePolicy
     private let now: () -> Date
     private(set) var journal = SyncJournal()
+    /// Damage found by any load in this process, also once it has been repaired.
+    private(set) var foundDamage = false
+    /// The last journal write failed. It may still have landed, so disk and `journal` may differ until one is read or
+    /// written in full.
+    private var uncertain = false
 
     var file: URL { directory.appending(path: "sync-journal.json") }
 
@@ -269,7 +313,10 @@ final class SyncJournalStore {
         catch is DecodingError { return nil } // The operator must identify the original recorder.
     }
 
+    /// The recorder file must agree with an active record on disk, or no later launch can load the journal. So a journal
+    /// that may differ on disk is written again first.
     private func persistRecorder(_ id: UUID) throws {
+        if uncertain { try commit(journal) }
         try Self.prepare(directory, policy: policy)
         try policy.writeSyncMetadata(JSONEncoder().encode(id), to: identityFile)
     }
@@ -284,6 +331,7 @@ final class SyncJournalStore {
         var next = journal
         next.active = record
         next.pendant = pendant
+        _ = next.resolveSetAside()
         next.events.append(.init(action: .rememberedPendant, sync: record.id, peripheral: pendant.id,
                                  detail: "Owner identified the original recorder", date: now()))
         try commit(next)
@@ -313,9 +361,19 @@ final class SyncJournalStore {
             }
             return journal
         }
-        if var decoded = try? JSONDecoder.keeper.decode(SyncJournal.self, from: bytes), decoded.hasValidWindows {
+        let aside = Self.readSetAside(bytes, now: now())
+        if var decoded = try? JSONDecoder.keeper.decode(SyncJournal.self, from: aside.rest), decoded.hasValidWindows {
             // Damage that still decodes fails closed for storage freeing; capture goes on.
+            let locked = decoded.storageLockPending
             Self.lockIfDamaged(&decoded, bytes)
+            decoded.setAside = aside.records.isEmpty ? nil : aside.records
+            let contradiction = decoded.resolveSetAside(), repaired = aside.damaged || contradiction
+            if repaired || locked != decoded.storageLockPending || !Self.unrecognisedKeys(in: bytes).isEmpty { foundDamage = true }
+            if repaired {
+                decoded.storageLockPending = decoded.storageLockPending ?? SyncJournal.damagedSetAsideReason
+                decoded.events.append(.init(action: .unreadableJournalPreserved, sync: nil, peripheral: nil,
+                                            detail: try preserve(bytes), date: now()))
+            }
             // Older history recorded counts only. Keep every uncertain index outstanding
             // until archive verification can replace the provisional ranges.
             var migrated = false
@@ -332,8 +390,9 @@ final class SyncJournalStore {
                 }
                 migrated = true
             }
-            if migrated { try commit(decoded) }
+            if migrated || repaired { try commit(decoded) }
             journal = decoded
+            uncertain = false
             if var record = decoded.active, record.batchMayBeActive {
                 let saved = try savedRecorder()
                 if let id = record.peripheral {
@@ -343,20 +402,56 @@ final class SyncJournalStore {
                     record.peripheral = saved
                     var next = decoded
                     next.active = record
+                    _ = next.resolveSetAside()
                     try commit(next)
                 }
             }
             return journal
         }
-        let copy = directory.appending(path: "sync-journal-unreadable-\(UUID().uuidString).json")
-        try policy.writeSyncMetadata(bytes, to: copy)
+        foundDamage = true
+        let copy = try preserve(bytes)
         var replacement = SyncJournal()
         let record = SyncRecord(id: UUID(), peripheral: try savedRecorder(), window: nil, started: now(), batchMayBeActive: true)
         replacement.active = record
+        replacement.setAside = aside.records
+        _ = replacement.resolveSetAside()
         replacement.events.append(.init(action: .unreadableJournalPreserved, sync: record.id, peripheral: nil,
-                                        detail: copy.lastPathComponent, date: now()))
+                                        detail: copy, date: now()))
         try commit(replacement)
         return journal
+    }
+
+    /// Keeps a damaged journal byte for byte beside the one that replaces it.
+    private func preserve(_ bytes: Data) throws -> String {
+        let copy = directory.appending(path: "sync-journal-unreadable-\(UUID().uuidString).json")
+        try policy.writeSyncMetadata(bytes, to: copy)
+        return copy.lastPathComponent
+    }
+
+    /// Reads the set-aside entries one by one, apart from the rest of the journal, so damage in one never costs another
+    /// record. A damaged entry whose ID is readable still blocks that ID, as a possibly active batch with unknown pages.
+    /// Only such a repaired entry has no window key, and it never has a start or verified flag.
+    static func readSetAside(_ bytes: Data, now: Date) -> (rest: Data, records: [SyncRecord], damaged: Bool) {
+        guard var top = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
+              let saved = top.removeValue(forKey: "setAside"),
+              let rest = try? JSONSerialization.data(withJSONObject: top) else { return (bytes, [], false) }
+        let list = saved as? [Any], entries = list ?? [saved]
+        var records: [SyncRecord] = [], damaged = list == nil
+        for entry in entries {
+            let fields = entry as? [String: Any] ?? [:]
+            let record = (try? JSONSerialization.data(withJSONObject: fields)).flatMap { try? JSONDecoder.keeper.decode(SyncRecord.self, from: $0) }
+            if fields.keys.contains(where: { !SyncRecord.fieldKeys.contains($0) }) { damaged = true }
+            let pagesAreValid = record?.window.map { $0.oldest <= $0.newest }
+                ?? (fields["window"] == nil && record?.startConfirmed == nil && record?.verified == nil)
+            if let record, record.peripheral != nil, record.batchMayBeActive, pagesAreValid {
+                records.append(record)
+            } else {
+                damaged = true
+                guard let recorder = (fields["peripheral"] as? String).flatMap(UUID.init(uuidString:)) else { continue }
+                records.append(SyncRecord(id: UUID(), peripheral: recorder, window: nil, started: now, batchMayBeActive: true))
+            }
+        }
+        return (rest, records, damaged)
     }
 
     /// A journal that decodes can still be damaged, such as a bit flip in a key: the decoder skips a key it does not
@@ -376,17 +471,49 @@ final class SyncJournalStore {
         }
     }
 
-    /// Keys at the top level, or in the active record, that no build wrote.
+    /// Keys at the top level, or in the active or a set-aside record, that no build wrote.
     static func unrecognisedKeys(in bytes: Data) -> [String] {
         guard let top = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] else { return ["(unreadable)"] }
         var unknown = top.keys.filter { !SyncJournal.fieldKeys.contains($0) }
-        if let active = top["active"] as? [String: Any] {
-            unknown += active.keys.filter { !SyncRecord.fieldKeys.contains($0) }.map { "active." + $0 }
+        for (name, records) in [("active", [top["active"] as Any]), ("setAside", top["setAside"] as? [Any] ?? [])] {
+            for case let record as [String: Any] in records {
+                unknown += record.keys.filter { !SyncRecord.fieldKeys.contains($0) }.map { name + "." + $0 }
+            }
         }
         return unknown.sorted()
     }
 
+    /// The owner's decision: the unfinished download is kept as it is, no longer current, and a Pendant has to be chosen
+    /// again. One write, so a process death leaves it either still waiting or set aside. Nothing is recorded as done.
+    func setAside(_ id: UUID) throws {
+        guard let record = journal.active, record.id == id, record.batchMayBeActive, record.peripheral != nil,
+              record.window != nil, !journal.isSetAside(record.peripheral) else { throw JournalError.wrongSync }
+        var next = journal
+        next.active = nil
+        next.pendant = nil
+        next.setAside = (next.setAside ?? []) + [record]
+        try commit(next)
+    }
+
+    /// The owner chose an ID whose download was set aside: it is current again, in one write, so its recovery comes
+    /// before anything else with that ID.
+    func takeUpSetAside(_ pendant: RememberedPendant) throws {
+        guard journal.active == nil, let record = journal.setAside?.first(where: { $0.peripheral == pendant.id }) else {
+            throw JournalError.batchAlreadyActive
+        }
+        try persistRecorder(pendant.id)
+        var next = journal
+        next.active = record
+        next.pendant = pendant
+        let others = (next.setAside ?? []).filter { $0.peripheral != pendant.id }
+        next.setAside = others.isEmpty ? nil : others
+        next.events.append(.init(action: .rememberedPendant, sync: record.id, peripheral: pendant.id,
+                                 detail: "Chosen again with an unfinished download", date: now()))
+        try commit(next)
+    }
+
     func remember(_ pendant: RememberedPendant) throws {
+        guard !journal.isSetAside(pendant.id) else { throw JournalError.batchAlreadyActive }
         var next = journal
         next.pendant = pendant
         next.events.append(.init(action: .rememberedPendant, sync: nil, peripheral: pendant.id, date: now()))
@@ -395,7 +522,8 @@ final class SyncJournalStore {
 
     /// Persists the window before the batch request is written.
     func begin(_ record: SyncRecord) throws {
-        guard journal.active == nil, record.batchMayBeActive, let recorder = record.peripheral, record.window != nil else {
+        guard journal.active == nil, record.batchMayBeActive, let recorder = record.peripheral, record.window != nil,
+              !journal.isSetAside(recorder) else {
             throw JournalError.batchAlreadyActive
         }
         var next = journal
@@ -558,6 +686,7 @@ final class SyncJournalStore {
         if trimmed.events.count > SyncJournal.eventLimit {
             trimmed.events.removeFirst(trimmed.events.count - SyncJournal.eventLimit)
         }
+        uncertain = true
         try Self.prepare(directory, policy: policy)
         // Until-first-unlock so a locked phone can still record a stop during a background sync.
         try policy.writeSyncMetadata(JSONEncoder.keeper.encode(trimmed), to: file)
@@ -565,6 +694,7 @@ final class SyncJournalStore {
         try directorySyncFault?()
         #endif
         journal = trimmed
+        uncertain = false
         durableIncident = trimmed.storageLockIncident
         #if SWIFT_PACKAGE
         afterCommit?(trimmed)

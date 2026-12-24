@@ -186,6 +186,8 @@ Deleting Keeper deletes everything in it, including the Exports folder.
 
 **A sync stopped midway.** Open Keeper with the same Pendant nearby and the phone unlocked. It first checks that the old download has stopped. If the warning stays, tap **Stop interrupted sync**, then **Sync now**. Pages already saved are not lost.
 
+If Keeper still can't find a Pendant that is charged and right next to the phone, its Bluetooth ID may have changed. After a search fails, **Set aside and choose a Pendant** appears. The download stays saved as unfinished, Auto-free turns off, and **Sync now** lets you choose the Pendant again. If the old one ever shows up in that list, choosing it makes Keeper stop and check the old download before anything else. That can still fail if it doesn't connect. Afterwards, a Pendant that had passed the storage-free trial goes on freeing space by itself. While a Pendant still has to confirm a storage-free request, this isn't offered.
+
 **"Pendant reported downloads on."** Another app left the Pendant sending. Close the Limitless app and sync again; Keeper tries to stop the old download by itself.
 
 **The phone is full.** Free some space, then tap **Retry after freeing space**.

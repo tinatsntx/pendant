@@ -374,6 +374,27 @@ private final class FaultPolicy: KeeperFilePolicy, @unchecked Sendable {
     }
 }
 
+/// Fails only the chosen write inside `Support`, before its rename: the journal, the recorder's file or a setting.
+private final class NthWritePolicy: KeeperFilePolicy, @unchecked Sendable {
+    private let lock = NSLock()
+    private var left = 0
+    /// The number of the write to fail, counted from now. 0 fails none, and it is 0 again once the write failed.
+    var failing: Int {
+        get { lock.withLock { left } }
+        set { lock.withLock { left = newValue } }
+    }
+    var journalProtection: Data.WritingOptions { [] }
+    func excludeFromBackup(_ directory: URL) throws {
+        guard directory.deletingLastPathComponent().lastPathComponent == "Support",
+              directory.lastPathComponent != "Archive" else { return }
+        try lock.withLock {
+            guard left > 0 else { return }
+            left -= 1
+            if left == 0 { throw CocoaError(.fileWriteNoPermission) }
+        }
+    }
+}
+
 @MainActor private final class FakeBackground: KeeperBackgroundTask {
     /// Successive readings as iOS's remaining time shrinks. Each read takes the next one before the fixed value.
     var readings: [TimeInterval] = []
@@ -10058,12 +10079,14 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         record.holdLocked = true
         record.origin = .automatic
         journal.active = record
+        journal.setAside = [record]
         journal.outstanding = []
         journal.storageLockPending = "Synthetic"
         journal.storageLockIncident = UUID()
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder.keeper.encode(journal)) as? [String: Any])
         XCTAssertEqual(Set(object.keys), SyncJournal.fieldKeys)
         XCTAssertEqual(Set((object["active"] as? [String: Any] ?? [:]).keys), SyncRecord.fieldKeys)
+        XCTAssertEqual(Set((object["setAside"] as? [[String: Any]])?.first?.keys.map { $0 } ?? []), SyncRecord.fieldKeys)
         XCTAssertEqual(SyncJournalStore.unrecognisedKeys(in: try JSONEncoder.keeper.encode(journal)), [])
     }
 
@@ -15275,3 +15298,1129 @@ final class TodayPullEngineTests: XCTestCase, @unchecked Sendable {
     }
 }
 #endif
+
+/// The Pendant's Bluetooth ID changes on the same iPhone while a download is unfinished, so its old ID never answers.
+@MainActor
+final class SetAsideDownloadTests: XCTestCase, @unchecked Sendable {
+    private let newID = UUID(uuidString: "0D2B9E44-7C35-4F0A-8E11-5A6B7C8D9E0F")!
+    private let otherID = UUID(uuidString: "3A7C5D21-94BE-4E6D-B0F2-1C2D3E4F5A6B")!
+
+    /// A download of pages 0 to 9 that stops after page 3. The search for its Pendant is still running.
+    private func interrupt(_ h: Harness) throws -> SyncRecord {
+        startSync(h, oldest: 0, newest: 9)
+        deliver(h, [0, 1, 2, 3])
+        h.radio.drop()
+        XCTAssertEqual(h.engine.phase, .finding)
+        return try XCTUnwrap(h.engine.journal.active)
+    }
+
+    /// The same, and the search ended without finding it.
+    private func miss(_ h: Harness) throws -> SyncRecord {
+        let record = try interrupt(h)
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.canSetDownloadAside)
+        return record
+    }
+
+    /// One complete sync of pages 0 to 9 with a Pendant the owner picks from the list.
+    private func syncChoosing(_ id: UUID, _ h: Harness, line: UInt = #line) {
+        XCTAssertEqual(h.engine.phase, .choosing, line: line)
+        h.radio.send(.found(id, "Test Pendant"))
+        h.engine.choose(id)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 0, newest: 9, request: UInt32(h.radio.commands.count))))
+        XCTAssertEqual(h.engine.phase, .receiving, line: line)
+        deliver(h, Array(0...9))
+        confirmStop(h, line: line)
+        XCTAssertEqual(h.engine.phase, .idle, line: line)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete, line: line)
+        XCTAssertEqual(h.engine.pendant?.id, id, line: line)
+    }
+
+    private func assertWaiting(_ h: Harness, _ record: SyncRecord, _ label: String = "", line: UInt = #line) {
+        XCTAssertEqual(h.engine.journal.active?.id, record.id, label, line: line)
+        XCTAssertNil(h.engine.journal.setAside, label, line: line)
+        XCTAssertTrue(h.engine.recoveryNeeded, label, line: line)
+        XCTAssertEqual(h.engine.pendant?.id, device, label, line: line)
+    }
+
+    private func assertSetAside(_ h: Harness, _ record: SyncRecord, _ label: String = "", line: UInt = #line) {
+        XCTAssertNil(h.engine.journal.active, label, line: line)
+        XCTAssertEqual(h.engine.journal.setAside?.map(\.id), [record.id], label, line: line)
+        XCTAssertEqual(h.engine.journal.setAside?.first?.batchMayBeActive, true, label, line: line)
+        XCTAssertFalse(h.engine.recoveryNeeded, label, line: line)
+        XCTAssertNil(h.engine.pendant, label, line: line)
+        XCTAssertFalse(h.engine.autoFreeAfterSync, label, line: line)
+    }
+
+    /// Before, Keeper only ever searched for the old ID, also after a relaunch.
+    func testAnUnansweredDownloadIsSetAsideAndTheNewIDSyncs() async throws {
+        for relaunched in [false, true] {
+            var h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            let record = try miss(h)
+            if relaunched {
+                h.close()
+                h = try Harness(root: h.root)
+                h.engine.launch()
+                XCTAssertFalse(h.engine.canSetDownloadAside, "this launch has not searched yet")
+                while h.engine.phase == .finding { h.scheduler.fire() }
+            }
+            h.engine.chooseDifferentPendant()
+            XCTAssertEqual(h.engine.phase, .idle, "Switch Pendant stays blocked")
+            XCTAssertTrue(h.engine.canSetDownloadAside)
+
+            let commands = h.radio.commands.count, connects = h.radio.connects.count, searches = h.radio.searches.count
+            h.engine.setDownloadAside()
+            XCTAssertEqual(h.radio.commands.count, commands, "nothing is sent")
+            XCTAssertEqual(h.radio.connects.count, connects)
+            XCTAssertEqual(h.radio.searches.count, searches)
+            assertSetAside(h, record)
+            XCTAssertEqual(h.engine.journal.setAside, [record], "exactly as unresolved as before")
+            XCTAssertEqual(h.engine.journal.history, [], "never an outcome")
+            XCTAssertNil(h.engine.journal.outstanding, "no page counts come from it")
+            XCTAssertFalse(h.engine.canSetDownloadAside)
+            XCTAssertNotNil(h.engine.setAsideNote)
+
+            h.engine.syncNow()
+            syncChoosing(newID, h)
+            XCTAssertEqual(h.radio.connects.last, newID)
+            XCTAssertEqual(h.engine.journal.setAside, [record], "still kept after another Pendant synced")
+            XCTAssertEqual(h.engine.journal.history.map(\.peripheral), [newID])
+        }
+    }
+
+    /// Choosing the old ID again goes through the interrupted download's own recovery, before any new download.
+    func testTheOldIDReturningFinishesItsDownloadFirst() async throws {
+        for relaunched in [false, true] {
+            var h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            let record = try miss(h)
+            h.engine.setDownloadAside()
+            h.engine.syncNow()
+            syncChoosing(newID, h)
+
+            h.engine.chooseDifferentPendant()
+            h.radio.send(.found(device, "Test Pendant"))
+            let commands = h.radio.commands.count
+            h.engine.choose(device)
+            XCTAssertEqual(h.engine.journal.active, record, "current again, as it was")
+            XCTAssertNil(h.engine.journal.setAside)
+            XCTAssertEqual(h.engine.pendant?.id, device)
+            XCTAssertTrue(h.engine.recoveryNeeded)
+            XCTAssertFalse(h.engine.canFreeArchivedBacklog)
+            XCTAssertEqual(h.engine.phase, .finding)
+            XCTAssertEqual(h.radio.searches.last?.wanted, device)
+            if relaunched {
+                h.engine.cancel()
+                h.close()
+                h = try Harness(root: h.root)
+                assertWaiting(h, record)
+                h.engine.syncNow()
+            } else { XCTAssertEqual(h.radio.commands.count, commands) }
+            h.radio.send(.found(device, "Test Pendant"))
+            h.radio.ready()
+            XCTAssertEqual(h.radio.commands.last, .stopBatch, "stopped before anything else")
+            confirmStop(h)
+            XCTAssertEqual(h.engine.journal.history.last?.id, record.id)
+            XCTAssertEqual(h.engine.journal.history.last?.result, .interrupted)
+            XCTAssertEqual(h.engine.phase, .connecting, "then Sync now continues")
+            h.radio.ready()
+            h.radio.send(.payload(status(oldest: 0, newest: 9, request: UInt32(h.radio.commands.count))))
+            deliver(h, Array(0...9))
+            confirmStop(h)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+            XCTAssertEqual(h.engine.lastOutcome?.replayed, 4, "pages saved before the interruption")
+        }
+    }
+
+    /// A set-aside ID can't be remembered or start a download in any other way.
+    func testASetAsideIDCannotBeUsedWithoutItsRecovery() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let record = try miss(h)
+        h.engine.setDownloadAside()
+        XCTAssertThrowsError(try h.store.remember(.init(id: device, name: "Synthetic")))
+        XCTAssertThrowsError(try h.store.begin(SyncRecord(id: UUID(), peripheral: device, window: record.window,
+                                                          started: h.clock.date, batchMayBeActive: true)))
+        XCTAssertThrowsError(try h.store.takeUpSetAside(.init(id: newID, name: "Synthetic")), "nothing set aside for it")
+        assertSetAside(h, record)
+    }
+
+    /// A second ID can be set aside too, and each one keeps its own record.
+    func testTwoIDsCanBeSetAside() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let first = try miss(h)
+        h.engine.setDownloadAside()
+        h.engine.syncNow()
+        h.radio.send(.found(newID, "Test Pendant"))
+        h.engine.choose(newID)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 0, newest: 9, request: UInt32(h.radio.commands.count))))
+        h.radio.respondToStart()
+        h.radio.drop()
+        h.scheduler.fire()
+        let second = try XCTUnwrap(h.engine.journal.active)
+        h.engine.setDownloadAside()
+        XCTAssertEqual(h.engine.journal.setAside, [first, second])
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.engine.choose(device)
+        XCTAssertEqual(h.engine.journal.active, first)
+        XCTAssertEqual(h.engine.journal.setAside, [second])
+    }
+
+    func testItIsOfferedOnlyAfterASearchMissedThePendant() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let record = try interrupt(h)
+        XCTAssertFalse(h.engine.canSetDownloadAside, "still searching")
+        h.engine.cancel()
+        XCTAssertFalse(h.engine.canSetDownloadAside, "the owner stopped the search")
+        h.engine.setDownloadAside()
+        assertWaiting(h, record, "not offered, so it does nothing")
+
+        h.radio.unavailable = "Bluetooth is off."
+        h.engine.syncNow()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertFalse(h.engine.canSetDownloadAside, "Bluetooth off says nothing about the Pendant")
+        h.radio.unavailable = nil
+        h.radio.searchState = .waitingForBluetooth
+        h.engine.syncNow()
+        while h.engine.phase == .finding { h.scheduler.fire() }
+        XCTAssertFalse(h.engine.canSetDownloadAside, "Bluetooth never became ready")
+        h.radio.searchState = .scanning
+
+        // iOS can hand back the saved Pendant without hearing it. Its connection request then never completes.
+        h.engine.stopInterruptedSync()
+        h.radio.send(.found(device, "Test Pendant"))
+        XCTAssertEqual(h.engine.phase, .connecting)
+        h.scheduler.fire()
+        XCTAssertFalse(h.engine.canSetDownloadAside, "the second search is running")
+        h.engine.cancel()
+        XCTAssertTrue(h.engine.canSetDownloadAside)
+
+        // It answers after all, although the attempt fails.
+        h.engine.stopInterruptedSync()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.link()
+        h.scheduler.fire()
+        h.engine.cancel()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertFalse(h.engine.canSetDownloadAside, "the old ID linked")
+        assertWaiting(h, record)
+    }
+
+    func testItIsNotOfferedWhileSomethingElseIsWrong() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let record = try miss(h)
+        h.engine.setProtectedDataAvailable(false)
+        XCTAssertFalse(h.engine.canSetDownloadAside, "locked iPhone")
+        h.engine.setProtectedDataAvailable(true)
+        XCTAssertTrue(h.engine.canSetDownloadAside)
+        h.engine.makeFreeing = { _, _ in throw StorageFreeingError.unavailable }
+        XCTAssertFalse(h.engine.canSetDownloadAside, "a pending storage-free request can't be ruled out")
+        h.close()
+        for fault in ["diskFull", "io"] {
+            let marker = h.archiveRoot.appending(path: ".fault")
+            try Data(fault.utf8).write(to: marker)
+            h = try Harness(root: h.root)
+            h.engine.launch()
+            while h.engine.phase == .finding { h.scheduler.fire() }
+            XCTAssertFalse(h.engine.archiveReady, fault)
+            XCTAssertFalse(h.engine.canSetDownloadAside, fault)
+            assertWaiting(h, record, fault)
+            h.close()
+            try FileManager.default.removeItem(at: marker)
+        }
+        // A damaged journal keeps a possibly active batch with no known pages.
+        try Data("{".utf8).write(to: h.root.appending(path: "Support/sync-journal.json"))
+        h = try Harness(root: h.root)
+        h.engine.launch()
+        while h.engine.phase == .finding { h.scheduler.fire() }
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.journal.active?.peripheral, device)
+        XCTAssertFalse(h.engine.canSetDownloadAside, "damaged journal")
+    }
+
+    /// Cancelling the dialog runs nothing: its one other button is the only caller.
+    func testOnlyTheConfirmedButtonSetsItAside() async throws {
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("App")
+        var calls = 0
+        for file in try FileManager.default.contentsOfDirectory(atPath: app.path) where file.hasSuffix(".swift") {
+            let text = try String(contentsOf: app.appendingPathComponent(file), encoding: .utf8)
+            calls += text.components(separatedBy: ".setDownloadAside()").count - 1
+        }
+        XCTAssertEqual(calls, 1)
+        let views = try String(contentsOf: app.appendingPathComponent("KeeperViews.swift"), encoding: .utf8)
+        XCTAssertTrue(views.contains("Button(\"Set aside\", role: .destructive) { engine.setDownloadAside() }"))
+        XCTAssertTrue(views.contains("if engine.canSetDownloadAside {"))
+        XCTAssertTrue(views.contains("Text(SyncEngine.setAsideWarning)"))
+        XCTAssertTrue(views.contains("Text(SyncEngine.storageWaitReason)"))
+    }
+
+    func testAFailedWriteLeavesTheDownloadWaiting() async throws {
+        let policy = FaultPolicy()
+        let h = try Harness(policy: policy)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let record = try miss(h)
+        policy.failJournal = true
+        h.engine.setDownloadAside()
+        assertWaiting(h, record)
+        XCTAssertNotNil(h.engine.interruptedSyncMessage)
+        policy.failJournal = false
+        XCTAssertTrue(h.engine.canSetDownloadAside, "it can be tried again")
+        h.engine.setDownloadAside()
+        assertSetAside(h, record)
+    }
+
+    /// Automatic sync waits for a chosen Pendant instead of alerting about, or looking for, the old one.
+    func testAutomaticSyncWaitsForAChosenPendant() async throws {
+        let services = AutomationSpy()
+        services.state = .init(enabled: true, qualified: true)
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        _ = try miss(h)
+        XCTAssertEqual(h.radio.standing, device)
+        h.radio.onConnection?(device, .connected)
+        XCTAssertFalse(h.engine.canSetDownloadAside, "it came back between attempts")
+        h.engine.cancel()
+        XCTAssertFalse(h.engine.canSetDownloadAside)
+        h.engine.stopInterruptedSync()
+        while h.engine.phase == .finding { h.scheduler.fire() }
+        XCTAssertTrue(h.engine.canSetDownloadAside)
+        h.engine.setDownloadAside()
+        XCTAssertNil(h.radio.standing)
+        let searches = h.radio.searches.count
+        h.clock.date += 86_400
+        for wake in AutoSyncScheduler.Trigger.allCases { h.engine.wakeAutomatic(wake) }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.searches.count, searches)
+    }
+
+    private func journalFile(_ root: URL) -> URL { root.appending(path: "Support/sync-journal.json") }
+
+    private func keptCopies(_ root: URL) throws -> [Data] {
+        let folder = root.appending(path: "Support")
+        return try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix("sync-journal-unreadable-") }
+            .map { try Data(contentsOf: folder.appending(path: $0)) }
+    }
+
+    private func edited(_ journal: SyncJournal, _ edit: (inout [String: Any]) throws -> Void) throws -> Data {
+        var top = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder.keeper.encode(journal)) as? [String: Any])
+        try edit(&top)
+        return try JSONSerialization.data(withJSONObject: top)
+    }
+
+    /// A journal with an unfinished download of the new ID, a finished one, missing pages, and downloads of two other
+    /// IDs set aside: the old ID's first.
+    private func crowdedJournal(_ h: Harness) throws -> SyncJournal {
+        let record = try miss(h)
+        h.engine.setDownloadAside()
+        h.engine.syncNow()
+        syncChoosing(newID, h)
+        var journal = h.engine.journal
+        var other = record
+        other.id = UUID()
+        other.peripheral = otherID
+        journal.setAside = [record, other]
+        journal.active = SyncRecord(id: UUID(), peripheral: newID, window: record.window, started: h.clock.date, batchMayBeActive: true)
+        // Pages the archive doesn't have, so they stay missing.
+        let window = SyncWindow(oldest: 20, newest: 29, session: 3, freePages: 99_990, totalPages: 100_000)
+        journal.outstanding = [.init(id: UUID(), peripheral: newID, window: window, gaps: [.init(first: 25, last: 26)])]
+        h.close()
+        return try JSONDecoder.keeper.decode(SyncJournal.self, from: JSONEncoder.keeper.encode(journal))
+    }
+
+    /// Damage in one entry never costs another record, and its ID stays blocked whenever it can be read.
+    func testADamagedSetAsideEntryCostsNothingElse() async throws {
+        let base = try Harness()
+        defer { try? FileManager.default.removeItem(at: base.root) }
+        let journal = try crowdedJournal(base)
+        let reversed: [String: Any] = ["oldest": 9, "newest": 0, "session": 3]
+        let kinds: [(name: String, blocked: Bool, edit: (inout [String: Any]) -> Any)] = [
+            ("lost ID", true, { $0["id"] = nil; return $0 }),
+            ("unreadable ID", true, { $0["id"] = "x"; return $0 }),
+            ("lost start time", true, { $0["started"] = nil; return $0 }),
+            ("window of the wrong type", true, { $0["window"] = 7; return $0 }),
+            ("null window", true, { $0["window"] = NSNull(); return $0 }),
+            ("lost window of a started batch", true, { $0["window"] = nil; $0["startConfirmed"] = true; return $0 }),
+            ("lost window of a verified batch", true, { $0["window"] = nil; $0["verified"] = true; return $0 }),
+            ("reversed window", true, { $0["window"] = ($0["window"] as? [String: Any] ?? [:]).merging(reversed) { $1 }; return $0 }),
+            ("not active", true, { $0["batchMayBeActive"] = false; return $0 }),
+            ("damaged window key", true, { $0["windw"] = $0.removeValue(forKey: "window"); return $0 }),
+            ("unknown key", true, { $0["verifie"] = true; return $0 }),
+            ("lost peripheral", false, { $0["peripheral"] = nil; return $0 }),
+            ("unreadable peripheral", false, { $0["peripheral"] = "6F1C2A90"; return $0 }),
+            ("not a record", false, { _ in "x" }),
+        ]
+        for kind in kinds {
+            let bytes = try edited(journal) { top in
+                var saved = try XCTUnwrap(top["setAside"] as? [Any])
+                var first = try XCTUnwrap(saved[0] as? [String: Any])
+                saved[0] = kind.edit(&first)
+                top["setAside"] = saved
+            }
+            try bytes.write(to: journalFile(base.root))
+            let before = try keptCopies(base.root).count
+            let h = try Harness(root: base.root)
+            defer { h.close() }
+            XCTAssertNil(h.engine.journalProblem, kind.name)
+            let loaded = h.engine.journal
+            XCTAssertEqual(loaded.active?.id, journal.active?.id, kind.name)
+            XCTAssertEqual(loaded.active?.window, journal.active?.window, kind.name)
+            XCTAssertEqual(loaded.history, journal.history, kind.name)
+            XCTAssertEqual(loaded.outstanding, journal.outstanding, kind.name)
+            XCTAssertEqual(loaded.pendant, journal.pendant, kind.name)
+            XCTAssertEqual(loaded.setAside?.last, journal.setAside?.last, "\(kind.name): the healthy one is untouched")
+            XCTAssertEqual(loaded.setAside?.count, kind.blocked ? 2 : 1, kind.name)
+            XCTAssertEqual(loaded.isSetAside(device), kind.blocked, kind.name)
+            XCTAssertTrue(loaded.setAside?.allSatisfy(\.batchMayBeActive) == true, kind.name)
+            XCTAssertTrue(loaded.storageLockIsPending, kind.name)
+            let copies = try keptCopies(base.root)
+            XCTAssertEqual(copies.count, before + 1, kind.name)
+            XCTAssertTrue(copies.contains(bytes), "\(kind.name): kept byte for byte")
+            h.engine.reloadJournal()
+            XCTAssertEqual(try keptCopies(base.root).count, before + 1, "\(kind.name): repaired once")
+            XCTAssertEqual(h.engine.journal.setAside, loaded.setAside, kind.name)
+        }
+        // One record where the list should be: its ID can still be read.
+        try edited(journal) { $0["setAside"] = try XCTUnwrap($0["setAside"] as? [Any])[0] }.write(to: journalFile(base.root))
+        let single = try Harness(root: base.root)
+        XCTAssertEqual(single.engine.journal.setAside, [try XCTUnwrap(journal.setAside)[0]])
+        XCTAssertEqual(single.engine.journal.active?.id, journal.active?.id)
+        XCTAssertTrue(single.engine.journal.storageLockIsPending)
+        single.close()
+        try edited(journal) { $0["setAside"] = 7 }.write(to: journalFile(base.root))
+        let h = try Harness(root: base.root)
+        defer { h.close() }
+        XCTAssertEqual(h.engine.journal.active?.id, journal.active?.id)
+        XCTAssertEqual(h.engine.journal.history, journal.history)
+        XCTAssertNil(h.engine.journal.setAside)
+        XCTAssertTrue(h.engine.journal.storageLockIsPending)
+    }
+
+    /// Damage elsewhere replaces the journal as on `main`, but the IDs set aside stay blocked.
+    func testDamageElsewhereKeepsWhatIsSetAside() async throws {
+        let base = try Harness()
+        defer { try? FileManager.default.removeItem(at: base.root) }
+        let journal = try crowdedJournal(base)
+        try edited(journal) { $0["history"] = 7 }.write(to: journalFile(base.root))
+        let h = try Harness(root: base.root)
+        defer { h.close() }
+        XCTAssertEqual(h.engine.journal.active?.peripheral, newID)
+        XCTAssertNil(h.engine.journal.active?.window)
+        XCTAssertEqual(h.engine.journal.setAside, journal.setAside)
+        XCTAssertTrue(h.engine.journal.storageLockIsPending)
+    }
+
+    /// The recorder file still names the ID that was set aside, so the replacement asks for that one. It keeps its known
+    /// pages, stays held, and can be set aside again after a relaunch.
+    func testDamageElsewhereKeepsThePagesOfTheIDTheRecorderFileNames() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let record = try miss(h)
+        h.engine.setDownloadAside()
+        h.close()
+        try edited(h.engine.journal) { $0["history"] = 7 }.write(to: journalFile(h.root))
+        h = try Harness(root: h.root)
+        XCTAssertEqual(h.engine.journal.active?.peripheral, device)
+        XCTAssertEqual(h.engine.journal.active?.window, record.window)
+        XCTAssertEqual(h.engine.journal.active?.held, true)
+        XCTAssertNotEqual(h.engine.journal.active?.startConfirmed, true)
+        XCTAssertNil(h.engine.journal.setAside)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertTrue(h.engine.journal.storageLockIsPending)
+    }
+
+    /// Two records that share a sync's ID, which only damage can cause, are still two blocked Pendants, and neither's
+    /// result can be recorded for the other.
+    func testChoosingOneIDNeverUnblocksAnother() async throws {
+        let base = try Harness()
+        defer { try? FileManager.default.removeItem(at: base.root) }
+        var journal = try crowdedJournal(base)
+        let first = try XCTUnwrap(journal.setAside?[0].id)
+        journal.setAside?[1].id = first
+        let missing = try XCTUnwrap(journal.outstanding?.first).id
+        XCTAssertFalse(journal.history.contains { $0.id == missing }, "its history row is gone")
+        for shared in [try XCTUnwrap(journal.active).id, try XCTUnwrap(journal.history.last).id, missing] {
+            var damaged = journal
+            damaged.setAside?[0].id = shared
+            try JSONEncoder.keeper.encode(damaged).write(to: journalFile(base.root))
+            let h = try Harness(root: base.root)
+            defer { h.close() }
+            let loaded = h.engine.journal
+            XCTAssertEqual(loaded.setAside?.map(\.peripheral), [device, otherID])
+            XCTAssertEqual(loaded.setAside?.map(\.window), journal.setAside?.map(\.window))
+            XCTAssertFalse(loaded.isSetAside(newID))
+            XCTAssertNotEqual(loaded.setAside?[0].id, shared)
+            XCTAssertEqual(loaded.active?.id, journal.active?.id)
+            XCTAssertEqual(loaded.history, journal.history)
+            XCTAssertEqual(loaded.outstanding, journal.outstanding)
+            XCTAssertTrue(loaded.storageLockIsPending)
+        }
+        journal.active = nil
+        try JSONEncoder.keeper.encode(journal).write(to: journalFile(base.root))
+        let h = try Harness(root: base.root)
+        defer { h.close() }
+        XCTAssertEqual(Set(try XCTUnwrap(h.engine.journal.setAside).map(\.id)).count, 2)
+        XCTAssertTrue(h.engine.journal.storageLockIsPending)
+        let kept = try keptCopies(base.root).count, repaired = h.engine.journal.setAside
+        h.engine.reloadJournal()
+        XCTAssertEqual(try keptCopies(base.root).count, kept, "repaired once")
+        XCTAssertEqual(h.engine.journal.setAside, repaired)
+        try h.store.takeUpSetAside(.init(id: device, name: "Test Pendant"))
+        XCTAssertEqual(h.store.journal.active?.peripheral, device)
+        XCTAssertTrue(h.store.journal.isSetAside(otherID))
+        XCTAssertThrowsError(try h.store.remember(.init(id: otherID, name: "Other")))
+    }
+
+    /// Contradictions are damage too. Every ID involved stays blocked, once.
+    func testAContradictionKeepsEveryIDBlockedOnce() async throws {
+        let base = try Harness()
+        defer { try? FileManager.default.removeItem(at: base.root) }
+        let journal = try crowdedJournal(base)
+        let saved = try XCTUnwrap(journal.setAside), active = try XCTUnwrap(journal.active)
+        var both = saved[0]
+        both.id = UUID()
+        both.peripheral = newID
+        let vague = SyncRecord(id: UUID(), peripheral: device, window: nil, started: base.clock.date, batchMayBeActive: true)
+        let cases: [(name: String, edit: (inout SyncJournal) -> Void, setAside: [SyncRecord], active: UUID?, chosen: UUID?)] = [
+            ("current and set aside", { $0.setAside = [both] + saved }, saved, active.id, newID),
+            ("twice", { $0.setAside = [vague] + saved }, saved, active.id, newID),
+            ("the current Pendant", { $0.active = nil; $0.setAside = [both] + saved }, [both] + saved, nil, nil),
+        ]
+        for item in cases {
+            var damaged = journal
+            item.edit(&damaged)
+            try JSONEncoder.keeper.encode(damaged).write(to: journalFile(base.root))
+            let before = try keptCopies(base.root).count
+            let h = try Harness(root: base.root)
+            defer { h.close() }
+            XCTAssertNil(h.engine.journalProblem, item.name)
+            XCTAssertEqual(h.engine.journal.setAside, item.setAside, item.name)
+            XCTAssertEqual(h.engine.journal.active?.id, item.active, item.name)
+            XCTAssertEqual(h.engine.recoveryNeeded, item.active != nil, item.name)
+            XCTAssertEqual(h.engine.pendant?.id, item.chosen, item.name)
+            XCTAssertEqual(h.engine.journal.history, journal.history, item.name)
+            XCTAssertTrue(h.engine.journal.storageLockIsPending, item.name)
+            XCTAssertEqual(try keptCopies(base.root).count, before + 1, item.name)
+        }
+    }
+
+    /// An ID blocked by a damaged entry goes through the usual stop and check when it is chosen, then syncs.
+    func testABlockedIDWithUnknownPagesRecoversWhenChosen() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        _ = try miss(h)
+        h.engine.setDownloadAside()
+        h.close()
+        try edited(h.engine.journal) { $0["setAside"] = [["peripheral": device.uuidString]] }.write(to: journalFile(h.root))
+        h = try Harness(root: h.root)
+        XCTAssertNotNil(h.engine.setAsideNote)
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.engine.choose(device)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        XCTAssertEqual(h.radio.commands, [.stopBatch], "stopped before anything else")
+        confirmStop(h)
+        XCTAssertNil(h.engine.journal.active)
+        XCTAssertEqual(h.engine.phase, .connecting, "then Sync now continues")
+    }
+
+    /// Damage found by any load isn't something setting aside may hide, also once the journal has been rewritten.
+    func testItIsNotOfferedAfterADamagedJournal() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let record = try miss(h)
+        h.close()
+        try edited(h.engine.journal) { $0["histry"] = [] as [Any] }.write(to: journalFile(h.root))
+        h = try Harness(root: h.root)
+        for round in 0..<2 {
+            h.engine.stopInterruptedSync()
+            while h.engine.phase == .finding { h.scheduler.fire() }
+            XCTAssertNotNil(h.engine.journal.active?.window)
+            XCTAssertFalse(h.engine.canSetDownloadAside, "round \(round)")
+            h.engine.setDownloadAside()
+            assertWaiting(h, record)
+            try JSONEncoder.keeper.encode(h.engine.journal).write(to: journalFile(h.root))
+            h.engine.reloadJournal()
+        }
+    }
+
+    /// Nor for a later download in the same session, after the damaged journal was replaced or repaired.
+    func testItIsNotOfferedForALaterDownloadAfterDamage() async throws {
+        for damaged in [#"{"#, #"{"version":1,"history":[],"events":[],"setAside":["x"]}"#] {
+            var h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            _ = try miss(h)
+            h.close()
+            try Data(damaged.utf8).write(to: journalFile(h.root))
+            h = try Harness(root: h.root)
+            XCTAssertEqual(try keptCopies(h.root).count, 1, damaged)
+            if h.engine.recoveryNeeded {
+                h.engine.stopInterruptedSync()
+                h.radio.send(.found(device, "Test Pendant"))
+                h.radio.ready()
+                confirmStop(h)
+            }
+            XCTAssertEqual(h.engine.phase, .idle, damaged)
+            _ = try interrupt(h)
+            h.scheduler.fire()
+            XCTAssertEqual(h.engine.phase, .idle, damaged)
+            XCTAssertNotNil(h.engine.journal.active?.window, damaged)
+            XCTAssertFalse(h.engine.canSetDownloadAside, damaged)
+        }
+    }
+
+    func testTheNoteNamesOneOrSeveral() async throws {
+        let base = try Harness()
+        defer { try? FileManager.default.removeItem(at: base.root) }
+        var journal = try crowdedJournal(base)
+        for count in [2, 1] {
+            journal.setAside = Array(try XCTUnwrap(journal.setAside).prefix(count))
+            try JSONEncoder.keeper.encode(journal).write(to: journalFile(base.root))
+            let h = try Harness(root: base.root)
+            defer { h.close() }
+            let note = try XCTUnwrap(h.engine.setAsideNote)
+            XCTAssertEqual(note, count == 1 ? "Unfinished download set aside: …\(device.uuidString.suffix(6)). If that Pendant appears again, choose it to finish."
+                : "Unfinished downloads set aside: …\(device.uuidString.suffix(6)), …\(otherID.uuidString.suffix(6)). If one of these Pendants appears again, choose it to finish.")
+        }
+    }
+
+    /// A journal without the field, as `main` writes it, loads as before, and one with nothing set aside is unchanged.
+    func testAJournalWithoutSetAsideDownloadsIsUnchanged() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let record = try miss(h)
+        let file = h.root.appending(path: "Support/sync-journal.json")
+        func keys() throws -> Set<String> {
+            Set(try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]).keys)
+        }
+        XCTAssertFalse(try keys().contains("setAside"))
+        XCTAssertEqual(try JSONDecoder.keeper.decode(SyncJournal.self, from: Data(contentsOf: file)).active?.id, record.id)
+        h.engine.setDownloadAside()
+        // What `main` knows (its `SyncJournal.fieldKeys`): the one new key is what makes it lock storage freeing.
+        let main: Set<String> = ["version", "pendant", "active", "history", "events", "outstanding", "storageLockPending", "storageLockIncident"]
+        XCTAssertEqual(try keys().subtracting(main), ["setAside"])
+        XCTAssertEqual(SyncJournalStore.unrecognisedKeys(in: try Data(contentsOf: file)), [])
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.engine.choose(device)
+        XCTAssertFalse(try keys().contains("setAside"), "gone once nothing is set aside")
+    }
+
+    /// Damage inside a set-aside record locks storage freeing, as in the active one.
+    func testAnUnknownKeyInASetAsideRecordIsNoticed() async throws {
+        let json = #"{"version":1,"setAside":[{"id":"x","verifie":true}],"active":{"windw":1}}"#
+        XCTAssertEqual(SyncJournalStore.unrecognisedKeys(in: Data(json.utf8)), ["active.windw", "setAside.verifie"])
+    }
+
+    #if SWIFT_PACKAGE
+    private func copyOf(_ root: URL) throws -> URL {
+        let copy = root.deletingLastPathComponent().appending(path: "PendantKeeper-" + UUID().uuidString)
+        try FileManager.default.copyItem(at: root, to: copy)
+        return copy
+    }
+
+    /// Ends the process after every write of setting aside, and of choosing the old ID again. Each relaunch finds the
+    /// download either waiting or set aside, never both, and Auto-free off. `held` ends the batch before its START was
+    /// confirmed, which adds the storage-freeing lock's own write.
+    func testAKillAtAnyWriteLeavesOneState() async throws {
+        for held in [false, true] {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.syncNow()
+            syncChoosing(device, h)
+            h.engine.setAutoFreeAfterSync(true)
+            XCTAssertTrue(h.engine.autoFreeAfterSync)
+            if held { h.radio.startResponse = .held }
+            startSync(h, oldest: 0, newest: 9)
+            h.radio.respondToStart()
+            h.radio.drop()
+            while h.engine.phase == .finding { h.scheduler.fire() }
+            let record = try XCTUnwrap(h.engine.journal.active)
+            XCTAssertEqual(record.held, held)
+            XCTAssertTrue(h.engine.canSetDownloadAside)
+
+            let autoFree = "Support/auto-free-setting.json"
+            var points = [try copyOf(h.root)]
+            defer { points.forEach { try? FileManager.default.removeItem(at: $0) } }
+            h.store.afterCommit = { _ in (try? self.copyOf(h.root)).map { points.append($0) } }
+            h.engine.setDownloadAside()
+            assertSetAside(h, record)
+            XCTAssertEqual(points.count, held ? 3 : 2, "every journal write")
+            // Only the Auto-free setting was written.
+            let first = try copyOf(points[0])
+            try Data(contentsOf: h.root.appending(path: autoFree)).write(to: first.appending(path: autoFree))
+            points.insert(first, at: 1)
+            for (index, point) in points.enumerated() {
+                let r = try Harness(root: point)
+                defer { r.close() }
+                let label = "held \(held), write \(index)"
+                XCTAssertEqual(r.engine.autoFreeAfterSync, index == 0, label)
+                if index == points.count - 1 {
+                    assertSetAside(r, record, label)
+                    r.engine.syncNow()
+                    XCTAssertEqual(r.engine.phase, .choosing, label)
+                } else {
+                    assertWaiting(r, record, label)
+                    r.engine.syncNow()
+                    XCTAssertEqual(r.radio.searches.last?.wanted, device, label)
+                }
+            }
+
+            var returns: [URL] = []
+            defer { returns.forEach { try? FileManager.default.removeItem(at: $0) } }
+            h.store.afterCommit = { _ in (try? self.copyOf(h.root)).map { returns.append($0) } }
+            h.engine.syncNow()
+            h.radio.send(.found(device, "Test Pendant"))
+            h.engine.choose(device)
+            h.store.afterCommit = nil
+            XCTAssertEqual(returns.count, 1)
+            // The recorder's own file is written before the journal: with only that one, it is still set aside.
+            let before = try copyOf(try XCTUnwrap(points.last))
+            returns.insert(before, at: 0)
+            try JSONEncoder().encode(device).write(to: before.appending(path: "Support/batch-recorder.json"))
+            for (index, point) in returns.enumerated() {
+                let r = try Harness(root: point)
+                defer { r.close() }
+                if index == 0 { assertSetAside(r, record, "held \(held)") } else { assertWaiting(r, record, "held \(held)") }
+            }
+        }
+    }
+
+    private struct DirectorySyncFailed: Error {}
+
+    /// Fails write `number` from now on: before its rename (`landed` false, any file in `Support`), or after the rename of
+    /// a journal write, when only the directory sync is lost.
+    private func failWrite(_ number: Int, landed: Bool, _ h: Harness, _ policy: NthWritePolicy) {
+        policy.failing = landed ? 0 : number
+        var left = number
+        h.store.directorySyncFault = !landed ? nil : {
+            left -= 1
+            if left == 0 { throw DirectorySyncFailed() }
+        }
+    }
+
+    private func settle(_ h: Harness) {
+        for _ in 0..<20 where h.engine.phase != .idle && h.engine.phase != .choosing {
+            if h.engine.phase == .disconnecting { h.radio.send(.disconnected(nil)) }
+            else if h.engine.phase == .finding { h.scheduler.fire() }
+            else { h.engine.cancel() }
+        }
+    }
+
+    /// Any write of setting aside, or of choosing a Pendant, fails before or after its rename. What Keeper goes by is
+    /// what is on disk, so nothing that follows, a second failure included, makes the journal unreadable or unblocks the
+    /// old ID.
+    func testAFailedWriteNeverSplitsMemoryFromDisk() async throws {
+        enum Step: CaseIterable { case aside, asideHeld, returning, newPendant }
+        enum Next: Hashable { case choose(Int, landed: Bool), automatic, relaunch }
+        let followers: [Next] = [.automatic, .relaunch] + [false, true].flatMap { l in (1...3).map { .choose($0, landed: l) } }
+        var failures: [Step: Int] = [:]
+        for step in Step.allCases {
+            for landed in [false, true] {
+                for next in followers {
+                    for number in 1...6 {
+                        let label = "\(step), landed \(landed), write \(number), then \(next)"
+                        let policy = NthWritePolicy(), services = AutomationSpy()
+                        services.state = .init(enabled: true, qualified: true)
+                        let h = try Harness(policy: policy, services: services)
+                        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+                        h.engine.launch()
+                        if step == .asideHeld {
+                            h.radio.startResponse = .held
+                            startSync(h, oldest: 0, newest: 9)
+                            h.radio.respondToStart()
+                            h.radio.drop()
+                            while h.engine.phase == .finding { h.scheduler.fire() }
+                            h.radio.startResponse = .success
+                        } else { _ = try miss(h) }
+                        XCTAssertTrue(h.engine.canSetDownloadAside, label)
+                        if step == .returning || step == .newPendant {
+                            h.engine.setDownloadAside()
+                            h.engine.syncNow()
+                            if step == .returning {
+                                syncChoosing(newID, h)
+                                h.engine.chooseDifferentPendant()
+                            }
+                            h.radio.send(.found(step == .returning ? device : newID, "Test Pendant"))
+                        }
+                        failWrite(number, landed: landed, h, policy)
+                        let commands = h.radio.commands.count, connects = h.radio.connects.count
+                        switch step {
+                        case .aside, .asideHeld: h.engine.setDownloadAside()
+                        case .returning: h.engine.choose(device)
+                        case .newPendant: h.engine.choose(newID)
+                        }
+                        let failed = step == .returning || step == .newPendant ? h.engine.phase != .connecting && h.engine.phase != .finding
+                            : landed ? h.engine.recoveryNeeded || number <= (step == .asideHeld ? 2 : 1) : policy.failing == 0
+                        failWrite(0, landed: false, h, policy)
+                        guard failed else { break }
+                        failures[step, default: 0] += 1
+                        settle(h)
+                        XCTAssertEqual(h.engine.phase, .idle, label)
+                        XCTAssertEqual(h.radio.commands.count, commands, "\(label): nothing is sent")
+                        XCTAssertEqual(h.radio.connects.count, connects, "\(label): nothing is connected")
+
+                        func check(_ engine: SyncEngine, _ moment: String, line: UInt = #line) throws {
+                            XCTAssertNil(engine.journalProblem, "\(label), \(moment)", line: line)
+                            XCTAssertEqual(try JSONEncoder.keeper.encode(engine.journal), try Data(contentsOf: journalFile(h.root)),
+                                           "\(label), \(moment): memory is what is on disk", line: line)
+                            XCTAssertTrue(engine.journal.active?.peripheral == device || engine.journal.isSetAside(device),
+                                          "\(label), \(moment): the old ID is blocked", line: line)
+                            XCTAssertEqual(engine.recoveryNeeded, engine.journal.active != nil, "\(label), \(moment)", line: line)
+                            XCTAssertEqual(engine.pendant?.id, engine.journal.pendant?.id, "\(label), \(moment)", line: line)
+                        }
+                        try check(h.engine, "after the failure")
+                        XCTAssertEqual(h.radio.standing, h.engine.recoveryNeeded ? device : h.engine.pendant?.id, label)
+
+                        switch next {
+                        case .relaunch: break
+                        case .automatic:
+                            h.clock.date += 86_400
+                            for wake in AutoSyncScheduler.Trigger.allCases { h.engine.wakeAutomatic(wake) }
+                            settle(h)
+                            XCTAssertEqual(h.radio.commands.count, commands, label)
+                            try check(h.engine, "after automatic sync")
+                        case let .choose(second, secondLanded):
+                            h.engine.chooseDifferentPendant()
+                            XCTAssertEqual(h.engine.phase == .choosing, !h.engine.recoveryNeeded, "\(label): blocked while it waits")
+                            guard h.engine.phase == .choosing else { break }
+                            h.radio.send(.found(newID, "Test Pendant"))
+                            failWrite(second, landed: secondLanded, h, policy)
+                            h.engine.choose(newID)
+                            let chosen = h.engine.phase == .connecting
+                            if chosen {
+                                h.radio.ready()
+                                h.radio.send(.payload(status(oldest: 0, newest: 9, request: UInt32(h.radio.commands.count))))
+                                h.radio.drop()
+                            }
+                            settle(h)
+                            failWrite(0, landed: false, h, policy)
+                            if !chosen { try check(h.engine, "after the second failure") }
+                        }
+                        h.close()
+                        let r = try Harness(root: h.root)
+                        defer { r.close() }
+                        try check(r.engine, "relaunched")
+                        if r.engine.recoveryNeeded { r.engine.syncNow() } else {
+                            r.engine.chooseDifferentPendant()
+                            XCTAssertEqual(r.engine.phase, .choosing, label)
+                            r.radio.send(.found(device, "Test Pendant"))
+                            r.engine.choose(device)
+                        }
+                        XCTAssertEqual(r.radio.searches.last?.wanted, r.engine.journal.active?.peripheral, "\(label): its recovery comes first")
+                    }
+                }
+            }
+        }
+        // Eight followers for each failed write. Setting aside: the setting (before its rename only), the journal, and the
+        // diagnostics file after it is done; held adds the lock's journal write. Choosing the old ID: the recorder's file
+        // (before its rename only) and the journal. A new Pendant: the journal.
+        XCTAssertEqual(failures, [.aside: 32, .asideHeld: 48, .returning: 24, .newPendant: 16])
+    }
+
+    /// The journal can't be read back either: as for any unreadable journal, nothing runs until Retry reads it.
+    func testAFailedWriteThatCannotBeReadBackBlocksEverything() async throws {
+        for choosing in [false, true] {
+            let services = AutomationSpy()
+            services.state = .init(enabled: true, qualified: true)
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            let record = try miss(h)
+            if choosing {
+                h.engine.setDownloadAside()
+                h.engine.syncNow()
+                h.radio.send(.found(device, "Test Pendant"))
+            }
+            let file = journalFile(h.root), away = h.root.appending(path: "away.json")
+            h.store.directorySyncFault = {
+                try FileManager.default.moveItem(at: file, to: away)
+                try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+                throw DirectorySyncFailed()
+            }
+            if choosing { h.engine.choose(device) } else { h.engine.setDownloadAside() }
+            h.store.directorySyncFault = nil
+            settle(h)
+            let label = "choosing \(choosing)"
+            XCTAssertNotNil(h.engine.journalProblem, label)
+            XCTAssertNil(h.radio.standing, label)
+            XCTAssertFalse(h.engine.canSync, label)
+            let searches = h.radio.searches.count
+            h.clock.date += 86_400
+            for wake in AutoSyncScheduler.Trigger.allCases where wake != .unlock { h.engine.wakeAutomatic(wake) }
+            h.engine.syncNow()
+            h.engine.stopInterruptedSync()
+            h.engine.checkOnFreshConnection()
+            h.engine.chooseDifferentPendant()
+            XCTAssertEqual(h.engine.phase, .idle, label)
+            XCTAssertEqual(h.radio.searches.count, searches, label)
+
+            try FileManager.default.removeItem(at: file)
+            try FileManager.default.moveItem(at: away, to: file)
+            h.engine.reloadJournal()
+            XCTAssertNil(h.engine.journalProblem, label)
+            if choosing { assertWaiting(h, record, label) } else { assertSetAside(h, record, label) }
+        }
+    }
+
+    /// The new ID's own download starts, and that write lands although it fails. Choosing the old ID next must not leave
+    /// the recorder's file naming one ID while the journal on disk has the other's download active.
+    func testAFailedStartNeverMakesTheJournalUnreadable() async throws {
+        for number in 1...4 {
+            let policy = NthWritePolicy()
+            let h = try Harness(policy: policy)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            _ = try miss(h)
+            h.engine.setDownloadAside()
+            h.engine.syncNow()
+            h.radio.send(.found(newID, "Test Pendant"))
+            h.engine.choose(newID)
+            h.radio.ready()
+            failWrite(1, landed: true, h, policy)
+            h.radio.send(.payload(status(oldest: 0, newest: 9, request: UInt32(h.radio.commands.count))))
+            XCTAssertNotEqual(h.radio.commands.last, .startBatch)
+            settle(h)
+            let onDisk = try JSONDecoder.keeper.decode(SyncJournal.self, from: Data(contentsOf: journalFile(h.root)))
+            XCTAssertEqual(onDisk.active?.peripheral, newID, "it landed")
+            h.engine.chooseDifferentPendant()
+            h.radio.send(.found(device, "Test Pendant"))
+            failWrite(number, landed: false, h, policy)
+            h.engine.choose(device)
+            settle(h)
+            XCTAssertNil(h.engine.journalProblem, "write \(number)")
+            h.close()
+            let r = try Harness(root: h.root)
+            defer { r.close() }
+            XCTAssertNil(r.engine.journalProblem, "write \(number)")
+            XCTAssertTrue(r.engine.journal.active?.peripheral == device || r.engine.journal.isSetAside(device), "write \(number)")
+        }
+    }
+
+    /// The coordinator's own state save failed: storage freeing needs a relaunch first, so this isn't offered.
+    func testItIsNotOfferedWhileFreeingIsFaulted() async throws {
+        let f = try StorageSyncFixture()
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.passFirstTrial()
+        h.clock.date += 601
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 33)
+        h.radio.respondToStart()
+        h.radio.drop()
+        while h.engine.phase == .finding { h.scheduler.fire() }
+        XCTAssertTrue(h.engine.canSetDownloadAside)
+        let state = h.archiveRoot.appending(path: "storage-freeing/state.json")
+        let saved = try Data(contentsOf: state)
+        try FileManager.default.removeItem(at: state)
+        try FileManager.default.createDirectory(at: state.appending(path: "x"), withIntermediateDirectories: true)
+        try h.store.deferStorageLock("Synthetic lock")
+        h.engine.reloadJournal()
+        try FileManager.default.removeItem(at: state)
+        try saved.write(to: state)
+        h.engine.reloadJournal()
+        XCTAssertNil(h.engine.journal.storageLockPending, "recorded")
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertFalse(h.engine.storagePending)
+        XCTAssertFalse(h.engine.canSetDownloadAside)
+    }
+
+    /// A damaged set-aside entry takes the permit of an ID that passed its trial.
+    func testADamagedEntryLocksFreeing() async throws {
+        let f = try StorageSyncFixture()
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.passFirstTrial()
+        let permit = h.root.appending(path: "Support/Archive/storage-freeing/owner-trial.permit")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: permit.path))
+        try edited(h.engine.journal) { $0["setAside"] = ["x"] }.write(to: journalFile(h.root))
+        h.engine.reloadJournal()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: permit.path))
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        XCTAssertNil(h.engine.journal.storageLockPending, "recorded by the coordinator")
+    }
+
+    /// The old ID passed its trial and has Auto-free on. The new one frees nothing, also after its copies are old
+    /// enough and after a relaunch. The old one is stopped and checked first; then, as the confirmation says, its passed
+    /// trial still counts, so its follow-up sync frees space again although Auto-free stays off.
+    func testNothingAboutFreeingCarriesOver() async throws {
+        let f = try StorageSyncFixture()
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.passFirstTrial()
+        h.engine.setAutoFreeAfterSync(true)
+        XCTAssertTrue(h.engine.autoFreeAfterSync)
+        h.clock.date += 601
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 33)
+        XCTAssertEqual(h.engine.phase, .receiving)
+        h.radio.respondToStart()
+        h.radio.drop()
+        while h.engine.phase == .finding { h.scheduler.fire() }
+        XCTAssertTrue(h.engine.canSetDownloadAside)
+        let record = try XCTUnwrap(h.engine.journal.active)
+        h.engine.setDownloadAside()
+        assertSetAside(h, record)
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        XCTAssertFalse(h.engine.canStartStorageTrial, "no Pendant is chosen")
+
+        for round in 0..<3 {
+            h.engine.syncNow()
+            f.connect(newID)
+            f.reply(oldest: 33)
+            f.deliverAndStop(oldest: 33)
+            try await f.until("new ID, sync \(round)") { h.engine.phase == .idle && h.engine.canSync }
+            XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+            XCTAssertEqual(f.writes, [32], "nothing is freed for the new ID")
+            XCTAssertFalse(h.engine.storageTrialPassed)
+            XCTAssertFalse(h.engine.autoFreeAfterSync)
+            h.clock.date += 86_401
+        }
+        XCTAssertTrue(h.engine.canStartStorageTrial, "a new trial is needed, as for any new Pendant")
+
+        let copy = try copyOf(h.root)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        let r = try StorageSyncFixture(root: copy, date: h.clock.date)
+        defer { r.h.close() }
+        try await r.until("relaunched") { r.h.engine.library != nil && !r.h.engine.maintainingStorage }
+        XCTAssertEqual(r.h.engine.pendant?.id, newID)
+        XCTAssertFalse(r.h.engine.storageTrialPassed)
+        XCTAssertFalse(r.h.engine.autoFreeAfterSync)
+
+        h.engine.chooseDifferentPendant()
+        h.radio.send(.found(device, "Synthetic"))
+        h.engine.choose(device)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertFalse(h.engine.canStartStorageTrial)
+        XCTAssertFalse(h.engine.canFreeArchivedBacklog)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        XCTAssertEqual(h.radio.commands.last, .stopBatch)
+        XCTAssertEqual(f.writes, [32])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.journal.history.last?.id, record.id)
+        XCTAssertEqual(h.engine.phase, .connecting, "then Sync now continues")
+        h.radio.ready()
+        f.reply(oldest: 33)
+        XCTAssertEqual(f.writes, [32], "nothing is freed before its copies are checked again")
+        let count = h.radio.commands.count
+        f.deliverAndStop(oldest: 33)
+        let pre = try await f.waitForGET(after: count + 2)
+        XCTAssertFalse(h.engine.autoFreeAfterSync)
+        h.radio.send(.statusWritten(pre))
+        f.reply(oldest: 33)
+        try await f.until("the passed trial frees again") { f.writes.count == 2 }
+        XCTAssertTrue(h.engine.storageTrialPassed)
+        XCTAssertTrue(SyncEngine.setAsideWarning.contains("If it had passed the storage-free trial, it then goes on freeing space by itself."))
+        h.engine.cancel()
+        try await f.until("stopped") { h.engine.phase == .idle }
+    }
+
+    /// `main` doesn't know the new key. Reading the same bytes with a key this build doesn't know shows what it does: the
+    /// permit goes and the old ID has to pass a new trial.
+    func testAnOlderBuildLocksFreeing() async throws {
+        let f = try StorageSyncFixture()
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.passFirstTrial()
+        h.clock.date += 601
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 33)
+        h.radio.respondToStart()
+        h.radio.drop()
+        while h.engine.phase == .finding { h.scheduler.fire() }
+        h.engine.setDownloadAside()
+        let permit = "Support/Archive/storage-freeing/owner-trial.permit"
+        XCTAssertTrue(FileManager.default.fileExists(atPath: h.root.appending(path: permit).path))
+        let copy = try copyOf(h.root)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        let file = copy.appending(path: "Support/sync-journal.json")
+        let text = try String(contentsOf: file, encoding: .utf8)
+        try Data(text.replacingOccurrences(of: "\"setAside\"", with: "\"unknownToMain\"").utf8).write(to: file)
+        let r = try StorageSyncFixture(root: copy, date: h.clock.date)
+        defer { r.h.close() }
+        try await r.until("relaunched") { r.h.engine.library != nil && !r.h.engine.maintainingStorage }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copy.appending(path: permit).path))
+        r.h.engine.syncNow()
+        r.connect()
+        r.reply(oldest: 33)
+        r.deliverAndStop(oldest: 33)
+        try await r.until("synced") { r.h.engine.phase == .idle }
+        XCTAssertFalse(r.h.engine.storageTrialPassed)
+        XCTAssertEqual(r.writes, [])
+    }
+
+    /// Left as on `main`: Core keeps one pending storage-free request for the whole archive, so the check waits for the
+    /// old ID, nothing is written again and no other ID can be chosen.
+    func testAnUnconfirmedStorageWriteKeepsWaitingForTheOldID() async throws {
+        let f = try StorageSyncFixture()
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+        h.radio.send(.statusWritten(pre))
+        f.reply(oldest: 1)
+        try await f.until("trial submission") { f.writes == [32] }
+        h.radio.drop()
+        try await f.until("disconnected") { h.engine.phase == .idle }
+        XCTAssertTrue(h.engine.storagePending)
+        try await f.until("storage job unwound") { h.engine.canSync }
+        let searches = h.radio.searches.count
+        h.engine.chooseDifferentPendant()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.searches.count, searches)
+        try await f.until("the check starts") { h.engine.syncNow(); return h.engine.phase != .idle }
+        XCTAssertEqual(h.radio.searches.last?.wanted, device)
+        while h.engine.phase == .finding { h.scheduler.fire() }
+        XCTAssertFalse(h.engine.canSetDownloadAside)
+        h.engine.setDownloadAside()
+        XCTAssertTrue(h.engine.storagePending)
+        XCTAssertNil(h.engine.journal.setAside)
+        XCTAssertEqual(f.writes, [32])
+    }
+
+    /// The app ended during a trial's own download: both wait, so setting the download aside would not help and isn't offered.
+    func testADownloadIsNotSetAsideWhileAStorageWriteIsUnconfirmed() async throws {
+        let f = try StorageSyncFixture()
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+        h.radio.send(.statusWritten(pre))
+        f.reply(oldest: 1)
+        try await f.until("trial submission") { f.writes == [32] }
+        h.radio.send(.storageFreeWritten)
+        let post = try await f.waitForGET(after: Int(pre))
+        h.radio.send(.statusWritten(post))
+        f.reply(oldest: 33)
+        try await f.until("trial observation") { h.engine.phase == .receiving }
+        h.radio.respondToStart()
+        let copy = try copyOf(h.root)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        let r = try StorageSyncFixture(root: copy, date: h.clock.date)
+        defer { r.h.close() }
+        try await r.until("relaunched and searched") {
+            while r.h.engine.phase == .finding { r.h.scheduler.fire() }
+            return r.h.engine.canSync
+        }
+        XCTAssertTrue(r.h.engine.recoveryNeeded)
+        XCTAssertTrue(r.h.engine.storagePending)
+        XCTAssertFalse(r.h.engine.canSetDownloadAside)
+        r.h.engine.setDownloadAside()
+        XCTAssertNotNil(r.h.engine.journal.active)
+        XCTAssertNil(r.h.engine.journal.setAside)
+    }
+    #endif
+}
