@@ -92,15 +92,21 @@ final class PauseSourceGuardTests: XCTestCase {
     func testASyncAsksMemoryAboutTheClock() throws {
         let app = try source("PendantKeeperApp.swift")
         let launch = try section(app, from: "didFinishLaunchingWithOptions options", to: "\n    }\n")
-        XCTAssertLessThan(try offset("let marks = KeeperAIState.shared\n        engine.leavesPendantClock = { marks.pauseClockMoved }", in: launch),
+        XCTAssertLessThan(try offset("let marks = KeeperAIState.shared\n        engine.leavesPendantClock = { marks.leavesPendantClock(settingTo: $0) }", in: launch),
                           try offset("engine.launch()", in: launch))
         let unlock = try section(app, from: "func applicationProtectedDataDidBecomeAvailable", to: "\n    }\n")
         XCTAssertLessThan(try offset("if !KeeperAIState.shared.privacyReadable { KeeperAIState.shared.reload() }", in: unlock),
                           try offset("engine.setProtectedDataAvailable(true)", in: unlock))
         let state = try source("KeeperHandoff.swift")
-        XCTAssertTrue(state.contains("var pauseClockMoved: Bool { runningPause?.clockMoved(at: .now()) ?? false }"))
+        // The time to be sent is the one judged, and until the marks are read the clock is left alone.
+        XCTAssertTrue(try source("SyncEngine.swift").contains("if leavesPendantClock?(phone) == true {"))
+        let ask = try section(state, from: "func leavesPendantClock(settingTo date: Date) -> Bool {", to: "\n    }\n")
+        XCTAssertLessThan(try offset("guard marksRead else { return true }", in: ask),
+                          try offset("runningPause?.clockMoved(at: PauseReading(date: date, uptime: PauseReading.now().uptime)) ?? false", in: ask))
+        XCTAssertTrue(state.contains("private var marksRead = false"))
         // A failed read keeps the marks read before it, so a pause stays known while the iPhone is locked.
-        XCTAssertTrue(state.contains("if let marks = loaded.marks {\n            self.marks = marks\n"))
+        XCTAssertTrue(state.contains("if let marks = loaded.marks {\n            self.marks = marks\n            marksRead = true\n"))
+        XCTAssertEqual(occurrences(of: "marksRead = ", in: state), 2)
         for name in ["PendantKeeperApp.swift", "KeeperHandoff.swift", "AIServices.swift", "SyncEngine.swift", "PauseViews.swift"] {
             XCTAssertFalse(try source(name).contains("SystemClockDidChange"), name)
         }

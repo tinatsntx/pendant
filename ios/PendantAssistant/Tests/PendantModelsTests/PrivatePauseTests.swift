@@ -80,8 +80,10 @@ private final class Phone {
         return change
     }
 
-    /// What a sync asks before it sets the Pendant's clock (`KeeperAIState.pauseClockMoved`).
-    func leavesPendantClock(_ now: PauseReading) -> Bool { running?.clockMoved(at: now) ?? false }
+    /// What a sync asks before it sets the Pendant's clock (`KeeperAIState.leavesPendantClock`).
+    func leavesPendantClock(_ now: PauseReading) -> Bool { !marksRead || running?.clockMoved(at: now) == true }
+    /// Whether the file has been read since Keeper opened.
+    var marksRead = true
 
     func saveAgain() -> Bool {
         guard let change = switches.pauseAgain(marks: marks, pending: pending) else { return false }
@@ -105,6 +107,7 @@ private final class Phone {
         let stored = try library.loadPrivateMarks()
         switches.loaded(written: written)
         marks = stored
+        marksRead = true
         pending.settle(with: stored, waiting: switches.waiting)
     }
 
@@ -585,7 +588,8 @@ private final class Phone {
     /// A damaged pause makes the whole file unreadable: everything is Private and the file is left as it is.
     @Test(arguments: [#"[]"#, #"[{}]"#, #"[{"start": 100, "end": 50}]"#, #"[{"start": 100, "end": 100}]"#, #"[{"start": 100}]"#,
                       #"[{"start": 100, "uptime": 2e9}]"#, #"[{"start": 100, "uptime": -1}]"#,
-                      #"[{"start": 100, "uptime": 5, "changed": true}]"#, #"[{"start": 100, "end": 200, "uptime": 5}]"#, #"[{"start": 1e300, "uptime": 5}]"#,
+                      #"[{"start": 100, "uptime": 5, "changed": true}]"#, #"[{"start": 100, "end": 200, "uptime": 5}]"#, #"[{"start": 100, "end": 200, "changed": false}]"#,
+                      #"[{"start": 1e300, "uptime": 5}]"#,
                       #"[{"start": 100, "end": 1e300}]"#, #"[{"start": 100, "uptime": 5}, {"start": 200, "uptime": 6}]"#, #""none""#])
     func aDamagedPauseMakesEverythingPrivate(_ pauses: String) async throws {
         let phone = Phone()
@@ -953,7 +957,7 @@ private final class Day {
         #expect(phone.marks.stretches == [finished(0, 5, changed: true), finished(-2990, -2930)])
     }
 
-    /// The marks are read a moment after launch: until then the clock is set as without a pause, then the pause counts.
+    /// The marks are read a moment after launch. Until then a pause may be running, so the Pendant's clock is left alone.
     @Test func aPauseCountsOnceTheMarksAreRead() throws {
         let phone = Phone()
         phone.pause(reading(0))
@@ -961,10 +965,12 @@ private final class Day {
         phone.pending = PendingPrivateMarks()
         phone.switches = PrivateSwitches()
         phone.marks = PrivateMarkSet()
+        phone.marksRead = false
         let moved = reading(-3000, uptime: 50_600)
-        #expect(!phone.leavesPendantClock(moved))
+        #expect(phone.leavesPendantClock(moved))
         try phone.reload()
         #expect(phone.leavesPendantClock(moved))
+        #expect(!phone.leavesPendantClock(reading(600)))
     }
 
     /// Someone who never pauses: the clock is changed over and over, and nothing is kept, written or made stale.

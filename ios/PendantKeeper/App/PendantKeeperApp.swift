@@ -192,7 +192,7 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         _ = KeeperPrivacy.shared
         // A running pause is known from memory when a sync asks. Making the state reads the marks off the main actor.
         let marks = KeeperAIState.shared
-        engine.leavesPendantClock = { marks.pauseClockMoved }
+        engine.leavesPendantClock = { marks.leavesPendantClock(settingTo: $0) }
         // Phase 4b-2: a tap on a recap alert, including one that launched Keeper, opens its entry on Today. Other
         // alerts' taps open Keeper as before. Set before launch finishes, so the launching tap is delivered.
         KeeperRecapAlerts.routeTaps(to: self)

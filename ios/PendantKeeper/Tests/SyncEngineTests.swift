@@ -605,17 +605,17 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         h.engine.launch()
-        let skipped = "Skipped Pendant clock update: the iPhone's clock changed."
+        let skipped = "Skipped Pendant clock update for this sync."
         var sent: [[KeeperCommand]] = []
         for (turn, answer) in [nil, false, true, false].enumerated() {
-            var asked = 0
-            if let answer { h.engine.leavesPendantClock = { asked += 1; return answer } }
+            var asked: [Date] = []
+            if let answer { h.engine.leavesPendantClock = { asked.append($0); return answer } }
             let before = h.radio.commands.count, clocks = h.radio.clocks.count
             startSync(h, oldest: 1, newest: 3)
             deliver(h, [1, 2, 3])
             confirmStop(h)
             sent.append(Array(h.radio.commands[before...]))
-            XCTAssertEqual(asked, answer == nil ? 0 : 1)
+            XCTAssertEqual(asked.count, answer == nil ? 0 : 1)
             XCTAssertEqual(h.radio.clocks.count - clocks, answer == true ? 0 : 1, "sync \(turn)")
             XCTAssertEqual(h.engine.phase, .idle)
             XCTAssertEqual(h.engine.lastOutcome?.received, 3)
@@ -624,6 +624,25 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(sent[0], [.status, .startBatch, .stopBatch, .status])
         XCTAssertEqual(Set(sent.map { "\($0)" }).count, 1)
         XCTAssertFalse(skipped.localizedCaseInsensitiveContains("pause"))
+    }
+
+    /// The iPhone's clock can change between picking the time and asking: what is asked about is what is sent.
+    func testTheClockQuestionIsAboutTheTimeSent() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        let picked = h.clock.date
+        var asked: [Date] = []
+        h.engine.leavesPendantClock = { date in
+            asked.append(date)
+            h.clock.date = picked.addingTimeInterval(1)
+            return false
+        }
+        startSync(h, oldest: 1, newest: 3)
+        XCTAssertEqual(asked, [picked])
+        let expected = try CommandPolicy.setTime(milliseconds: UInt64(picked.timeIntervalSince1970 * 1000))
+            .encode(messageIndex: .max, requestID: UInt64(UInt32.max))
+        XCTAssertEqual(h.radio.clocks.map(\.packet), [expected])
     }
 
     func testClockWaitCancelsOnEndEvenIfTheReplyAndTimerArriveLater() async throws {

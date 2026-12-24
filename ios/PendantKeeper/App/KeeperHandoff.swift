@@ -228,6 +228,8 @@ final class KeeperAIState {
     /// Whether the marks have been read once. Until then every day and recording shows as Private and
     /// the switches wait, so a switch is never shown off for a day that is marked.
     private(set) var marksLoaded = false
+    /// Whether a read of the marks has succeeded since Keeper opened. A later one that fails, as while locked, changes nothing.
+    private var marksRead = false
     private var reloading = false
     private var reloadAgain = false
     /// The last mark change started, so mark changes reach the file in the order the owner made them.
@@ -290,6 +292,7 @@ final class KeeperAIState {
         switches.loaded(written: written)
         if let marks = loaded.marks {
             self.marks = marks
+            marksRead = true
             // A mark the file now holds no longer needs holding (`PendingPrivateMarks`), unless its
             // switch's latest write had not finished when this read started.
             services?.pendingMarks.settle(with: marks, waiting: switches.waiting)
@@ -382,8 +385,12 @@ final class KeeperAIState {
         return switches.runningPause(marks: marks, pending: services.pendingMarks)
     }
 
-    /// Whether a pause is running and the iPhone's clock no longer agrees with its tap. Until the marks are read, no.
-    var pauseClockMoved: Bool { runningPause?.clockMoved(at: .now()) ?? false }
+    /// Whether a sync leaves the Pendant's clock alone instead of setting it to `date`: a pause is running and `date` no
+    /// longer agrees with its tap, or the marks haven't been read yet, so a pause may be running.
+    func leavesPendantClock(settingTo date: Date) -> Bool {
+        guard marksRead else { return true }
+        return runningPause?.clockMoved(at: PauseReading(date: date, uptime: PauseReading.now().uptime)) ?? false
+    }
 
     /// Whether Resume was tapped and its write is under way.
     var pauseEnding: Bool { switches.isEndingPause }

@@ -116,7 +116,7 @@ public struct PrivateStretch: Codable, Hashable, Sendable {
         guard real.contains(start) else { return false }
         // 30 years of running time.
         guard let end else { return changed == nil && uptime.map { (0...1e9).contains($0) } ?? false }
-        return real.contains(end) && start < end && uptime == nil
+        return real.contains(end) && start < end && uptime == nil && changed != false
     }
 }
 
