@@ -12,8 +12,14 @@ public struct RecordingIndex: Sendable {
         /// Counts by archive folder day, except that undated audio has its
         /// own group even when the archive used a fallback folder.
         public let audioByDay: [String: RecordingDayCoverage]
-        /// Pages saved under two Bluetooth IDs. Only the copy shown is in the values above.
-        public let samePages: [SamePages]
+        /// Pages held under several Bluetooth IDs, whatever is listed.
+        public internal(set) var samePages: [SamePages] = []
+        /// IDs of recordings saved again in full under a later Bluetooth ID (`markDuplicates`). They stay in `recordings`.
+        public internal(set) var duplicates: Set<String> = []
+        /// What to list and to transcribe automatically: each recording once.
+        public var listedRecordings: [Recording] {
+            duplicates.isEmpty ? recordings : recordings.filter { !duplicates.contains($0.id) }
+        }
     }
 
     package enum IndexProgress: Equatable, Sendable {
@@ -30,7 +36,7 @@ public struct RecordingIndex: Sendable {
 
     /// Uses the caller's open archive. The derived directory is created on demand.
     /// The maximum gap is measured between consecutive page timestamps in seconds.
-    /// `bluetoothIDs` decides which copy of a page saved under two Bluetooth IDs is shown.
+    /// `bluetoothIDs` decides which of several identical recordings is listed.
     public init(archive: Archive, derivedRoot: URL, maximumGap: TimeInterval = 30,
                 bluetoothIDs: BluetoothIDOrder = BluetoothIDOrder()) throws {
         try self.init(source: LedgerReader(archive), derivedRoot: derivedRoot, maximumGap: maximumGap, bluetoothIDs: bluetoothIDs)
@@ -87,8 +93,6 @@ public struct RecordingIndex: Sendable {
             if lhs.scope.epoch != rhs.scope.epoch { return lhs.scope.epoch < rhs.scope.epoch }
             return lhs.index < rhs.index
         }
-        // Another copy under a later Bluetooth ID is left out here, so it is never read, listed, counted or transcribed.
-        let samePages = try SamePages.hideCopies(in: &entries, order: bluetoothIDs, root: source.root)
 
         reporting?(.checkingPages(checked: 0, total: entries.count))
         let hasOffloadDir = FileManager.default.fileExists(atPath: pages.root.appending(path: "offload-index/raw").path)
@@ -102,7 +106,7 @@ public struct RecordingIndex: Sendable {
             cursorStart = cursorEnd
         }
 
-        var grouping = RecordingGroups(root: pages.root, maximumGap: maximumGap, samePages: samePages)
+        var grouping = RecordingGroups(root: pages.root, maximumGap: maximumGap)
         if entries.count < 512 || batchRanges.count <= 1 {
             let dirCursor = pages.makeCursor()
             for range in batchRanges {
@@ -195,7 +199,12 @@ public struct RecordingIndex: Sendable {
         try Task.checkCancellation()
         // Remove only the old derived cache, once all reusable pages are in checkpoint files.
         if legacy != nil { try? FileManager.default.removeItem(at: legacyURL) }
-        return grouping.finish()
+        var snapshot = grouping.finish()
+        snapshot.samePages = try SamePages.find(in: entries)
+        if !snapshot.samePages.isEmpty {
+            try snapshot.markDuplicates(order: bluetoothIDs.order(entries, root: source.root))
+        }
+        return snapshot
 
         func report(_ count: Int) {
             reporting?(.checkingPages(checked: count, total: entries.count))

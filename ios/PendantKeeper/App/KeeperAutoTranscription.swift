@@ -370,7 +370,7 @@ final class KeeperAutoTranscription {
     func scheduleIfNeeded() async throws -> Bool {
         let queue = queue
         try await KeeperTranscriptionScan.schedule(scan: { try await refresh() },
-                                                   refreshQueue: { try await queue.refresh($0.recordings.map(Self.input)) },
+                                                   refreshQueue: { try await queue.refresh($0.listedRecordings.map(Self.input)) },
                                                    needsCharging: { try await needsCharging() }, request: { try requestChargingRun() })
         return await queue.hasReadySpeech
     }
@@ -456,7 +456,7 @@ final class KeeperAutoTranscription {
         // A Bluetooth sync can start while an index scan is finishing.
         // Recheck before queue work. The queue checks again at WAV export.
         guard mayStartClip() else { return }
-        let recordings = snapshot.recordings.map(Self.input)
+        let recordings = snapshot.listedRecordings.map(Self.input)
         let byID = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         let index = media.index
         let summarizer = DailySummarizer()

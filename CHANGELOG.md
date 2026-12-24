@@ -4,7 +4,7 @@ What changed in Pendant Keeper, newest first, by the day it reached `main`. Numb
 
 ## 2026-12-23
 
-- If your Pendant gets a new Bluetooth ID and Keeper saves the same pages again, each recording now shows once, and a Private mark on either copy counts for both. No saved files are deleted. ([#107](https://github.com/tinatsntx/pendant/pull/107))
+- If your Pendant gets a new Bluetooth ID and Keeper saves a recording again in full, Recordings lists it once and Keeper doesn't transcribe it twice. A recording that only partly repeats is still listed. A Private mark on either copy counts for both. No saved files are deleted. ([#107](https://github.com/tinatsntx/pendant/pull/107))
 - The recordings tabs load again after you free up iPhone storage, and say so when the archive has stopped to protect your recordings. ([#104](https://github.com/tinatsntx/pendant/pull/104))
 - If the archive hits a storage problem, the recordings tabs show how to recover it again. The date update no longer stays paused after you reopen Keeper. ([#103](https://github.com/tinatsntx/pendant/pull/103))
 - Keeper no longer gets stuck on "Updating recordings" after an update. You can sync and free space on the Pendant straight away while recording dates finish updating, and the app shows how far along it is. ([#102](https://github.com/tinatsntx/pendant/pull/102))

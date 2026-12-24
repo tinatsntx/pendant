@@ -266,8 +266,9 @@ final class HandoffSourceGuardTests: XCTestCase {
         }
         XCTAssertEqual(occurrences(of: "let snapshot = try await refresh()\n", in: auto), 1)
         XCTAssertTrue(auto.contains("try await KeeperTranscriptionScan.schedule(scan: { try await refresh() },"))
-        // Transcription input is `main`'s: the store's save rules are `main`'s (round 18).
-        XCTAssertEqual(occurrences(of: ".recordings.map(Self.input)", in: auto), 2)
+        // Transcription input is the list's: the store's save rules are `main`'s (round 18).
+        XCTAssertEqual(occurrences(of: ".listedRecordings.map(Self.input)", in: auto), 2)
+        XCTAssertEqual(occurrences(of: "map(Self.input)", in: auto), 2)
         XCTAssertFalse(media.contains("unreadablePages"))
         XCTAssertFalse(auto.contains("unreadablePages:"))
     }

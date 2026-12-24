@@ -602,7 +602,7 @@ public struct ArchivePageClock: Sendable, Equatable {
     public private(set) var unreadable: [RecordingRange]
     /// Audio with an untrusted date is Private even with an empty marks file.
     public let unknownDates: [RecordingRange]
-    /// Audio the scan found under two Bluetooth IDs. `pages` holds only the copy that is shown.
+    /// Audio the scan found under several Bluetooth IDs.
     public let sameAudio: SameAudio
 
     /// `unreadable` lists the pages a completed scan, made with the iPhone unlocked throughout, could
@@ -796,7 +796,7 @@ public final class ArchivePageIndex: @unchecked Sendable {
         }
     }
 
-    /// Audio the latest published scan found under two Bluetooth IDs, even if the archive has changed since. For a
+    /// Audio the latest published scan found under several Bluetooth IDs, even if the archive has changed since. For a
     /// Private switch; an outbound check uses `current`.
     public var sameAudio: SameAudio {
         lock.withLock { published?.clock.sameAudio ?? SameAudio() }

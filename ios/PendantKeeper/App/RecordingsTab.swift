@@ -32,7 +32,9 @@ final class KeeperMedia: ArchiveConsumer {
         let support = library.root.deletingLastPathComponent()
         let audio = support.appending(path: "Derived Audio", directoryHint: .isDirectory)
         try Self.prepare(audio)
-        index = try RecordingIndex(archive: library.archive, derivedRoot: audio, bluetoothIDs: library.bluetoothIDs)
+        // Kept beside the Private marks, in the iPhone's backup.
+        let bluetoothIDs = BluetoothIDOrder(file: support.appending(path: "Assistant Library/bluetooth-ids.json"))
+        index = try RecordingIndex(archive: library.archive, derivedRoot: audio, bluetoothIDs: bluetoothIDs)
         transcriptDirectory = support.appending(path: "Transcript Library", directoryHint: .isDirectory)
         privacyIndex = KeeperPrivacy.shared?.archiveIndex
             ?? ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration }, requiresTrustedDates: true)
@@ -131,8 +133,8 @@ final class KeeperMedia: ArchiveConsumer {
             $0.hasTrustedDate ? nil : RecordingRange.pages(device: $0.scope.device, session: $0.scope.session,
                                                             epoch: $0.scope.epoch, first: $0.firstIndex, last: $0.lastIndex)
         }, sameAudio: SameAudio(snapshot.samePages.map {
-            SameAudio.Run(shown: .pages(device: $0.shown, session: $0.session, epoch: $0.epoch, first: $0.first, last: $0.last),
-                          hiddenDevice: $0.hidden)
+            SameAudio.Run(pages: .pages(device: $0.devices[0], session: $0.session, epoch: $0.epoch, first: $0.first, last: $0.last),
+                          devices: $0.devices)
         }))
     }
 
