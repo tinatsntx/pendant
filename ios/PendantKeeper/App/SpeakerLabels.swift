@@ -95,7 +95,7 @@ struct SpeakerBook: Codable, Equatable {
         placed = saved?.contains(where: \.damaged) == false && (try? values.decode(Bool.self, forKey: .placed)) == true
     }
 
-    /// Sums of times are off by far less than this many seconds, so an exact half stays a half.
+    /// Sums of times are off by far less than this part of a passage, so an exact half stays a half.
     private static let rounding = 1e-6
 
     func person(at passage: SpeakerPassage) -> Person? {
@@ -109,8 +109,8 @@ struct SpeakerBook: Codable, Equatable {
             // Anything older than the passage's own label can't count, even if that label's time was damaged.
             let newer = shares(of: time, in: spans[(own.map { $0 + 1 } ?? 0)...])
             let others = known ? newer.filter { $0.key != id }.values.reduce(0, +) : half
-            if others >= half - Self.rounding {
-                id = newer.first { $0.key != nil && $0.value > half + Self.rounding }?.key
+            if others >= half * (1 - Self.rounding) {
+                id = newer.first { $0.key != nil && $0.value > half * (1 + Self.rounding) }?.key
             }
         }
         return people.first { $0.id == id }

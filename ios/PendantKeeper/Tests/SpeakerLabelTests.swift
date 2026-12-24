@@ -285,6 +285,12 @@ final class SpeakerLabelTests: XCTestCase {
         XCTAssertGreaterThan((0.642 - 0.595) + (2.113 - 0.936), 2.448 / 2, "1.224 s each, but not in floating point")
         XCTAssertNil(book.person(at: said(0, 2.448, "first")))
         XCTAssertNil(book.person(at: said(0, 2.448, "new")))
+        // Late in a day-long recording, and a passage as short as they come.
+        try book.label(said(86_400.1, 86_400.12, "c", in: "s"), as: ann)
+        XCTAssertNil(book.person(at: said(86_400.1, 86_400.14, "new", in: "s")))
+        XCTAssertEqual(book.person(at: said(86_400.1, 86_400.139, "new", in: "s"))?.id, ann)
+        try book.label(said(0, 0.000_001, "d", in: "t"), as: ann)
+        for words in ["d", "new"] { XCTAssertEqual(book.person(at: said(0, 0.000_001, words, in: "t"))?.id, ann) }
     }
 
     /// The passage's own label is newer than what it replaced, even if its time can't be read any more.
