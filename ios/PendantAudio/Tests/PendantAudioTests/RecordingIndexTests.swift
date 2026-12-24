@@ -153,23 +153,28 @@ final class RecordingIndexTests: XCTestCase {
         }
     }
 
-    /// Three IDs with some copies missing: only listed recordings of earlier IDs count, together if need be.
-    func testSeveralListedRecordingsCanCoverOne() throws {
+    /// Several IDs with some copies missing: one listed recording must hold all of a copy. Two shorter ones that only do so
+    /// together could both be skipped as short clips.
+    func testOneListedRecordingMustHoldTheWholeCopy() throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }
         try saveAgain(1...4, as: "synthetic", in: rig)
         try saveAgain(3...8, as: "new", in: rig)
         try saveAgain(2...7, as: "a-third", in: rig)
         try saveAgain(6...9, as: "b-fourth", in: rig)
+        try saveAgain(2...6, as: "c-fifth", in: rig)
         // The list can't be saved or read, which never fails the scan.
         let file = rig.directory.appending(path: "ids.json")
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
         let scan = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot, bluetoothIDs: BluetoothIDOrder(file: file)).refresh()
-        XCTAssertEqual(names(scan.listedRecordings), ["b-fourth 6-9", "new 3-8", "synthetic 1-4"])
-        XCTAssertEqual(scan.recordings.count, 4)
+        XCTAssertEqual(names(scan.listedRecordings), ["a-third 2-7", "b-fourth 6-9", "new 3-8", "synthetic 1-4"])
+        XCTAssertEqual(scan.recordings.count, 5)
+        for copy in scan.recordings where scan.duplicates.contains(copy.id) {
+            XCTAssertTrue(scan.listedRecordings.contains { $0.duration >= copy.duration && $0.firstIndex <= copy.firstIndex && $0.lastIndex >= copy.lastIndex })
+        }
     }
 
-    /// A one-hour split inside a page falls elsewhere when a copy starts later. Every packet must be covered.
+    /// A one-hour split inside a page falls elsewhere when a copy starts later. One recording must hold every packet.
     func testRecordingsSplitInsideAPageAreComparedByPacket() throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }
@@ -184,7 +189,7 @@ final class RecordingIndexTests: XCTestCase {
             var scan = grouping.finish()
             try scan.markDuplicates(order: ["synthetic", "new"])
             XCTAssertEqual(names(scan.recordings), ["new 2-4", "new 4-4", "synthetic 1-3", lastSaved == 4 ? "synthetic 3-4" : "synthetic 3-3"])
-            XCTAssertEqual(names(scan.listedRecordings).filter { $0.hasPrefix("new") }, lastSaved == 4 ? [] : ["new 2-4", "new 4-4"])
+            XCTAssertEqual(names(scan.listedRecordings).filter { $0.hasPrefix("new") }, lastSaved == 4 ? ["new 2-4"] : ["new 2-4", "new 4-4"])
         }
     }
 
