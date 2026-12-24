@@ -104,6 +104,27 @@ Saving a transcript survives a full disk or the app being killed partway ([issue
 
 The `transcripts-macos.yml` workflow runs the store against a full disk and a kill at every write step.
 
+## Speaker names
+
+Names given by hand are in `Saved Speakers/speakers.json`. That file can't be opened while the iPhone is locked and is left out of its backup. It has four parts, and none holds a passage's words:
+
+- `people`: each name.
+- `labels`: a SHA-256 of a passage's recording ID, start, end and words, and who said it.
+- `spans`: the recording ID, start and end each label was given for, oldest first. An entry whose passage isn't in `labels` marks a name that was removed or forgotten, so an older name can't come back.
+- `placed`: whether older labels have been looked up (see below).
+
+`SpeakerBook.person(at:)` finds the name for both the recording screen and a Today conversation. A name needs more than half of the passage's time in the same recording, and a newer label or removal beats an older one where they overlap. The exact passage a name was given for counts as covered by it, even if its time isn't known. Nothing runs when a transcript is replaced, so it makes no difference if the iPhone was locked.
+
+Times are safe to compare because a recording's ID names its first page and packet, and a recording has no gaps. New pages at the end keep the ID and every offset. An earlier page gives the recording a new ID, and names do not follow it there. A change in how Keeper reads pages (`FlashPage.interpretationRevision`) could move offsets inside a recording, so each span records that number, and spans with another number are not matched.
+
+**Before raising that number,** decide how to treat names on transcripts from the old reading. A saved transcript doesn't record the number. If the new reading changes a recording's length, automatic transcription queues it again, but until then a name given on the old transcript would be saved with the new number and the old times. Recordings that automatic transcription skips could stay that way. A test fails when the number changes, as a reminder. The current number is older than speaker names.
+
+Labels from builds before `spans` get their times once from the saved transcripts, before Keeper transcribes anything. Then `placed` is set. If the lookup is stopped by a lock or a time limit, or a file can't be read or saved, Keeper looks again before the next transcription. While the iPhone is locked it transcribes without the lookup, because the names can't be read. A label whose transcript has already been replaced has no time to find: it still names only its exact passage, and its name doesn't come back on the new one.
+
+A damaged time costs only itself: the exact passage keeps its name, or stays without one, and Keeper looks the time up again.
+
+An older build still reads the file and uses `people` and `labels`. When it saves a change it drops `spans`. After you update again, Keeper finds the times again for passages in the current transcripts; names on passages that were already replaced are not shown.
+
 ## Freeing Pendant storage
 
 **Auto-free Pendant space** is an optional setting in Sync. When it is on and a download finishes with the phone locked, Keeper saves a reminder to check that sync again. It does the same if you unlock before the download finishes. Leave your Pendant nearby. When iOS gives Keeper time to run with the archive unlocked, it reconnects to the same Pendant and checks that downloads are off. It can do this without downloading the batch again. Switching Auto-free off cancels the waiting check.
