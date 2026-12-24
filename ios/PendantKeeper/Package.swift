@@ -15,7 +15,7 @@ let package = Package(
                       "PendantKeeperApp.swift", "RecordingsTab.swift", "RecentConversations.swift", "StorageTrial.swift",
                       "Info-iCloud.plist", "PendantKeeper-iCloud.entitlements",
                       "AISettingsView.swift", "AIServices.swift",
-                      "KeeperHandoff.swift", "HandoffViews.swift", "KeeperShortcuts.swift", "KeeperRetrieval.swift",
+                      "KeeperHandoff.swift", "HandoffViews.swift", "PauseViews.swift", "KeeperShortcuts.swift", "KeeperRetrieval.swift",
                       "KeeperAsk.swift", "AskViews.swift", "AskDictation.swift", "KeeperTodos.swift",
                       "RemindersViews.swift", "RemindersSheets.swift", "KeeperRecaps.swift",
                       "RecapsViews.swift", "RecapsSheets.swift", "KeeperRecapAlerts.swift",

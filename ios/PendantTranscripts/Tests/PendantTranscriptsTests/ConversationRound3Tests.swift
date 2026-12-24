@@ -237,3 +237,41 @@ func aModelErrorARetryCannotFixIsFinal(_ error: ModelError) async throws {
     let cards = try await world.reader().cards(for: cardsDay1).cards
     #expect(cards.map { $0.sources.map(\.recordingID) } == [[cardsID(60)], [cardsID(61)]])
 }
+
+// MARK: Pause
+
+/// A pause over part of a recording, with no day or recording marked, removes that recording's card with the call Keeper
+/// makes at the tap, and keeps it out of the next run. The other day's cards stay.
+@Test func aPauseRemovesItsCards() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    let starts: [UInt32: Date] = [30: cardsDate(cardsDay1, "11:00:00"), 40: cardsDate(cardsDay2, "15:00:00")]
+    // Saved with the pages they were made from. A pause, like a day mark, makes a transcript without them Private.
+    for (page, words) in [(UInt32(30), ["Saffron garden watering plan for the dry week.", "The garden hose by the shed is cracked."]),
+                          (40, ["Violet bicycle repair at the corner workshop.", "The bicycle chain and both brakes get replaced."])] {
+        let start = try #require(starts[page])
+        try await world.store.save(cardsTranscript(cardsID(Int(page)), start: start, [(0, 25, words[0]), (50, 75, words[1])]),
+                                   sourceRevision: RecordingRevision(start: start, duration: 600, revision: "\(page):\(page):1"), wallClockAt: nil)
+    }
+    let archive = ArchivePageIndex()
+    archive.publish(ArchivePageClock(pages: starts.map { page, start in
+        ArchivePageClock.Page(device: "synthdev", session: 1, epoch: "epoch1", page: page, span: DateInterval(start: start, duration: 600))
+    }), from: archive.beginScan())
+    let sources = Dictionary(uniqueKeysWithValues: try starts.keys.map { page in
+        let id = cardsID(Int(page))
+        return (id, TranscriptSource(range: try #require(RecordingRange(recordingID: id)), endKnown: true, span: nil))
+    })
+    let library = AssistantLibrary(support: world.support)
+    let marks = StoredPrivacyMarks(library: library, transcripts: FixedTranscriptSources(sources), archive: archive)
+    _ = try await world.generator(marks: marks).run(until: .distantFuture)
+    #expect(!cacheFilesHold(world.support, bicycleWords).isEmpty, "the card's text was never stored")
+
+    try library.endPause(as: PrivateStretch(start: cardsDate(cardsDay2, "15:04:00"), end: cardsDate(cardsDay2, "15:06:00")))
+    #expect(await marks.privateRecordings(among: Set(sources.keys)) == [cardsID(40)])
+    try await ConversationCache(support: world.support).removeCards(nowPrivateUnder: marks)
+    #expect(cacheFilesHold(world.support, bicycleWords).isEmpty, "text from the pause left in the cache files")
+    _ = try await world.generator(marks: marks).run(until: .distantFuture)
+    #expect(try cachedRows(world, cardsDay2).allSatisfy { !$0.hasText }, "a card written from the pause")
+    #expect(cacheFilesHold(world.support, bicycleWords).isEmpty, "text from the pause back in the cache files")
+    #expect(try cachedRows(world, cardsDay1).contains { $0.hasText })
+}

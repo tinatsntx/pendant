@@ -9,12 +9,16 @@ import Foundation
 /// a switch claiming a protection the file does not hold: once a read made after the write has finished
 /// arrives, the switch shows the file's state, and its message says the mark was not saved. The mark
 /// itself stays held in `PendingPrivateMarks` for the rest of the process, which the message says.
+/// Pause and Resume are one such switch, with rules of their own in PrivatePause.swift.
 public struct PrivateSwitches: Sendable {
     /// One switch: a day as listed (its name, the exact interval its passages were grouped by, and the
-    /// zone they were named in), or a recording's exact audio.
+    /// zone they were named in), a recording's exact audio, the running pause (one at a time), or a finished
+    /// pause, which can only be removed.
     public enum Subject: Sendable, Equatable {
         case day(String, shown: DateInterval, timeZone: String)
         case recording(RecordingRange)
+        case pause(PrivateStretch)
+        case finishedPause(PrivateStretch)
 
         /// The switch's key, also used for its hold in `PendingPrivateMarks`.
         public var key: String {
@@ -23,6 +27,10 @@ public struct PrivateSwitches: Sendable {
                 "d:\(day)|\(zone)|\(shown.start.timeIntervalSinceReferenceDate)|\(shown.end.timeIntervalSinceReferenceDate)"
             case let .recording(range):
                 "r:\(range.device):\(range.session):\(range.epoch)|\(range.start.page).\(range.start.packet)-\(range.end.page).\(range.end.packet)"
+            case .pause:
+                "p"
+            case let .finishedPause(stretch):
+                "f:\(stretch.start.timeIntervalSinceReferenceDate)|\(stretch.end?.timeIntervalSinceReferenceDate ?? 0)"
             }
         }
     }
@@ -30,6 +38,7 @@ public struct PrivateSwitches: Sendable {
     private struct Request: Sendable {
         var value: Bool
         var change: Int
+        var subject: Subject
     }
 
     private struct Problem: Sendable {
@@ -50,7 +59,7 @@ public struct PrivateSwitches: Sendable {
     /// The owner turned a switch. Returns the change's number.
     public mutating func request(_ value: Bool, _ subject: Subject) -> Int {
         changesMade += 1
-        requested[subject.key] = Request(value: value, change: changesMade)
+        requested[subject.key] = Request(value: value, change: changesMade, subject: subject)
         return changesMade
     }
 
@@ -63,8 +72,12 @@ public struct PrivateSwitches: Sendable {
         if let failure {
             var unsettled: [RecordingRange] = []
             if case let .recording(range) = subject { unsettled = [range] }
-            problems[subject.key] = Problem(message: Self.failureMessage(turningOn: value, reason: failure), subject: subject,
-                                            unsettled: unsettled)
+            let message = switch subject {
+            case .day, .recording: Self.failureMessage(turningOn: value, reason: failure)
+            case .pause: PauseWording.failure(starting: value, reason: failure)
+            case .finishedPause: PauseWording.removalFailure(reason: failure)
+            }
+            problems[subject.key] = Problem(message: message, subject: subject, unsettled: unsettled)
         } else {
             problems[subject.key] = nil
             if case let .recording(saved) = subject {
@@ -92,12 +105,27 @@ public struct PrivateSwitches: Sendable {
     /// hold for them (`PendingPrivateMarks.settle`).
     public var waiting: Set<String> { Set(requested.keys) }
 
+    /// The owner's last tap on Pause or Resume while no read has shown its write.
+    var askedPause: (on: Bool, stretch: PrivateStretch)? {
+        for request in requested.values {
+            if case let .pause(stretch) = request.subject { return (request.value, stretch) }
+        }
+        return nil
+    }
+
+    /// Whether nothing was asked of this switch after a change.
+    func isLatest(_ change: Int, _ subject: Subject) -> Bool {
+        requested[subject.key].map { $0.change <= change } ?? true
+    }
+
     /// Whether the switch shows on, given the marks file as last read.
     public func isOn(_ subject: Subject, marks: PrivateMarkSet, same: SameAudio = SameAudio()) -> Bool {
         if let asked = requested[subject.key]?.value { return asked }
         switch subject {
         case let .day(day, shown, zone): return marks.owns(day: day, shown: shown, timeZone: zone)
         case let .recording(range): return marks.covers(range: range, orCopiesIn: same)
+        case .pause: return marks.runningPause != nil
+        case let .finishedPause(stretch): return marks.stretches.contains(stretch)
         }
     }
 
@@ -106,7 +134,7 @@ public struct PrivateSwitches: Sendable {
     /// through another switch before Keeper regrouped the recordings.
     public func problem(_ subject: Subject) -> String? {
         switch subject {
-        case .day:
+        case .day, .pause, .finishedPause:
             return problems[subject.key]?.message
         case let .recording(range):
             return problems.values.first { $0.unsettled.contains { $0.overlaps(range) } }?.message

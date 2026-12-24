@@ -37,7 +37,7 @@ That is 38 hours of sound, not of wearing it, because the Pendant pauses when it
 
 Limitful looked through the firmware's settings and found none that turns recording off. The Pendant pauses by itself in silence and starts again when it hears sound. The only way to stop it is to turn it off with the button.
 
-Keeper can't pause it either. Marking a day [Private](guide.md#private) controls what happens to the words afterwards. It doesn't stop the recording.
+Keeper can't pause it either. Its [Pause](guide.md#pause) button, like marking a day [Private](guide.md#private), controls what happens to the words afterwards. It doesn't stop the recording.
 
 ## The clock
 

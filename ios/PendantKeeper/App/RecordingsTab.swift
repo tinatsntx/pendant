@@ -211,6 +211,8 @@ struct KeeperLibraryTab: View {
         case passage(recordingID: String, offset: TimeInterval)
         /// Today's Starred list (phase 3b-2).
         case starred
+        /// The running pause and the finished ones.
+        case pauses
     }
 
     let section: Section
@@ -249,6 +251,8 @@ struct KeeperLibraryTab: View {
                             KeeperPassageDestination(recordingID: id, offset: offset)
                         case .starred:
                             StarredPassagesView(privacyRevision: aiState.privacyRevision, onSelect: openPassage)
+                        case .pauses:
+                            PausesView()
                         }
                     }
                     // Today's Recaps (phase 4b-2): history, an entry, schedules, and from an entry a cited passage
@@ -272,6 +276,7 @@ struct KeeperLibraryTab: View {
                     .limitlessHistoryPages()
             } else {
                 KeeperLibraryUnavailable()
+                    .pauseBar(shown: section == .today)
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -358,11 +363,14 @@ struct KeeperLibraryTab: View {
                         .navigationTitle("Conversations")
                 }
                 // Ask with recent chats, the Starred list (phase 3b-2), the Limitless history (phase 6a-2) and Recaps
-                // (phase 4b-2).
+                // (phase 4b-2). Pause comes first, so it is there without scrolling.
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    TodayAskEntry(privacyRevision: aiState.privacyRevision, openStarred: { path.append(Destination.starred) },
-                                  openHistory: { path.appendLimitlessHistory() },
-                                  openRecaps: { path.append(RecapRoute.history) })
+                    VStack(spacing: 0) {
+                        PauseBar(openPauses: { path.append(Destination.pauses) })
+                        TodayAskEntry(privacyRevision: aiState.privacyRevision, openStarred: { path.append(Destination.starred) },
+                                      openHistory: { path.appendLimitlessHistory() },
+                                      openRecaps: { path.append(RecapRoute.history) })
+                    }
                 }
                 // A recap alert's tap (`KeeperNavigation.openRecaps`): its pages go on top of whatever Today shows,
                 // so nothing open there, such as an unsaved schedule edit, is thrown away. Taken once.
@@ -372,6 +380,7 @@ struct KeeperLibraryTab: View {
                 }
             } else {
                 transcriptsUnavailable
+                    .pauseBar(shown: true)
             }
         case .recordings:
             RecordingsView(index: media.index, refreshID: media.refreshID, load: media.recordingLibrary,
@@ -527,7 +536,7 @@ private struct KeeperRecordingDetail: View {
                 RecordingStarsSection(recordingID: recording.id, seek: seek, transcriptSaves: transcriptSaves)
             }
             if recording.hasTrustedDate {
-                PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange))
+                PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange, span: recording.wallClockSpan))
             } else {
                 Section("Private") {
                     Text("Keeper keeps this recording Private because its date is unknown.")

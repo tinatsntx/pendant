@@ -797,6 +797,23 @@ extension AssistantLibrary {
         try setPrivate(isPrivate, range: range)
     }
 
+    /// Starts a pause (`PrivateStretch`), unless the file already holds a running one, which stays as it is.
+    public func startPause(_ stretch: PrivateStretch) throws {
+        guard stretch.isRunning, stretch.isValid else { throw AssistantLibraryError("The iPhone's clock can't be used for a pause.") }
+        try updateMarks { marks in marks.startPause(stretch) }
+    }
+
+    /// Ends the running pause as `finished`, in one write: the file never holds a moment with neither.
+    public func endPause(as finished: PrivateStretch) throws {
+        guard !finished.isRunning, finished.isValid else { throw AssistantLibraryError("The iPhone's clock can't be used for a pause.") }
+        try updateMarks { marks in marks.endPause(as: finished) }
+    }
+
+    /// Removes exactly this finished pause, so its time counts as Private only if another mark covers it.
+    public func removePause(_ stretch: PrivateStretch) throws {
+        try updateMarks { marks in marks.removePause(stretch) }
+    }
+
     /// The message when a change would make the marks file larger than Keeper reads. Removing audio from
     /// the middle of a mark splits it in two, so even turning a recording off can grow the file.
     static let marksFullMessage = "Private marks are full, so this change was not saved and every mark stays as it was."
@@ -857,17 +874,29 @@ extension AssistantLibrary {
         var recordings: [RecordingRange]
     }
 
-    /// Always schema 4, sorted so the file is stable.
+    /// Schema 5: schema 4 with at least one pause. A build that reads only up to schema 4 refuses the file, so it
+    /// treats every recording as Private and leaves the file alone.
+    struct MarksFileV5: Codable {
+        var schema: Int
+        var days: [PrivateDayMark]
+        var recordings: [RecordingRange]
+        var pauses: [PrivateStretch]
+    }
+
+    /// Schema 5 while there is a pause, else schema 4, sorted so the file is stable.
     static func encodeMarks(_ marks: PrivateMarkSet) throws -> Data {
         let days = marks.dayMarks.sorted {
             ($0.day, $0.timeZone ?? "", $0.start?.timeIntervalSinceReferenceDate ?? 0)
                 < ($1.day, $1.timeZone ?? "", $1.start?.timeIntervalSinceReferenceDate ?? 0)
         }
         let recordings = marks.recordingRanges.sorted { ($0.device, $0.session, $0.epoch, $0.start) < ($1.device, $1.session, $1.epoch, $1.start) }
-        let file = MarksFileV4(schema: PrivateMarkSet.schema, days: days, recordings: recordings)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
-        return try encoder.encode(file)
+        guard marks.stretches.isEmpty else {
+            let pauses = marks.stretches.sorted { ($0.start, $0.end ?? .distantFuture) < ($1.start, $1.end ?? .distantFuture) }
+            return try encoder.encode(MarksFileV5(schema: PrivateMarkSet.pauseSchema, days: days, recordings: recordings, pauses: pauses))
+        }
+        return try encoder.encode(MarksFileV4(schema: PrivateMarkSet.schema, days: days, recordings: recordings))
     }
 
     /// The audio an older file's recording mark covers: from the position its ID names through the end
@@ -915,8 +944,14 @@ extension AssistantLibrary {
                     throw AssistantLibraryError("The Private marks hold a day, time zone, interval, recording or page Keeper does not write.")
                 }
                 marks = PrivateMarkSet(dayMarks: Set(file.days), recordingRanges: file.recordings)
+            case PrivateMarkSet.pauseSchema:
+                let file = try JSONDecoder().decode(MarksFileV5.self, from: data)
+                guard file.recordings.allSatisfy(\.isValid), !file.pauses.isEmpty else {
+                    throw AssistantLibraryError("The Private marks hold a day, time zone, interval, recording, page or pause list Keeper does not write.")
+                }
+                marks = PrivateMarkSet(dayMarks: Set(file.days), recordingRanges: file.recordings, stretches: Set(file.pauses))
             default:
-                throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schemas 1 to \(PrivateMarkSet.schema).")
+                throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schemas 1 to \(PrivateMarkSet.pauseSchema).")
             }
         } catch let error as AssistantLibraryError {
             throw error
@@ -926,7 +961,7 @@ extension AssistantLibrary {
         // A value the write API would refuse, such as a day with a trailing newline, would match
         // nothing and silently unmark the day, so the whole file is refused instead.
         guard marks.isValid else {
-            throw AssistantLibraryError("The Private marks hold a day, time zone, interval, recording or page Keeper does not write.")
+            throw AssistantLibraryError("The Private marks hold a day, time zone, interval, recording, page or pause Keeper does not write.")
         }
         return marks
     }

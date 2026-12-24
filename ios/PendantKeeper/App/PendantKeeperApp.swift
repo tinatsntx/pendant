@@ -123,6 +123,8 @@ private struct KeeperRootView: View {
         // receipt migration. Library tabs must never render a partial date scan.
         if tab != .pendant && engine.archiveOpening && !engine.archiveReady {
             ProgressView("Updating recordings")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .pauseBar(shown: tab == .today)
         } else if tab != .pendant && engine.showsRecordingUpdate {
             let dates = engine.displayedRecordingDates
             VStack(spacing: 14) {
@@ -139,8 +141,12 @@ private struct KeeperRootView: View {
             }
             .multilineTextAlignment(.center)
             .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .pauseBar(shown: tab == .today)
         } else if tab != .pendant && !engine.recordingDatesComplete && engine.library != nil {
             KeeperLibraryUnavailable()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .pauseBar(shown: tab == .today)
         } else {
             switch tab {
             case .today: KeeperLibraryTab(section: .today)

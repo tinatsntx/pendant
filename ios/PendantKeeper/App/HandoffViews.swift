@@ -14,8 +14,8 @@ struct PrivateMarkSection: View {
         /// `timeZone`. A mark stores exactly that interval.
         case day(String, shown: DateInterval?, timeZone: String)
         /// A recording with its audio's positions in the archive now. A mark stores exactly them, and
-        /// turning it off removes exactly them, nothing else.
-        case recording(String, range: RecordingRange?)
+        /// turning it off removes exactly them, nothing else. `span` is when it was recorded.
+        case recording(String, range: RecordingRange?, span: DateInterval)
     }
     let subject: Subject
     @State private var state = KeeperAIState.shared
@@ -26,13 +26,19 @@ struct PrivateMarkSection: View {
                 switch subject {
                 case let .day(day, shown?, zone): state.setPrivate(value, day: day, shown: shown, timeZone: zone)
                 case .day: break
-                case let .recording(_, range?): state.setPrivate(value, recording: range)
+                case let .recording(_, range?, _): state.setPrivate(value, recording: range)
                 case .recording: break
                 }
             }))
             .disabled(state.marksProblem != nil || !state.marksLoaded || !canMark)
             if let problem = state.marksProblem ?? markProblem {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote)
+            }
+            // A pause keeps this Private whatever the switch shows, so an "off" is never left unexplained.
+            let pauses = state.pauses(covering: span)
+            if !pauses.isEmpty {
+                Label(PauseWording.covering(isDay: isDay, times: pauses.map(\.times).joined(separator: "; ")), systemImage: "pause.circle")
+                    .font(.footnote)
             }
             if case let .day(day, shown, zone) = subject {
                 let zones = state.otherZonesMarked(day: day, shown: shown, timeZone: zone)
@@ -49,9 +55,22 @@ struct PrivateMarkSection: View {
         }
     }
 
+    private var isDay: Bool {
+        if case .day = subject { return true }
+        return false
+    }
+
+    /// The time the day or the recording covers.
+    private var span: DateInterval? {
+        switch subject {
+        case let .day(_, shown, _): shown
+        case let .recording(_, _, span): span
+        }
+    }
+
     private var canMark: Bool {
         switch subject {
-        case .day(_, nil, _), .recording(_, nil): return false
+        case .day(_, nil, _), .recording(_, nil, _): return false
         default: return true
         }
     }
@@ -59,14 +78,14 @@ struct PrivateMarkSection: View {
     private var markProblem: String? {
         switch subject {
         case let .day(day, shown, zone): state.markProblem(day: day, shown: shown, timeZone: zone)
-        case let .recording(_, range): state.markProblem(recording: range)
+        case let .recording(_, range, _): state.markProblem(recording: range)
         }
     }
 
     private var isPrivate: Bool {
         switch subject {
         case let .day(day, shown, zone): state.isPrivate(day: day, shown: shown, timeZone: zone)
-        case let .recording(_, range): state.isPrivate(recording: range)
+        case let .recording(_, range, _): state.isPrivate(recording: range)
         }
     }
 }

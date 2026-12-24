@@ -12,7 +12,7 @@ An iPhone app that keeps a Limitless Pendant useful after the Limitless service:
 - **Sums up the day.** Conversation cards, daily notes and a morning recap, written on the phone. With Apple Intelligence they are written by Apple's on-device model; without it, Keeper picks sentences from the transcript.
 - **Answers questions** about your recordings, with citations you can play. This needs iOS 26 and Apple Intelligence; other phones get the matching passages.
 - **Suggests to-dos** it heard, for you to accept or dismiss.
-- **Keeps a day or recording Private**, so its words are never handed to another app.
+- **Keeps a day or recording Private**, so its words are never handed to another app. **Pause** does the same for the time until you resume. The Pendant keeps recording.
 - **Opens your Limitless history**, if you exported it with [`api_export.py`](docs/export-tools.md).
 - **Frees space on the Pendant** once the copies on the phone check out. You start it, or switch on Auto-free.
 
