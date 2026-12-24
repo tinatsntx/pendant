@@ -193,6 +193,8 @@ Pages that arrive during recovery are never saved, acknowledged or freed; the fo
 
 **Downgrade risk.** Builds before this change cannot read a journal that contains `foundDownloadsOn`, `downloadsOnStopConfirmed` or `downloadsOnStopUnconfirmed`. Such a build keeps a copy as `sync-journal-unreadable-<UUID>.json`, starts a new journal with only a possibly active batch to stop, and loses the sync history and outstanding ranges from view. Reinstalling the newer build does not bring them back automatically. After a recovery event is written, do not install an older build.
 
+**Downloads set aside.** When the owner sets an unfinished download aside, its record moves as it is from `active` to the `setAside` list in `sync-journal.json`, in one write, and the remembered Pendant is cleared. It never becomes an outcome. Choosing that Bluetooth ID again moves it back before anything is sent, so the usual stop and check come first. An older build doesn't know `setAside`. It removes the storage trial's permit, so a new trial is needed, and finds Auto-free saved as off. It drops the list at its next journal write, so it no longer stops the old ID from syncing first. A pending storage-free request can't be set aside, because Core's `state.json` holds only one for the whole archive.
+
 **Pendant storage used** is updated from every status reply that matches Keeper's request, including refused ones, and shows when it was read.
 
 ## Diagnostics

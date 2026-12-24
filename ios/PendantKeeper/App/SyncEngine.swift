@@ -238,6 +238,9 @@ final class SyncEngine {
     }
     private(set) var recoveryNeeded = false
     private var recoveryFailure: String?
+    /// The unfinished download whose Pendant the last search or connection request didn't reach. Memory only: after a
+    /// relaunch another search has to miss it. Cleared as soon as that Pendant links, also between attempts.
+    private var missedDownload: UUID?
     // Remember only the interrupted copy, never a storage operation or permission to delete.
     private var returningBatch: UUID?
     private var recoveryCheck: Date?
@@ -435,7 +438,7 @@ final class SyncEngine {
     private enum OutOfRange { case timedOut, expired }
     private var outOfRange: OutOfRange?
     /// The radio confirmed the physical connection. A later timeout is a real failure.
-    private var linked = false
+    private var linked = false { didSet { if linked { missedDownload = nil } } }
     /// Unresolved pairing problems, by recorder. Display only: nothing decides when to connect, wait or retry from these.
     private var pairingTroubles: [UUID: KeeperPairingTrouble] = [:]
     private var requestedCharging = false
@@ -1054,12 +1057,71 @@ final class SyncEngine {
         startChoosing()
     }
 
+    /// The owner can set an unfinished download aside only when nothing else is wrong and a search for its Pendant has
+    /// already missed it. A pending storage-free request is never set aside: Core keeps one for the whole archive, so
+    /// while one waits, or can't be read yet, this isn't offered either.
+    var canSetDownloadAside: Bool {
+        guard recoveryNeeded, let record = journal.active, record.id == missedDownload, record.peripheral != nil,
+              record.window != nil else { return false }
+        return canSync && archiveReady && protectedDataAvailable && libraryProblem == nil && !diskFull && !ioFaulted
+            && !exporting && !storagePending && (makeFreeing == nil || freeingAvailable)
+    }
+
+    static let setAsideWarning = "Do this only if your Pendant is nearby and charged, and Keeper still can’t find it. "
+        + "This download stays unfinished. Recordings already saved on this iPhone are safe, and recordings still on the "
+        + "Pendant can be saved again. Auto-free turns off and stays off until you turn it on again. Keeper then checks new "
+        + "copies before clearing anything. If the old connection comes back, Keeper finishes this download first."
+    static let storageWaitReason = "You can’t switch Pendants until this one confirms the last storage-free request. "
+        + "Keeper can’t yet tell whether those pages were cleared."
+
+    var setAsideNote: String? {
+        guard let saved = journal.setAside, !saved.isEmpty else { return nil }
+        let ids = saved.compactMap { $0.peripheral.map { "…" + $0.uuidString.suffix(6) } }.joined(separator: ", ")
+        return "Unfinished download set aside: \(ids). If that Pendant appears again, choose it to finish."
+    }
+
+    /// Only after the owner confirmed `setAsideWarning`. Nothing is sent. Auto-free is saved as off first and a held
+    /// batch's storage-freeing lock is made durable, as before any other retirement; a process death or failure before
+    /// the journal's one write leaves the download waiting as before.
+    func setDownloadAside() {
+        guard canSetDownloadAside, let record = journal.active else { return }
+        do {
+            try saveAutoFree(false, retry: nil)
+            try settleHold(record, "it was set aside")
+            try store.setAside(record.id)
+        } catch {
+            message = "The download could not be set aside (\(error)). It is still waiting for its Pendant."
+            recoveryFailure = message
+            return
+        }
+        recordBluetoothDiagnostic(detail: "Unfinished download set aside by the owner")
+        recoveryNeeded = false
+        recoveryFailure = nil
+        missedDownload = nil
+        returningBatch = nil
+        retryingReturn = false
+        recoveryCheck = nil
+        lostTransfer = false
+        pendingWakes = []
+        pendant = nil
+        message = "The unfinished download is set aside. Tap Sync now to choose a Pendant."
+        configureAutomation()
+    }
+
     func choose(_ id: UUID) {
         guard phase == .choosing, !recoveryNeeded, let name = candidates[id] else { return }
         guard canStartArchive else { end("The archive is unavailable."); return }
-        do { try store.remember(.init(id: id, name: name)) }
+        let unfinished = journal.isSetAside(id)
+        do { try unfinished ? store.takeUpSetAside(.init(id: id, name: name)) : store.remember(.init(id: id, name: name)) }
         catch { end("Could not save the chosen Pendant (\(error))."); return }
         pendant = journal.pendant
+        if unfinished {
+            // From here on this is Sync now with an interrupted download: stop and confirm it, then sync.
+            recoveryNeeded = true
+            automaticCleanupUsed = false
+            disconnect(then: { [weak self] in self?.begin(.cleanup(thenSync: true)) }, cleanup: true)
+            return
+        }
         target = id
         connect()
     }
@@ -1402,6 +1464,7 @@ final class SyncEngine {
         radio.standby(id) { [weak self] recorder, link in
             guard let self, self.standbyGeneration == generation, recorder == id, !self.isBusy else { return }
             if case let .pairingFailed(problem) = link { self.notePairing(problem, on: recorder); return }
+            self.missedDownload = nil
             // Re-arming after an unreachable attempt clears the radio's loss flag. A pending connect that then
             // completes is still the recorder's return, however soon, and the idle link gives no later wake.
             // A link that was already up when re-armed is not a return, so it cannot restart the attempt.
@@ -3151,7 +3214,10 @@ final class SyncEngine {
         if recoveryNeeded && !alreadyLogged {
             recordBluetoothDiagnostic(detail: linked ? "Bluetooth connected, but setup did not finish." : reason)
         }
-        if !linked { outOfRange = .timedOut }
+        if !linked {
+            outOfRange = .timedOut
+            if let record = journal.active, record.batchMayBeActive, record.peripheral == target { missedDownload = record.id }
+        }
         fail(reason)
     }
 

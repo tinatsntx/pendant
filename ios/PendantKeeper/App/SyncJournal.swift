@@ -214,6 +214,10 @@ struct SyncJournal: Codable, Equatable {
     /// Identifies `storageLockPending`, so a coordinator that already recorded it writes nothing when it is reported
     /// again because removing it from the journal failed. Absent in journals written before it existed.
     var storageLockIncident: UUID?
+    /// Unfinished downloads the owner set aside because that Bluetooth ID never answered, at most one for each ID, each
+    /// record exactly as it was: still possibly active and never an outcome. Choosing that ID again makes it `active`
+    /// first. Absent when there are none. A build without this field finds an unknown key and locks storage freeing.
+    var setAside: [SyncRecord]?
 
     static let historyLimit = 200
     static let eventLimit = 2_000
@@ -222,6 +226,7 @@ struct SyncJournal: Codable, Equatable {
     /// so no other key is tolerated.
     static let fieldKeys: Set<String> = [
         "version", "pendant", "active", "history", "events", "outstanding", "storageLockPending", "storageLockIncident",
+        "setAside",
     ]
 
     /// The reason recorded for a lock whose incident survived without its reason.
@@ -230,9 +235,18 @@ struct SyncJournal: Codable, Equatable {
     /// Either lock field means a lock is pending: a damaged journal may keep only one of them.
     var storageLockIsPending: Bool { storageLockPending != nil || storageLockIncident != nil }
 
+    func isSetAside(_ recorder: UUID?) -> Bool { recorder != nil && (setAside ?? []).contains { $0.peripheral == recorder } }
+
+    /// One ID never has two downloads that both look current, and a set-aside ID is never the current Pendant.
+    private var hasValidSetAside: Bool {
+        let saved = setAside ?? []
+        return saved.allSatisfy { $0.peripheral != nil && $0.window != nil && $0.batchMayBeActive }
+            && Set(saved.map(\.peripheral)).count == saved.count && !isSetAside(active?.peripheral) && !isSetAside(pendant?.id)
+    }
+
     var hasValidWindows: Bool {
-        let windows = history.compactMap(\.window) + (active?.window.map { [$0] } ?? [])
-        return version == 1 && windows.allSatisfy { $0.oldest <= $0.newest }
+        let windows = history.compactMap(\.window) + ([active].compactMap { $0 } + (setAside ?? [])).compactMap(\.window)
+        return version == 1 && hasValidSetAside && windows.allSatisfy { $0.oldest <= $0.newest }
             && (outstanding ?? []).allSatisfy { saved in
                 saved.window.oldest <= saved.window.newest && saved.gaps.allSatisfy {
                     $0.first <= $0.last && saved.window.contains($0.first) && saved.window.contains($0.last)
@@ -376,17 +390,49 @@ final class SyncJournalStore {
         }
     }
 
-    /// Keys at the top level, or in the active record, that no build wrote.
+    /// Keys at the top level, or in the active or a set-aside record, that no build wrote.
     static func unrecognisedKeys(in bytes: Data) -> [String] {
         guard let top = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] else { return ["(unreadable)"] }
         var unknown = top.keys.filter { !SyncJournal.fieldKeys.contains($0) }
-        if let active = top["active"] as? [String: Any] {
-            unknown += active.keys.filter { !SyncRecord.fieldKeys.contains($0) }.map { "active." + $0 }
+        for (name, records) in [("active", [top["active"] as Any]), ("setAside", top["setAside"] as? [Any] ?? [])] {
+            for case let record as [String: Any] in records {
+                unknown += record.keys.filter { !SyncRecord.fieldKeys.contains($0) }.map { name + "." + $0 }
+            }
         }
         return unknown.sorted()
     }
 
+    /// The owner's decision: the unfinished download is kept as it is, no longer current, and a Pendant has to be chosen
+    /// again. One write, so a process death leaves it either still waiting or set aside. Nothing is recorded as done.
+    func setAside(_ id: UUID) throws {
+        guard let record = journal.active, record.id == id, record.batchMayBeActive, record.peripheral != nil,
+              record.window != nil, !journal.isSetAside(record.peripheral) else { throw JournalError.wrongSync }
+        var next = journal
+        next.active = nil
+        next.pendant = nil
+        next.setAside = (next.setAside ?? []) + [record]
+        try commit(next)
+    }
+
+    /// The owner chose an ID whose download was set aside: it is current again, in one write, so its recovery comes
+    /// before anything else with that ID.
+    func takeUpSetAside(_ pendant: RememberedPendant) throws {
+        guard journal.active == nil, let record = journal.setAside?.first(where: { $0.peripheral == pendant.id }) else {
+            throw JournalError.batchAlreadyActive
+        }
+        try persistRecorder(pendant.id)
+        var next = journal
+        next.active = record
+        next.pendant = pendant
+        let others = (next.setAside ?? []).filter { $0.id != record.id }
+        next.setAside = others.isEmpty ? nil : others
+        next.events.append(.init(action: .rememberedPendant, sync: record.id, peripheral: pendant.id,
+                                 detail: "Chosen again with an unfinished download", date: now()))
+        try commit(next)
+    }
+
     func remember(_ pendant: RememberedPendant) throws {
+        guard !journal.isSetAside(pendant.id) else { throw JournalError.batchAlreadyActive }
         var next = journal
         next.pendant = pendant
         next.events.append(.init(action: .rememberedPendant, sync: nil, peripheral: pendant.id, date: now()))
@@ -395,7 +441,8 @@ final class SyncJournalStore {
 
     /// Persists the window before the batch request is written.
     func begin(_ record: SyncRecord) throws {
-        guard journal.active == nil, record.batchMayBeActive, let recorder = record.peripheral, record.window != nil else {
+        guard journal.active == nil, record.batchMayBeActive, let recorder = record.peripheral, record.window != nil,
+              !journal.isSetAside(recorder) else {
             throw JournalError.batchAlreadyActive
         }
         var next = journal
