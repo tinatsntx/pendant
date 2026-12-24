@@ -3,6 +3,7 @@ import Observation
 import PendantAssistant
 import PendantAudio
 import PendantAudioUI
+import PendantCore
 import PendantModels
 import PendantTranscripts
 import PendantTranscriptsUI
