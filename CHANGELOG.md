@@ -4,7 +4,7 @@ What changed in Pendant Keeper, newest first, by the day it reached `main`. Numb
 
 ## 2026-12-23
 
-- If a download is unfinished and Keeper can no longer find that Pendant, for example because its Bluetooth ID changed, you can set the download aside and choose a Pendant again. It stays saved as unfinished, and Auto-free turns off until you turn it on again. A Pendant that still has to confirm a storage-free request can't be switched yet, and Keeper now says why.
+- If a download is unfinished and Keeper can no longer find that Pendant, for example because its Bluetooth ID changed, you can set the download aside and choose a Pendant again. It stays saved as unfinished, and Auto-free turns off until you turn it on again. A Pendant that still has to confirm a storage-free request can't be switched yet, and Keeper now says why. ([#109](https://github.com/tinatsntx/pendant/pull/109))
 - If your Pendant gets a new Bluetooth ID and Keeper saves a recording again in full, Recordings lists it once and Keeper doesn't transcribe it twice. A recording that only partly repeats is still listed. A Private mark on either copy counts for both. No saved files are deleted. ([#107](https://github.com/tinatsntx/pendant/pull/107))
 - The recordings tabs load again after you free up iPhone storage, and say so when the archive has stopped to protect your recordings. ([#104](https://github.com/tinatsntx/pendant/pull/104))
 - If the archive hits a storage problem, the recordings tabs show how to recover it again. The date update no longer stays paused after you reopen Keeper. ([#103](https://github.com/tinatsntx/pendant/pull/103))
