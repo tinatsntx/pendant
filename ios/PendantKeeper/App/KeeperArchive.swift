@@ -20,9 +20,15 @@ struct ArchiveSummary: Equatable {
         let pages: Int
         var id: String { day }
     }
+    /// Every saved page file, which syncing, freeing, export and maintenance work with.
     var pages = 0
-    var days: [Day] = []
-    var sessions = 0
+    /// What the owner sees: a page saved under two Bluetooth IDs counts once.
+    var shown = Counts()
+    struct Counts: Equatable {
+        var pages = 0
+        var days: [Day] = []
+        var sessions = 0
+    }
     var unverifiedFiles = 0
     var conflictFiles = 0
     var quarantinedFiles = 0
@@ -75,6 +81,8 @@ public final class KeeperArchive: @unchecked Sendable {
     /// Root of the verified archive: raw pages, ledger, and unverified or conflict evidence.
     public let root: URL
     let archive: Archive
+    /// Which copy of a page saved under two Bluetooth IDs the owner sees. Display only: nothing that syncs or frees reads it.
+    let samePages: SamePageFilter
     private var known: [Key: LedgerEntry] = [:]
     private var knownByDeviceIndex: [DeviceIndexKey: LedgerEntry] = [:]
     /// Evidence names ("unverified/<name>", "conflicts/<name>") kept before this build recorded provenance.
@@ -92,7 +100,7 @@ public final class KeeperArchive: @unchecked Sendable {
     private static let witnessLogName = "witnesses.jsonl"
     private var backupMigrated = false
     private(set) var indexed = false
-    private var cachedSummaryStats: (pages: Int, days: [ArchiveSummary.Day], sessions: Int)?
+    private var cachedSummaryStats: (pages: Int, shown: ArchiveSummary.Counts)?
     private struct SessionKey: Hashable { let device: String; let session: UInt32 }
     private var backupMigrationMarker: URL { root.deletingLastPathComponent().appending(path: ".archive-backup-migrated-v1") }
     @MainActor private var consumers: [Weak] = []
@@ -119,6 +127,21 @@ public final class KeeperArchive: @unchecked Sendable {
     static let evidenceByteLimit = 4 * 1024 * 1024
     private final class Weak { weak var value: (any ArchiveConsumer)?; init(_ v: any ArchiveConsumer) { value = v } }
 
+    private static let samePagesLock = NSLock()
+    nonisolated(unsafe) private static var samePagesByFolder: [String: SamePageFilter] = [:]
+
+    /// One per support folder, so the archive, the transcripts and the Private switches agree on the copy shown. The
+    /// choices are kept in Assistant Library, which the iPhone's backup includes, so a restore keeps them too.
+    static func samePages(in support: URL) -> SamePageFilter {
+        let folder = support.resolvingSymlinksInPath().standardizedFileURL
+        return samePagesLock.withLock {
+            if let filter = samePagesByFolder[folder.path] { return filter }
+            let filter = SamePageFilter(file: folder.appending(path: "Assistant Library/same-pages.json"))
+            samePagesByFolder[folder.path] = filter
+            return filter
+        }
+    }
+
     public static func defaultRoot() throws -> URL {
         try SyncJournalStore.defaultDirectory().appending(path: "Archive", directoryHint: .isDirectory)
     }
@@ -129,6 +152,7 @@ public final class KeeperArchive: @unchecked Sendable {
         self.policy = policy
         self.root = parent.resolvingSymlinksInPath().appending(path: root.lastPathComponent, directoryHint: .isDirectory)
             .standardizedFileURL
+        samePages = Self.samePages(in: parent)
         self.now = now
         // Capture files stay writable while locked if they were open (plan: CompleteUnlessOpen).
         var recovered: [Key: LedgerEntry] = [:]
@@ -789,25 +813,35 @@ public final class KeeperArchive: @unchecked Sendable {
         guard archive.state == .ready else { return result }
         if let cached = cachedSummaryStats {
             result.pages = cached.pages
-            result.days = cached.days
-            result.sessions = cached.sessions
+            result.shown = cached.shown
         } else {
             var days: [String: Int] = [:]
             var sessions = Set<SessionKey>()
-            var pages = 0
-            // Recovery and ingestion already maintain this index on the archive work queue.
-            for entry in known.values where entry.classification != .malformed {
-                pages += 1
+            func show(_ entry: LedgerEntry) {
+                result.shown.pages += 1
                 if let day = Self.dayFolder(in: entry.rawPath) {
                     days[day, default: 0] += 1
                 }
                 sessions.insert(SessionKey(device: entry.scope.device, session: entry.scope.session))
             }
-            let sortedDays = days.keys.sorted().map { ArchiveSummary.Day(day: $0, pages: days[$0] ?? 0) }
-            cachedSummaryStats = (pages: pages, days: sortedDays, sessions: sessions.count)
-            result.pages = pages
-            result.days = sortedDays
-            result.sessions = sessions.count
+            // Recovery and ingestion already maintain this index on the archive work queue.
+            for entry in known.values where entry.classification != .malformed {
+                result.pages += 1
+                show(entry)
+            }
+            if Set(sessions.map(\.device)).count > 1 {
+                let entries = known.values.filter { $0.classification != .malformed }
+                // If the earlier choices can't be read now, every file counts until the next summary.
+                if let hidden = try? samePages.find(in: entries, root: root).hidden, !hidden.isEmpty {
+                    result.shown = ArchiveSummary.Counts()
+                    days = [:]
+                    sessions = []
+                    for (offset, entry) in entries.enumerated() where !hidden.contains(offset) { show(entry) }
+                }
+            }
+            result.shown.days = days.keys.sorted().map { ArchiveSummary.Day(day: $0, pages: days[$0] ?? 0) }
+            result.shown.sessions = sessions.count
+            cachedSummaryStats = (pages: result.pages, shown: result.shown)
         }
         if result.pages == 0 && !result.hasEvidence {
             result.hasOnlyReceipts = ["unverified", "conflicts"].contains { folder in

@@ -12,6 +12,8 @@ public struct RecordingIndex: Sendable {
         /// Counts by archive folder day, except that undated audio has its
         /// own group even when the archive used a fallback folder.
         public let audioByDay: [String: RecordingDayCoverage]
+        /// Pages saved under two Bluetooth IDs. Only the copy saved first is in the values above.
+        public let samePages: [SamePages]
     }
 
     package enum IndexProgress: Equatable, Sendable {
@@ -23,22 +25,26 @@ public struct RecordingIndex: Sendable {
     let pages: ArchivePages
     private let derivedRoot: URL
     private let maximumGap: TimeInterval
+    private let samePages: SamePageFilter
     private let cacheMemo = CacheMemo()
 
     /// Uses the caller's open archive. The derived directory is created on demand.
     /// The maximum gap is measured between consecutive page timestamps in seconds.
-    public init(archive: Archive, derivedRoot: URL, maximumGap: TimeInterval = 30) throws {
-        try self.init(source: LedgerReader(archive), derivedRoot: derivedRoot, maximumGap: maximumGap)
+    /// `samePages` keeps which copy of a page saved under two Bluetooth IDs is shown.
+    public init(archive: Archive, derivedRoot: URL, maximumGap: TimeInterval = 30,
+                samePages: SamePageFilter = SamePageFilter()) throws {
+        try self.init(source: LedgerReader(archive), derivedRoot: derivedRoot, maximumGap: maximumGap, samePages: samePages)
     }
 
     // Capture only the archive's read-only bridge for the UI's background indexing task.
     package static func loader(archive: Archive, derivedRoot: URL,
                                maximumGap: TimeInterval) -> @Sendable () throws -> RecordingIndex {
         let source = LedgerReader(archive)
-        return { try RecordingIndex(source: source, derivedRoot: derivedRoot, maximumGap: maximumGap) }
+        let samePages = SamePageFilter()
+        return { try RecordingIndex(source: source, derivedRoot: derivedRoot, maximumGap: maximumGap, samePages: samePages) }
     }
 
-    private init(source: LedgerReader, derivedRoot: URL, maximumGap: TimeInterval) throws {
+    private init(source: LedgerReader, derivedRoot: URL, maximumGap: TimeInterval, samePages: SamePageFilter) throws {
         guard source.root.isFileURL, derivedRoot.isFileURL, maximumGap.isFinite, maximumGap >= 0 else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
@@ -46,6 +52,7 @@ public struct RecordingIndex: Sendable {
         self.pages = ArchivePages(root: source.root.resolvingSymlinksInPath().standardizedFileURL, source: source)
         self.derivedRoot = derivedRoot.standardizedFileURL
         self.maximumGap = maximumGap
+        self.samePages = samePages
         _ = try workingDirectory()
     }
 
@@ -80,6 +87,11 @@ public struct RecordingIndex: Sendable {
             if lhs.scope.epoch != rhs.scope.epoch { return lhs.scope.epoch < rhs.scope.epoch }
             return lhs.index < rhs.index
         }
+        // A copy saved later under another Bluetooth ID is left out here, so it is never read, grouped or counted.
+        let copies = try samePages.find(in: entries, root: source.root)
+        if !copies.hidden.isEmpty {
+            entries = entries.indices.lazy.filter { !copies.hidden.contains($0) }.map { entries[$0] }
+        }
 
         reporting?(.checkingPages(checked: 0, total: entries.count))
         let hasOffloadDir = FileManager.default.fileExists(atPath: pages.root.appending(path: "offload-index/raw").path)
@@ -93,7 +105,7 @@ public struct RecordingIndex: Sendable {
             cursorStart = cursorEnd
         }
 
-        var grouping = RecordingGroups(root: pages.root, maximumGap: maximumGap)
+        var grouping = RecordingGroups(root: pages.root, maximumGap: maximumGap, samePages: copies.runs)
         if entries.count < 512 || batchRanges.count <= 1 {
             let dirCursor = pages.makeCursor()
             for range in batchRanges {

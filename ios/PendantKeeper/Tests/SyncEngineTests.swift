@@ -15300,9 +15300,48 @@ final class NewPhoneIDCharacterizationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.lastOutcome?.replayed, 0, "none recognised", line: line)
         XCTAssertEqual(h.engine.lastOutcome?.conflicts, 0, line: line)
         let summary = try XCTUnwrap(h.engine.library).summary()
-        XCTAssertEqual(summary.pages, 20, line: line)
-        XCTAssertEqual(summary.sessions, 2, line: line)
+        XCTAssertEqual(summary.pages, 20, "every file, for syncing and freeing", line: line)
+        XCTAssertEqual(summary.shown.pages, 10, "the owner sees each page once", line: line)
+        XCTAssertEqual(summary.shown.sessions, 1, line: line)
+        XCTAssertEqual(summary.shown.days.map(\.pages), [10], line: line)
         XCTAssertFalse(summary.hasEvidence, "nothing tells the owner", line: line)
+    }
+
+    /// Counts show each page once and the first copy stays the one shown after a relaunch, while a backup to Files still
+    /// has every file.
+    func testADoubledArchiveCountsEachPageOnceAndExportsEveryFile() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.syncNow()
+        syncChoosing(device, h)
+        var library = try XCTUnwrap(h.engine.library)
+        let once = library.summary()
+        XCTAssertEqual(once.pages, 10)
+        XCTAssertEqual(once.shown.pages, 10)
+        let choices = h.root.appending(path: "Support/Assistant Library/same-pages.json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: choices.path), "one Bluetooth ID writes nothing")
+
+        h.engine.chooseDifferentPendant()
+        syncChoosing(newID, h)
+        library = try XCTUnwrap(h.engine.library)
+        XCTAssertEqual(library.summary().shown, once.shown, "unchanged for the owner")
+        XCTAssertEqual(library.summary().pages, 20)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: choices.path))
+        XCTAssertEqual(try library.samePages.decisions().map(\.shown), [device.uuidString])
+        XCTAssertEqual(try library.samePages.decisions().map(\.hidden), [newID.uuidString])
+
+        h.engine.exportArchive(documents: h.documents)
+        let exports = h.documents.appending(path: "Exports")
+        let folder = try XCTUnwrap(try FileManager.default.contentsOfDirectory(atPath: exports.path).first)
+        struct Manifest: Decodable { struct File: Decodable { let path: String }; let files: [File] }
+        let raw = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: exports.appending(path: folder + "/raw-manifest.json")))
+        XCTAssertEqual(raw.files.count, 20)
+
+        h.close()
+        h = try Harness(root: h.root)
+        library = try XCTUnwrap(h.engine.library)
+        XCTAssertEqual(library.summary().shown, once.shown)
+        XCTAssertEqual(library.summary().pages, 20)
     }
 
     /// Only what Keeper leaves in an iPhone backup reaches the new phone (`KeeperArchiveBackupPolicy`).

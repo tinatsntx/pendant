@@ -209,13 +209,17 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(scan.contains("return index.finish(scan, clock: snapshot.map(Self.pageClock), unlockedThroughout: unlockedThroughout)"))
         XCTAssertTrue(scan.contains("startedUnlocked && Self.isUnlocked && Self.protectedDataChanges == changesAtStart"))
         // `main`'s list wiring: the list shows its own scan and hands it to `update`, exactly as on `main`.
+        // `update` then only takes a hidden copy's words out of the transcript index; the list is untouched.
         XCTAssertTrue(media.contains("RecordingsView(index: media.index, refreshID: media.refreshID, load: media.recordingLibrary,"))
         XCTAssertTrue(media.contains("onRefresh: media.update) { recording, index in"))
         XCTAssertTrue(media.contains("    func update(_ snapshot: RecordingIndex.Snapshot) {\n"
             + "        recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })\n"
             + "        audioByDay = snapshot.audioByDay\n"
             + "        latestRecordingStart = snapshot.recordings.first?.calendarStart\n"
-            + "        hasIndexed = true\n    }\n"))
+            + "        hasIndexed = true\n        removeHiddenWords(snapshot)\n    }\n"))
+        let hidden = section(media, from: "private func removeHiddenWords(", to: "\n    }\n")
+        XCTAssertTrue(hidden.contains("guard !snapshot.samePages.isEmpty, let transcripts else { return }"))
+        XCTAssertFalse(hidden.contains("recordings"))
         XCTAssertEqual(occurrences(of: "recordings = ", in: media), 1)
         XCTAssertTrue(media.contains("    private var recordings: [String: Recording] = [:]\n"))
         for word in ["AcceptedScans", "showLatestAccepted", "listing", "beginRefresh", "RecordingRefreshOutcome", ".superseded", "let newer"] {
@@ -317,6 +321,8 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(views.contains("case let .recording(_, range?): state.setPrivate(value, recording: range)"))
         let state = try source("KeeperHandoff.swift")
         XCTAssertTrue(state.contains("try library.setPrivate(value, range: range)\n"))
+        // The one addition is the same audio saved under another Bluetooth ID, and only when turning it off.
+        XCTAssertTrue(state.contains("let ranges = value ? [range] : [range] + KeeperSameAudio.current.copies(of: range)\n"))
         for name in ["HandoffViews.swift", "KeeperHandoff.swift", "RecordingsTab.swift"] {
             let text = try source(name)
             for word in ["endingSession", "sessionEndListing", "SessionListing"] {

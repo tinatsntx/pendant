@@ -276,8 +276,9 @@ private func oneScanWorld(_ items: [String: DateInterval]) -> (FixedTranscriptSo
         #expect(await marks.privateRecordings(among: all).isEmpty)
     }
 
-    /// Characterization, not a goal: what a mark covers today when a new iPhone gives the same Pendant another
-    /// Bluetooth ID and the same pages are saved again under it. The second copy is not Private.
+    /// Characterization, not a goal: what a mark covers when a new iPhone gives the same Pendant another Bluetooth ID,
+    /// the same pages are saved again under it, and no scan has said they are the same. The second copy is not Private.
+    /// With the scan's list of identical pages it is (`SameAudioTests`).
     @Test func characterizationARecordingMarkMissesTheSameAudioUnderANewBluetoothID() async throws {
         let (library, support) = library()
         defer { try? FileManager.default.removeItem(at: support) }

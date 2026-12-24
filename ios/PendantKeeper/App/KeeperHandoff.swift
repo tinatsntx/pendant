@@ -33,6 +33,7 @@ enum KeeperTranscripts {
             let root = directory.deletingLastPathComponent().resolvingSymlinksInPath().appending(path: "Archive")
             guard try RecordingTime.backfillComplete(in: root) else { throw KeeperArchiveError.notIndexed }
             try prepare(directory)
+            let samePages = KeeperArchive.samePages(in: root.deletingLastPathComponent())
             // Every transcript save advances the privacy epoch at the write itself.
             let store = try TranscriptStore(directory: directory, timeZone: .current,
                                             hasCalendarDate: { transcript in
@@ -44,6 +45,8 @@ enum KeeperTranscripts {
                     return page != range.firstPage ||
                         abs(date.addingTimeInterval(Double(range.start.packet) / 50).timeIntervalSince(source.start)) < 0.001
                 }
+            }, isHiddenCopy: { id, source in
+                KeeperSameAudio.of(samePages).hides(recordingID: id, revision: source?.revision)
             }, privacyChanged: { PrivacyEpoch.shared.advance() })
             opened = (path, store)
             return store
@@ -69,6 +72,25 @@ enum KeeperTranscripts {
         try SyncJournalStore.prepare(directory, policy: IPhoneFilePolicy())
         try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen],
                                               ofItemAtPath: directory.path)
+    }
+}
+
+/// Pages saved under two Bluetooth IDs, as the Private marks and the transcript library read them.
+enum KeeperSameAudio {
+    /// The app's own archive, as last scanned. Empty with one Bluetooth ID, and while the choices can't be read (a
+    /// locked iPhone), when nothing can be exported either.
+    static var current: SameAudio {
+        guard let support = try? SyncJournalStore.defaultDirectory() else { return SameAudio() }
+        return of(KeeperArchive.samePages(in: support))
+    }
+
+    static func of(_ filter: SamePageFilter) -> SameAudio { of((try? filter.decisions()) ?? []) }
+
+    static func of(_ runs: [SamePages]) -> SameAudio {
+        SameAudio(runs.map {
+            SameAudio.Run(shown: .pages(device: $0.shown, session: $0.session, epoch: $0.epoch, first: $0.first, last: $0.last),
+                          hiddenDevice: $0.hidden)
+        })
     }
 }
 
@@ -328,7 +350,7 @@ final class KeeperAIState {
     func isPrivate(recording range: RecordingRange?) -> Bool {
         if !marksLoaded || marksProblem != nil { return true }
         guard let range else { return true }
-        return switches.isOn(.recording(range), marks: marks)
+        return switches.isOn(.recording(range), marks: marks, same: KeeperSameAudio.current)
     }
 
     func markProblem(day: String, shown: DateInterval?, timeZone: String) -> String? {
@@ -362,12 +384,16 @@ final class KeeperAIState {
     /// another recording, a page shared with a neighbour split mid-page included, keeps that audio.
     /// Nothing else is removed: an older mark left running to the end of the session keeps the part
     /// after this recording, so a later recording stays Private until it is turned off itself
-    /// (`AssistantLibrary.setPrivate(_:range:)`).
+    /// (`AssistantLibrary.setPrivate(_:range:)`). A mark on a hidden copy of the same audio keeps the switch
+    /// on, so turning it off removes that too.
     func setPrivate(_ value: Bool, recording range: RecordingRange) {
         guard services != nil else { return }
-        if !value { services?.pendingMarks.subtract(range) }
+        let ranges = value ? [range] : [range] + KeeperSameAudio.current.copies(of: range)
+        if !value { ranges.forEach { services?.pendingMarks.subtract($0) } }
         changeMark(.recording(range), value: value, hold: value ? PrivateMarkSet(recordingRanges: [range]) : nil) { library in
-            try library.setPrivate(value, range: range)
+            for range in ranges {
+                try library.setPrivate(value, range: range)
+            }
         }
     }
 

@@ -34,6 +34,81 @@ final class RecordingIndexTests: XCTestCase {
         }
     }
 
+    /// The shape of a snapshot, for comparing scans.
+    private func summary(_ scan: RecordingIndex.Snapshot) -> [String] {
+        scan.recordings.map { "\($0.id) \($0.firstIndex)-\($0.lastIndex) \($0.issues.map { "\($0.reason) \($0.indices)" })" }
+            + scan.issues.map { "issue \($0.scope.device) \($0.reason) \($0.indices)" }
+    }
+
+    /// The same pages saved again under a new Bluetooth ID are listed once, wherever the two sets overlap.
+    func testIdenticalPagesUnderAnotherBluetoothIDAreListedOnce() throws {
+        for (pages, tail) in [(UInt32(1)...8, []), (UInt32(1)...10, ["new:7:initial:9:0 9-10 []"]), (3...6, []),
+                              (7...9, ["new:7:initial:9:0 9-9 []"])] {
+            let rig = try SyntheticArchive()
+            defer { rig.close() }
+            let new = try PageScope(device: "new", session: 7, epoch: "initial")
+            for index in UInt32(1)...8 { try rig.capture(index, offset: UInt64(index) * 1_000) }
+            let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+            let before = try index.refresh()
+            XCTAssertTrue(before.samePages.isEmpty)
+            for index in pages { try rig.capture(index, offset: UInt64(index) * 1_000, scope: new) }
+            let after = try index.refresh()
+            XCTAssertEqual(Set(summary(after)), Set(summary(before) + tail), "\(pages)")
+            XCTAssertEqual(after.audioByDay["2025-06-15"]?.total, 8 + (tail.isEmpty ? 0 : Int(pages.upperBound) - 8))
+            XCTAssertEqual(after.samePages, [SamePages(session: 7, epoch: "initial", first: pages.lowerBound,
+                                                       last: min(8, pages.upperBound), shown: "synthetic", hidden: "new")])
+        }
+    }
+
+    /// Pages hidden in the middle split the later copy's recording, and are not reported as missing. Real gaps still are.
+    func testHiddenPagesSplitButAreNotMissing() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        let new = try PageScope(device: "new", session: 7, epoch: "initial")
+        for index in UInt32(3)...4 { try rig.capture(index, offset: UInt64(index) * 1_000) }
+        // Page 6 was never saved; page 3 to 4 are hidden.
+        for index in [UInt32(1), 2, 3, 4, 5, 7] { try rig.capture(index, offset: UInt64(index) * 1_000, scope: new) }
+        let scan = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot).refresh()
+        XCTAssertEqual(scan.recordings.filter { $0.scope.device == "new" }.map(\.firstIndex).sorted(), [1, 5, 7])
+        XCTAssertEqual(scan.recordings.filter { $0.scope.device == "synthetic" }.map(\.pageCount), [2])
+        XCTAssertEqual(scan.issues.map(\.indices), [6...6])
+        XCTAssertEqual(scan.issues.map(\.reason), [.missingPages])
+    }
+
+    /// A damaged first copy shows its problem. The good second copy is not used instead.
+    func testADamagedOrMissingFirstCopyIsShownAsAProblem() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        let new = try PageScope(device: "new", session: 7, epoch: "initial")
+        for scope in [rig.scope, new] {
+            for index in UInt32(1)...3 { try rig.capture(index, offset: UInt64(index) * 1_000, scope: scope) }
+        }
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        XCTAssertEqual(try index.refresh().recordings.map(\.pageCount), [3])
+        let first = try XCTUnwrap(rig.archive.committedEntry(scope: rig.scope, index: 2))
+        let url = rig.archive.root.appending(path: first.rawPath)
+        try FileManager.default.removeItem(at: url)
+        for damage in [false, true] {
+            if damage { try Data("damaged".utf8).write(to: url) }
+            let scan = try index.refresh()
+            XCTAssertEqual(scan.recordings.map(\.firstIndex).sorted(), [1, 3])
+            XCTAssertTrue(scan.recordings.allSatisfy { $0.scope == rig.scope })
+            XCTAssertEqual(scan.issues.map(\.indices), [2...2])
+            XCTAssertEqual(scan.issues.map(\.scope), [rig.scope])
+        }
+    }
+
+    /// Different bytes under one page number are different recordings: both stay.
+    func testTheSamePageNumberWithDifferentAudioShowsBoth() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        try rig.capture(1, offset: 5_000, scope: PageScope(device: "new", session: 7, epoch: "initial"))
+        let scan = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot).refresh()
+        XCTAssertEqual(Set(scan.recordings.map(\.scope.device)), ["synthetic", "new"])
+        XCTAssertTrue(scan.samePages.isEmpty)
+    }
+
     func testLegacyArchivePublishesItsTrustedDateAndSplitsTheVetoedPageOnRelaunch() throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }

@@ -467,7 +467,7 @@ enum KeeperDiagnosticReport {
         if engine.archiveOpening && engine.library == nil {
             lines.append("Archive counts unavailable while opening the archive.")
         } else {
-            lines.append("Pages archived: \(engine.summary.pages), Days covered: \(engine.summary.days.count), Sessions: \(engine.summary.sessions)")
+            lines.append("Pages archived: \(engine.summary.shown.pages), Days covered: \(engine.summary.shown.days.count), Sessions: \(engine.summary.shown.sessions), Page files saved: \(engine.summary.pages)")
         }
         lines.append("Evidence counts: unverified=\(engine.summary.unverifiedFiles), conflicts=\(engine.summary.conflictFiles), quarantine=\(engine.summary.quarantinedFiles), pending=\(engine.summary.recoveredPendingFiles)")
         if let v = engine.libraryProblem { lines.append("libraryProblem: \(v)") }
@@ -517,10 +517,10 @@ enum KeeperDiagnosticReport {
                 }
             }
         }
-        if !engine.summary.days.isEmpty {
+        if !engine.summary.shown.days.isEmpty {
             lines.append("")
             lines.append("--- Recent Archive Days ---")
-            for day in engine.summary.days.suffix(30) {
+            for day in engine.summary.shown.days.suffix(30) {
                 lines.append("\(day.day): \(day.pages) pages")
                 if let coverage = audioCoverage[day.day] {
                     lines.append("  Recording index: \(coverage)")

@@ -66,6 +66,7 @@ public struct RecordingDayCoverage: Sendable, Equatable {
 struct RecordingGroups {
     let root: URL
     let maximumGap: TimeInterval
+    let samePages: [SamePages]
     private let maximumPackets = Int(PendantOpus.maximumDuration) * PendantOpus.packetsPerSecond
 
     private var recordings: [Recording] = []
@@ -80,8 +81,9 @@ struct RecordingGroups {
     private var slices: [PageSlice] = []
     private var clock = RecordingClock(packetsPerSecond: PendantOpus.packetsPerSecond)
 
-    init(root: URL, maximumGap: TimeInterval) {
+    init(root: URL, maximumGap: TimeInterval, samePages: [SamePages] = []) {
         self.root = root
+        self.samePages = samePages
         self.maximumGap = maximumGap
     }
 
@@ -108,7 +110,9 @@ struct RecordingGroups {
         }
         if let previousIndex, entry.index > previousIndex, entry.index - previousIndex > 1 {
             endRecording()
-            addIssue(.missingPages, indices: (previousIndex + 1)...(entry.index - 1), scope: entry.scope)
+            for gap in SamePages.missing((previousIndex + 1)...(entry.index - 1), in: entry.scope, hidden: samePages) {
+                addIssue(.missingPages, indices: gap, scope: entry.scope)
+            }
         }
         previousIndex = entry.index
 
@@ -182,6 +186,6 @@ struct RecordingGroups {
             if $0.start != $1.start { return $0.start > $1.start }
             return $0.id < $1.id
         }
-        return RecordingIndex.Snapshot(recordings: recordings, issues: allIssues, audioByDay: audioByDay)
+        return RecordingIndex.Snapshot(recordings: recordings, issues: allIssues, audioByDay: audioByDay, samePages: samePages)
     }
 }

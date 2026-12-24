@@ -348,17 +348,17 @@ struct ArchiveTab: View {
             List {
                 PendantSectionPickerSection()
                 Section("Your library") {
-                    LabeledContent("Audio saved", value: String(format: "%.1f hrs", Double(engine.summary.pages) * 1.4 / 3600))
-                    if !engine.summary.days.isEmpty {
+                    LabeledContent("Audio saved", value: String(format: "%.1f hrs", Double(engine.summary.shown.pages) * 1.4 / 3600))
+                    if !engine.summary.shown.days.isEmpty {
                         NavigationLink {
-                            ArchiveDaysView(days: engine.summary.days)
+                            ArchiveDaysView(days: engine.summary.shown.days)
                         } label: {
-                            LabeledContent("Days recorded", value: engine.summary.days.count.formatted())
+                            LabeledContent("Days recorded", value: engine.summary.shown.days.count.formatted())
                         }
                     } else {
                         LabeledContent("Days recorded", value: "0")
                     }
-                    LabeledContent("Saved pages", value: engine.summary.pages.formatted())
+                    LabeledContent("Saved pages", value: engine.summary.shown.pages.formatted())
                     if let reason = engine.archiveProtectionReason {
                         LabeledContent("Library status", value: "Stopped to protect your recordings")
                         Text(reason)

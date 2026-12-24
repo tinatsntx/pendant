@@ -243,7 +243,7 @@ struct RecentConversations: View {
         // transcription cutoff. Don't diagnose a partial or stale scan.
         return Meetings.days(.current).enumerated().compactMap { offset, day in
             guard offset == 0 || rows.isEmpty, let stats = media.audioByDay[day],
-                  engine.summary.days.first(where: { $0.day == day })?.pages == stats.total,
+                  engine.summary.shown.days.first(where: { $0.day == day })?.pages == stats.total,
                   let reason = stats.missingAudioExplanation else { return nil }
             return (offset == 0 ? "Today" : "Yesterday") + " · \(stats.total.formatted()) pages. " + reason
         }

@@ -32,7 +32,7 @@ final class KeeperMedia: ArchiveConsumer {
         let support = library.root.deletingLastPathComponent()
         let audio = support.appending(path: "Derived Audio", directoryHint: .isDirectory)
         try Self.prepare(audio)
-        index = try RecordingIndex(archive: library.archive, derivedRoot: audio)
+        index = try RecordingIndex(archive: library.archive, derivedRoot: audio, samePages: library.samePages)
         transcriptDirectory = support.appending(path: "Transcript Library", directoryHint: .isDirectory)
         privacyIndex = KeeperPrivacy.shared?.archiveIndex
             ?? ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration }, requiresTrustedDates: true)
@@ -76,6 +76,13 @@ final class KeeperMedia: ArchiveConsumer {
         audioByDay = snapshot.audioByDay
         latestRecordingStart = snapshot.recordings.first?.calendarStart
         hasIndexed = true
+        removeHiddenWords(snapshot)
+    }
+
+    /// An archive doubled before this scan has words from both copies. Later saves and rebuilds leave them out.
+    private func removeHiddenWords(_ snapshot: RecordingIndex.Snapshot) {
+        guard !snapshot.samePages.isEmpty, let transcripts else { return }
+        Task { try? await transcripts.removeHiddenCopies() }
     }
 
     /// Whether the iPhone is unlocked now.
@@ -130,7 +137,7 @@ final class KeeperMedia: ArchiveConsumer {
         }, unreadable: problemPages(snapshot), unknownDates: snapshot.recordings.compactMap {
             $0.hasTrustedDate ? nil : RecordingRange.pages(device: $0.scope.device, session: $0.scope.session,
                                                             epoch: $0.scope.epoch, first: $0.firstIndex, last: $0.lastIndex)
-        })
+        }, sameAudio: KeeperSameAudio.of(snapshot.samePages))
     }
 
     /// The pages a snapshot reports a problem with, any problem, as whole-page ranges.
@@ -195,7 +202,10 @@ final class KeeperMedia: ArchiveConsumer {
         recordings.values.filter { !$0.hasTrustedDate }.sorted { $0.id < $1.id }
     }
 
-    func recording(id: String) -> Recording? { recordings[id] }
+    /// A star, to-do or recap can name a copy that is hidden now: it opens the one shown.
+    func recording(id: String) -> Recording? {
+        recordings[id] ?? KeeperSameAudio.current.shownID(for: id).flatMap { recordings[$0] }
+    }
 }
 
 struct KeeperLibraryTab: View {

@@ -382,6 +382,11 @@ public struct PrivateMarkSet: Sendable, Equatable {
         recordingRanges.contains { $0.overlaps(range) }
     }
 
+    /// Whether any marked audio lies in `range` or in the same audio saved under another Bluetooth ID.
+    public func covers(range: RecordingRange, orCopiesIn same: SameAudio) -> Bool {
+        covers(range: range) || same.copies(of: range).contains { covers(range: $0) }
+    }
+
     /// Whether a day name is one Keeper writes: four, two and two ASCII digits naming a real date.
     public static func isDay(_ day: String) -> Bool {
         let parts = day.split(separator: "-", omittingEmptySubsequences: false)
@@ -597,11 +602,15 @@ public struct ArchivePageClock: Sendable, Equatable {
     public private(set) var unreadable: [RecordingRange]
     /// Audio with an untrusted date is Private even with an empty marks file.
     public let unknownDates: [RecordingRange]
+    /// Audio the scan found under two Bluetooth IDs. `pages` holds only the copy that is shown.
+    public let sameAudio: SameAudio
 
     /// `unreadable` lists the pages a completed scan, made with the iPhone unlocked throughout, could
     /// not read. Only a transcript whose audio touches one of them is refused for it; the rest of the
     /// archive is judged as usual.
-    public init(pages: [Page], unreadable: [RecordingRange] = [], unknownDates: [RecordingRange] = []) {
+    public init(pages: [Page], unreadable: [RecordingRange] = [], unknownDates: [RecordingRange] = [],
+                sameAudio: SameAudio = SameAudio()) {
+        self.sameAudio = sameAudio
         self.unknownDates = unknownDates
         self.unreadable = unreadable
         for page in pages {
@@ -972,7 +981,7 @@ public struct StoredPrivacyMarks: PrivacyMarks {
                 continue
             }
             let range = source.endKnown ? source.range : source.range.throughEndOfSession
-            if clock?.touchesUnknownDate(range) == true || marks.covers(range: range) {
+            if clock?.touchesUnknownDate(range) == true || marks.covers(range: range, orCopiesIn: clock?.sameAudio ?? SameAudio()) {
                 result.insert(id)
                 continue
             }
