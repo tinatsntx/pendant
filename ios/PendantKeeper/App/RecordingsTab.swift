@@ -3,6 +3,7 @@ import Observation
 import PendantAssistant
 import PendantAudio
 import PendantAudioUI
+import PendantCore
 import PendantModels
 import PendantTranscripts
 import PendantTranscriptsUI
@@ -32,7 +33,9 @@ final class KeeperMedia: ArchiveConsumer {
         let support = library.root.deletingLastPathComponent()
         let audio = support.appending(path: "Derived Audio", directoryHint: .isDirectory)
         try Self.prepare(audio)
-        index = try RecordingIndex(archive: library.archive, derivedRoot: audio)
+        // Kept beside the Private marks, in the iPhone's backup.
+        let bluetoothIDs = BluetoothIDOrder(file: support.appending(path: "Assistant Library/bluetooth-ids.json"))
+        index = try RecordingIndex(archive: library.archive, derivedRoot: audio, bluetoothIDs: bluetoothIDs)
         transcriptDirectory = support.appending(path: "Transcript Library", directoryHint: .isDirectory)
         privacyIndex = KeeperPrivacy.shared?.archiveIndex
             ?? ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration }, requiresTrustedDates: true)
@@ -130,7 +133,10 @@ final class KeeperMedia: ArchiveConsumer {
         }, unreadable: problemPages(snapshot), unknownDates: snapshot.recordings.compactMap {
             $0.hasTrustedDate ? nil : RecordingRange.pages(device: $0.scope.device, session: $0.scope.session,
                                                             epoch: $0.scope.epoch, first: $0.firstIndex, last: $0.lastIndex)
-        })
+        }, sameAudio: SameAudio(snapshot.samePages.map {
+            SameAudio.Run(pages: .pages(device: $0.devices[0], session: $0.session, epoch: $0.epoch, first: $0.first, last: $0.last),
+                          devices: $0.devices)
+        }))
     }
 
     /// The pages a snapshot reports a problem with, any problem, as whole-page ranges.

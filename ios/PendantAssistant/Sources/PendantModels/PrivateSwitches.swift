@@ -4,8 +4,8 @@ import Foundation
 ///
 /// A switch shows what the owner asked for while that change's write is under way, then what the marks
 /// file holds: for a day, its own mark (made from exactly that listing, `PrivateMarkSet.owns`); for a
-/// recording, on when any of its audio overlaps a mark (`PrivateMarkSet.covers(range:)`), since any
-/// marked audio keeps its transcript on the iPhone. A failed write never leaves
+/// recording, on when any of its audio, or a copy of it saved under another Bluetooth ID, overlaps a mark
+/// (`PrivateMarkSet.covers(range:orCopiesIn:)`), since any marked audio keeps its transcript on the iPhone. A failed write never leaves
 /// a switch claiming a protection the file does not hold: once a read made after the write has finished
 /// arrives, the switch shows the file's state, and its message says the mark was not saved. The mark
 /// itself stays held in `PendingPrivateMarks` for the rest of the process, which the message says.
@@ -93,11 +93,11 @@ public struct PrivateSwitches: Sendable {
     public var waiting: Set<String> { Set(requested.keys) }
 
     /// Whether the switch shows on, given the marks file as last read.
-    public func isOn(_ subject: Subject, marks: PrivateMarkSet) -> Bool {
+    public func isOn(_ subject: Subject, marks: PrivateMarkSet, same: SameAudio = SameAudio()) -> Bool {
         if let asked = requested[subject.key]?.value { return asked }
         switch subject {
         case let .day(day, shown, zone): return marks.owns(day: day, shown: shown, timeZone: zone)
-        case let .recording(range): return marks.covers(range: range)
+        case let .recording(range): return marks.covers(range: range, orCopiesIn: same)
         }
     }
 

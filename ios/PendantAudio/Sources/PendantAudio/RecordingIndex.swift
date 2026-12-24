@@ -12,6 +12,14 @@ public struct RecordingIndex: Sendable {
         /// Counts by archive folder day, except that undated audio has its
         /// own group even when the archive used a fallback folder.
         public let audioByDay: [String: RecordingDayCoverage]
+        /// Pages held under several Bluetooth IDs, whatever is listed.
+        public internal(set) var samePages: [SamePages] = []
+        /// IDs of recordings saved again in full under a later Bluetooth ID (`markDuplicates`). They stay in `recordings`.
+        public internal(set) var duplicates: Set<String> = []
+        /// What to list and to transcribe automatically: each recording once.
+        public var listedRecordings: [Recording] {
+            duplicates.isEmpty ? recordings : recordings.filter { !duplicates.contains($0.id) }
+        }
     }
 
     package enum IndexProgress: Equatable, Sendable {
@@ -23,22 +31,26 @@ public struct RecordingIndex: Sendable {
     let pages: ArchivePages
     private let derivedRoot: URL
     private let maximumGap: TimeInterval
+    private let bluetoothIDs: BluetoothIDOrder
     private let cacheMemo = CacheMemo()
 
     /// Uses the caller's open archive. The derived directory is created on demand.
     /// The maximum gap is measured between consecutive page timestamps in seconds.
-    public init(archive: Archive, derivedRoot: URL, maximumGap: TimeInterval = 30) throws {
-        try self.init(source: LedgerReader(archive), derivedRoot: derivedRoot, maximumGap: maximumGap)
+    /// `bluetoothIDs` decides which of several identical recordings is listed.
+    public init(archive: Archive, derivedRoot: URL, maximumGap: TimeInterval = 30,
+                bluetoothIDs: BluetoothIDOrder = BluetoothIDOrder()) throws {
+        try self.init(source: LedgerReader(archive), derivedRoot: derivedRoot, maximumGap: maximumGap, bluetoothIDs: bluetoothIDs)
     }
 
     // Capture only the archive's read-only bridge for the UI's background indexing task.
     package static func loader(archive: Archive, derivedRoot: URL,
                                maximumGap: TimeInterval) -> @Sendable () throws -> RecordingIndex {
         let source = LedgerReader(archive)
-        return { try RecordingIndex(source: source, derivedRoot: derivedRoot, maximumGap: maximumGap) }
+        let bluetoothIDs = BluetoothIDOrder()
+        return { try RecordingIndex(source: source, derivedRoot: derivedRoot, maximumGap: maximumGap, bluetoothIDs: bluetoothIDs) }
     }
 
-    private init(source: LedgerReader, derivedRoot: URL, maximumGap: TimeInterval) throws {
+    private init(source: LedgerReader, derivedRoot: URL, maximumGap: TimeInterval, bluetoothIDs: BluetoothIDOrder) throws {
         guard source.root.isFileURL, derivedRoot.isFileURL, maximumGap.isFinite, maximumGap >= 0 else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
@@ -46,6 +58,7 @@ public struct RecordingIndex: Sendable {
         self.pages = ArchivePages(root: source.root.resolvingSymlinksInPath().standardizedFileURL, source: source)
         self.derivedRoot = derivedRoot.standardizedFileURL
         self.maximumGap = maximumGap
+        self.bluetoothIDs = bluetoothIDs
         _ = try workingDirectory()
     }
 
@@ -186,7 +199,12 @@ public struct RecordingIndex: Sendable {
         try Task.checkCancellation()
         // Remove only the old derived cache, once all reusable pages are in checkpoint files.
         if legacy != nil { try? FileManager.default.removeItem(at: legacyURL) }
-        return grouping.finish()
+        var snapshot = grouping.finish()
+        snapshot.samePages = try SamePages.find(in: entries)
+        if !snapshot.samePages.isEmpty {
+            try snapshot.markDuplicates(order: bluetoothIDs.order(entries, root: source.root))
+        }
+        return snapshot
 
         func report(_ count: Int) {
             reporting?(.checkingPages(checked: count, total: entries.count))

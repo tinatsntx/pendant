@@ -324,11 +324,12 @@ final class KeeperAIState {
     }
 
     /// Whether a recording's switch shows on: what the owner asked for while that write is under way,
-    /// else whether the marks file holds any of its audio (`range`, its positions in the archive now).
+    /// else whether the marks file holds any of its audio (`range`, its positions in the archive now), or of
+    /// the same audio under another Bluetooth ID. A mark there keeps the switch on after it is turned off.
     func isPrivate(recording range: RecordingRange?) -> Bool {
         if !marksLoaded || marksProblem != nil { return true }
         guard let range else { return true }
-        return switches.isOn(.recording(range), marks: marks)
+        return switches.isOn(.recording(range), marks: marks, same: services?.archiveIndex.sameAudio ?? SameAudio())
     }
 
     func markProblem(day: String, shown: DateInterval?, timeZone: String) -> String? {

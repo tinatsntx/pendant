@@ -104,10 +104,11 @@ private struct RecordingLibrary: View {
             }
             if let (index, snapshot) = load.library {
                 let threshold = Double(max(0, minDurationSeconds))
+                let recordings = snapshot.listedRecordings
                 let visible = threshold > 0
-                    ? snapshot.recordings.filter { $0.duration >= threshold }
-                    : snapshot.recordings
-                let hiddenCount = snapshot.recordings.count - visible.count
+                    ? recordings.filter { $0.duration >= threshold }
+                    : recordings
+                let hiddenCount = recordings.count - visible.count
                 let grouped = recordingsByDay(visible)
                 RecordingCoverageRows(days: snapshot.audioByDay)
                 if !snapshot.issues.isEmpty {

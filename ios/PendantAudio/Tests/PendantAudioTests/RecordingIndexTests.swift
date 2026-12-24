@@ -34,6 +34,176 @@ final class RecordingIndexTests: XCTestCase {
         }
     }
 
+    private func saveAgain(_ pages: some Sequence<UInt32>, as device: String, in rig: SyntheticArchive) throws {
+        for index in pages {
+            try rig.capture(index, offset: UInt64(index) * 1_000, scope: PageScope(device: device, session: 7, epoch: "initial"))
+        }
+    }
+
+    /// Each recording as "ID's device first-last".
+    private func names(_ recordings: [Recording]) -> [String] {
+        recordings.map { "\($0.scope.device) \($0.firstIndex)-\($0.lastIndex)" }.sorted()
+    }
+
+    /// Everything automatic transcription takes from a recording, and what playback and exports are bound to.
+    private func input(_ recording: Recording) -> [String] {
+        ["\(recording.id)", "\(recording.start)", "\(recording.duration)", "\(recording.firstIndex)", "\(recording.lastIndex)",
+         "\(recording.pageCount)", "\(recording.inICloudDrive)", "\(recording.issues)", "\(recording.pageSpans)", recording.playbackRevision.digest]
+    }
+
+    /// Only a recording saved again in full is left out of the list. The scan itself keeps every recording and count.
+    func testARecordingSavedAgainInFullIsListedOnce() throws {
+        for (pages, copy, isDuplicate) in [(UInt32(1)...8, "new 1-8", true), (3...6, "new 3-6", true),
+                                           (1...10, "new 1-10", false), (7...9, "new 7-9", false)] {
+            let rig = try SyntheticArchive()
+            defer { rig.close() }
+            try saveAgain(1...8, as: "synthetic", in: rig)
+            let file = rig.directory.appending(path: "ids.json")
+            let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot, bluetoothIDs: BluetoothIDOrder(file: file))
+            let before = try index.refresh()
+            XCTAssertEqual(names(before.listedRecordings), ["synthetic 1-8"])
+            XCTAssertTrue(before.samePages.isEmpty)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "one Bluetooth ID writes nothing")
+            try saveAgain(pages, as: "new", in: rig)
+            let after = try index.refresh()
+            XCTAssertEqual(names(after.recordings), [copy, "synthetic 1-8"])
+            XCTAssertEqual(names(after.listedRecordings), isDuplicate ? ["synthetic 1-8"] : [copy, "synthetic 1-8"])
+            XCTAssertEqual(after.audioByDay["2025-06-15"]?.total, 8 + pages.count)
+            XCTAssertEqual(after.samePages, [SamePages(session: 7, epoch: "initial", first: pages.lowerBound,
+                                                       last: min(8, pages.upperBound), devices: ["new", "synthetic"])])
+        }
+    }
+
+    /// A partial repeat is given to transcription exactly as if the other ID weren't there, so its words aren't made again.
+    func testAPartialRepeatKeepsItsRecordingAndRevision() throws {
+        let alone = try SyntheticArchive(), both = try SyntheticArchive()
+        defer { alone.close(); both.close() }
+        try saveAgain(3...4, as: "synthetic", in: both)
+        for rig in [alone, both] { try saveAgain(1...7, as: "new", in: rig) }
+        let expected = try RecordingIndex(archive: alone.archive, derivedRoot: alone.derivedRoot).refresh()
+        let scan = try RecordingIndex(archive: both.archive, derivedRoot: both.derivedRoot).refresh()
+        XCTAssertEqual(names(scan.listedRecordings), ["new 1-7", "synthetic 3-4"])
+        XCTAssertEqual(scan.listedRecordings.filter { $0.scope.device == "new" }.map(input), expected.recordings.map(input))
+        XCTAssertTrue(scan.issues.isEmpty)
+    }
+
+    /// Recordings left out of the list still report what is missing between them.
+    func testAMissingPageIsStillReportedBetweenDuplicates() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try saveAgain(1...3, as: "synthetic", in: rig)
+        try saveAgain([1, 3], as: "new", in: rig)
+        let scan = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot).refresh()
+        XCTAssertEqual(names(scan.recordings), ["new 1-1", "new 3-3", "synthetic 1-3"])
+        XCTAssertEqual(names(scan.listedRecordings), ["synthetic 1-3"])
+        XCTAssertEqual(scan.issues.map(\.indices), [2...2])
+        XCTAssertEqual(scan.issues.map(\.reason), [.missingPages])
+    }
+
+    func testADamagedEarlierCopyNeverHidesAGoodLaterOne() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try saveAgain(1...3, as: "synthetic", in: rig)
+        try saveAgain(1...3, as: "new", in: rig)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        XCTAssertEqual(names(try index.refresh().listedRecordings), ["synthetic 1-3"])
+        let page = rig.archive.root.appending(path: try XCTUnwrap(rig.archive.committedEntry(scope: rig.scope, index: 2)).rawPath)
+        try FileManager.default.removeItem(at: page)
+        for damaged in [false, true] {
+            if damaged { try Data("damaged".utf8).write(to: page) }
+            let scan = try index.refresh()
+            XCTAssertEqual(names(scan.listedRecordings), ["new 1-3", "synthetic 1-1", "synthetic 3-3"])
+            XCTAssertEqual(scan.issues.map(\.scope), [rig.scope])
+        }
+    }
+
+    func testARecordingWithADateIsNotGivenUpForOneWithout() throws {
+        let received = Date(timeIntervalSince1970: Double(SyntheticArchive.timestamp) / 1_000)
+        for firstHasDate in [false, true] {
+            let rig = try SyntheticArchive()
+            defer { rig.close() }
+            for (device, hasDate) in [("synthetic", firstHasDate), ("new", !firstHasDate)] {
+                let scope = try PageScope(device: device, session: 7, epoch: "initial")
+                let page = rig.integer(1, SyntheticArchive.timestamp) + rig.message(3, rig.message(2, rig.message(4, SyntheticArchive.packet) + rig.integer(11, 1)))
+                // Received days before the time it claims, a page's date isn't trusted.
+                try rig.archive.captureEntry(storageBuffer: rig.integer(2, 7) + rig.integer(5, 1) + rig.message(6, page), scope: scope, index: 1,
+                                             day: "2025-06-15", receivedAt: hasDate ? received : received.addingTimeInterval(-5 * 86_400))
+            }
+            let scan = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot).refresh()
+            XCTAssertEqual(scan.recordings.filter(\.hasTrustedDate).map(\.scope.device), [firstHasDate ? "synthetic" : "new"])
+            XCTAssertEqual(names(scan.listedRecordings), firstHasDate ? ["synthetic 1-1"] : ["new 1-1", "synthetic 1-1"])
+        }
+    }
+
+    /// A copy in iCloud Drive isn't transcribed automatically or played offline, so one on this iPhone stays listed beside it.
+    func testARecordingOnThisIPhoneIsNotGivenUpForOneInICloudDrive() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try saveAgain([1], as: "synthetic", in: rig)
+        try saveAgain([1], as: "new", in: rig)
+        rig.archive.setOffloadStore(Drive())
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        XCTAssertEqual(names(try index.refresh().listedRecordings), ["synthetic 1-1"])
+        for (device, listed) in [("synthetic", ["new 1-1", "synthetic 1-1"]), ("new", ["synthetic 1-1"])] {
+            let entry = try XCTUnwrap(rig.archive.entries.first { $0.scope.device == device })
+            XCTAssertEqual(try rig.archive.offload(entry, now: Date(timeIntervalSince1970: 1_800_000_000)) { true }, .offloaded)
+            let scan = try index.refresh()
+            XCTAssertEqual(scan.recordings.first { $0.scope.device == device }?.inICloudDrive, true)
+            XCTAssertEqual(names(scan.listedRecordings), listed)
+        }
+    }
+
+    /// Several IDs with some copies missing: one listed recording must hold all of a copy. Two shorter ones that only do so
+    /// together could both be skipped as short clips.
+    func testOneListedRecordingMustHoldTheWholeCopy() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try saveAgain(1...4, as: "synthetic", in: rig)
+        try saveAgain(3...8, as: "new", in: rig)
+        try saveAgain(2...7, as: "a-third", in: rig)
+        try saveAgain(6...9, as: "b-fourth", in: rig)
+        try saveAgain(2...6, as: "c-fifth", in: rig)
+        // The list can't be saved or read, which never fails the scan.
+        let file = rig.directory.appending(path: "ids.json")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        let scan = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot, bluetoothIDs: BluetoothIDOrder(file: file)).refresh()
+        XCTAssertEqual(names(scan.listedRecordings), ["a-third 2-7", "b-fourth 6-9", "new 3-8", "synthetic 1-4"])
+        XCTAssertEqual(scan.recordings.count, 5)
+        for copy in scan.recordings where scan.duplicates.contains(copy.id) {
+            XCTAssertTrue(scan.listedRecordings.contains { $0.duration >= copy.duration && $0.firstIndex <= copy.firstIndex && $0.lastIndex >= copy.lastIndex })
+        }
+    }
+
+    /// A one-hour split inside a page falls elsewhere when a copy starts later. One recording must hold every packet.
+    func testRecordingsSplitInsideAPageAreComparedByPacket() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try saveAgain(1...4, as: "synthetic", in: rig)
+        try saveAgain(2...4, as: "new", in: rig)
+        for lastSaved in [UInt32(3), 4] {
+            var grouping = RecordingGroups(root: rig.archive.root, maximumGap: 30)
+            for entry in rig.archive.entries.sorted(by: { ($0.scope.device, $0.index) < ($1.scope.device, $1.index) })
+            where entry.scope.device == "new" || entry.index <= lastSaved {
+                grouping.add(entry, result: .audio(timestamp: SyntheticArchive.timestamp + UInt64(entry.index), packets: 70_000))
+            }
+            var scan = grouping.finish()
+            try scan.markDuplicates(order: ["synthetic", "new"])
+            XCTAssertEqual(names(scan.recordings), ["new 2-4", "new 4-4", "synthetic 1-3", lastSaved == 4 ? "synthetic 3-4" : "synthetic 3-3"])
+            XCTAssertEqual(names(scan.listedRecordings).filter { $0.hasPrefix("new") }, lastSaved == 4 ? ["new 2-4"] : ["new 2-4", "new 4-4"])
+        }
+    }
+
+    /// Different bytes under one page number are different recordings: both stay.
+    func testTheSamePageNumberWithDifferentAudioListsBoth() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        try rig.capture(1, offset: 5_000, scope: PageScope(device: "new", session: 7, epoch: "initial"))
+        let scan = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot).refresh()
+        XCTAssertEqual(names(scan.listedRecordings), ["new 1-1", "synthetic 1-1"])
+        XCTAssertTrue(scan.samePages.isEmpty)
+    }
+
     func testLegacyArchivePublishesItsTrustedDateAndSplitsTheVetoedPageOnRelaunch() throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }
