@@ -1034,7 +1034,7 @@ final class SyncEngine {
     }
 
     func stopInterruptedSync() {
-        guard phase == .idle, activeFreeingJobs == 0, recoveryNeeded else { return }
+        guard phase == .idle, activeFreeingJobs == 0, recoveryNeeded, journalProblem == nil else { return }
         returningBatch = nil
         lostTransfer = false
         automaticCleanupUsed = false
@@ -1043,7 +1043,7 @@ final class SyncEngine {
 
     /// Status only, no stop command: for when a stop write could not be confirmed.
     func checkOnFreshConnection() {
-        guard phase == .idle, activeFreeingJobs == 0, recoveryNeeded else { return }
+        guard phase == .idle, activeFreeingJobs == 0, recoveryNeeded, journalProblem == nil else { return }
         returningBatch = nil
         lostTransfer = false
         automaticCleanupUsed = false

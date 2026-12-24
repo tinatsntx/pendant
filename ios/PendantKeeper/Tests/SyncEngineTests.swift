@@ -15684,6 +15684,13 @@ final class SetAsideDownloadTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(try keptCopies(base.root).count, before + 1, "\(kind.name): repaired once")
             XCTAssertEqual(h.engine.journal.setAside, loaded.setAside, kind.name)
         }
+        // One record where the list should be: its ID can still be read.
+        try edited(journal) { $0["setAside"] = try XCTUnwrap($0["setAside"] as? [Any])[0] }.write(to: journalFile(base.root))
+        let single = try Harness(root: base.root)
+        XCTAssertEqual(single.engine.journal.setAside, [try XCTUnwrap(journal.setAside)[0]])
+        XCTAssertEqual(single.engine.journal.active?.id, journal.active?.id)
+        XCTAssertTrue(single.engine.journal.storageLockIsPending)
+        single.close()
         try edited(journal) { $0["setAside"] = 7 }.write(to: journalFile(base.root))
         let h = try Harness(root: base.root)
         defer { h.close() }
@@ -15705,6 +15712,41 @@ final class SetAsideDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(h.engine.journal.active?.window)
         XCTAssertEqual(h.engine.journal.setAside, journal.setAside)
         XCTAssertTrue(h.engine.journal.storageLockIsPending)
+    }
+
+    /// The recorder file still names the ID that was set aside, so the replacement asks for that one. It keeps its known
+    /// pages, stays held, and can be set aside again after a relaunch.
+    func testDamageElsewhereKeepsThePagesOfTheIDTheRecorderFileNames() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let record = try miss(h)
+        h.engine.setDownloadAside()
+        h.close()
+        try edited(h.engine.journal) { $0["history"] = 7 }.write(to: journalFile(h.root))
+        h = try Harness(root: h.root)
+        XCTAssertEqual(h.engine.journal.active?.peripheral, device)
+        XCTAssertEqual(h.engine.journal.active?.window, record.window)
+        XCTAssertEqual(h.engine.journal.active?.held, true)
+        XCTAssertNotEqual(h.engine.journal.active?.startConfirmed, true)
+        XCTAssertNil(h.engine.journal.setAside)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertTrue(h.engine.journal.storageLockIsPending)
+    }
+
+    /// Two entries that share a sync's ID, which only damage can cause, are still two blocked Pendants.
+    func testChoosingOneIDNeverUnblocksAnother() async throws {
+        let base = try Harness()
+        defer { try? FileManager.default.removeItem(at: base.root) }
+        var journal = try crowdedJournal(base)
+        XCTAssertEqual(Set(try XCTUnwrap(journal.setAside).map(\.id)).count, 1, "one sync ID for both")
+        journal.active = nil
+        try JSONEncoder.keeper.encode(journal).write(to: journalFile(base.root))
+        let h = try Harness(root: base.root)
+        defer { h.close() }
+        try h.store.takeUpSetAside(.init(id: device, name: "Test Pendant"))
+        XCTAssertEqual(h.store.journal.active?.peripheral, device)
+        XCTAssertTrue(h.store.journal.isSetAside(otherID))
+        XCTAssertThrowsError(try h.store.remember(.init(id: otherID, name: "Other")))
     }
 
     /// Contradictions are damage too. Every ID involved stays blocked, once.
@@ -16086,6 +16128,8 @@ final class SetAsideDownloadTests: XCTestCase, @unchecked Sendable {
             h.clock.date += 86_400
             for wake in AutoSyncScheduler.Trigger.allCases where wake != .unlock { h.engine.wakeAutomatic(wake) }
             h.engine.syncNow()
+            h.engine.stopInterruptedSync()
+            h.engine.checkOnFreshConnection()
             h.engine.chooseDifferentPendant()
             XCTAssertEqual(h.engine.phase, .idle, label)
             XCTAssertEqual(h.radio.searches.count, searches, label)

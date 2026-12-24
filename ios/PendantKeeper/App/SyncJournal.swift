@@ -122,7 +122,7 @@ struct SyncRecord: Codable, Equatable {
     let id: UUID
     /// Nil only when an unreadable journal was replaced. Cleanup then needs a chosen Pendant.
     var peripheral: UUID?
-    let window: SyncWindow?
+    var window: SyncWindow?
     let started: Date
     var batchMayBeActive: Bool
     var origin: SyncOrigin?
@@ -241,8 +241,9 @@ struct SyncJournal: Codable, Equatable {
     func isSetAside(_ recorder: UUID?) -> Bool { recorder != nil && (setAside ?? []).contains { $0.peripheral == recorder } }
 
     /// Settles contradictions so that every ID stays blocked exactly once, and reports whether there were any. A possibly
-    /// active batch already blocks its ID. Of two entries for one ID, the first that names its pages stays. A set-aside
-    /// ID is not the current Pendant, so it has to be chosen, which starts its recovery.
+    /// active batch already blocks its ID, and takes the pages from that ID's entry if its own are unknown. Of two
+    /// entries for one ID, the first that names its pages stays. A set-aside ID is not the current Pendant, so it has to
+    /// be chosen, which starts its recovery.
     mutating func resolveSetAside() -> Bool {
         guard let saved = setAside else { return false }
         let current = active?.batchMayBeActive == true ? active?.peripheral : nil
@@ -251,6 +252,9 @@ struct SyncJournal: Codable, Equatable {
             if let i = kept.firstIndex(where: { $0.peripheral == record.peripheral }) {
                 if kept[i].window == nil { kept[i] = record }
             } else { kept.append(record) }
+        }
+        if let current, active?.window == nil {
+            active?.window = saved.first { $0.peripheral == current && $0.window != nil }?.window
         }
         setAside = kept.isEmpty ? nil : kept
         let chosen = isSetAside(pendant?.id)
@@ -423,8 +427,8 @@ final class SyncJournalStore {
         guard var top = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
               let saved = top.removeValue(forKey: "setAside"),
               let rest = try? JSONSerialization.data(withJSONObject: top) else { return (bytes, [], false) }
-        guard let entries = saved as? [Any] else { return (rest, [], true) }
-        var records: [SyncRecord] = [], damaged = false
+        let list = saved as? [Any], entries = list ?? [saved]
+        var records: [SyncRecord] = [], damaged = list == nil
         for entry in entries {
             let fields = entry as? [String: Any] ?? [:]
             let record = (try? JSONSerialization.data(withJSONObject: fields)).flatMap { try? JSONDecoder.keeper.decode(SyncRecord.self, from: $0) }
@@ -491,7 +495,7 @@ final class SyncJournalStore {
         var next = journal
         next.active = record
         next.pendant = pendant
-        let others = (next.setAside ?? []).filter { $0.id != record.id }
+        let others = (next.setAside ?? []).filter { $0.peripheral != pendant.id }
         next.setAside = others.isEmpty ? nil : others
         next.events.append(.init(action: .rememberedPendant, sync: record.id, peripheral: pendant.id,
                                  detail: "Chosen again with an unfinished download", date: now()))
