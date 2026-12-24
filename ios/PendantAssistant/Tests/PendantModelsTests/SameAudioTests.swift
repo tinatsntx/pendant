@@ -2,13 +2,13 @@ import Foundation
 import PendantModels
 import Testing
 
-/// Private marks when the same audio is saved under two or three Bluetooth IDs and only the first copy is shown.
+/// Private marks when the same audio is saved under two or three Bluetooth IDs and only one copy is shown.
 @Suite struct SameAudioTests {
     private func pages(_ device: String, _ first: UInt32, _ last: UInt32, session: UInt32 = 1) -> RecordingRange {
         .pages(device: device, session: session, epoch: "e1", first: first, last: last)
     }
 
-    /// Pages 1 to 6 were saved under `old` first, and again under `new` (all) and `third` (3 to 6).
+    /// Pages 1 to 6 were saved under `old`, and again under `new` (all) and `third` (3 to 6).
     private var same: SameAudio {
         SameAudio([.init(shown: pages("old", 1, 6), hiddenDevice: "new"), .init(shown: pages("old", 3, 6), hiddenDevice: "third")])
     }
@@ -87,19 +87,48 @@ import Testing
         #expect(StoredPrivacyMarks.privateRecordings(among: [id], marks: marks, sources: [:], clock: clock) == [id])
     }
 
-    @Test func theSwitchShowsAMarkOnAHiddenCopyAndTurnsItOff() throws {
+    /// Turning a switch off removes only its own recording's audio, as without copies, so a mark on another copy keeps
+    /// it on: that errs on the private side.
+    @Test func theSwitchShowsAMarkOnAnyCopyAndOnlyRemovesItsOwn() throws {
         let support = FileManager.default.temporaryDirectory.appending(path: "same-\(UUID().uuidString)", directoryHint: .isDirectory)
         let library = AssistantLibrary(support: support)
         defer { try? FileManager.default.removeItem(at: support) }
         let switches = PrivateSwitches(), shown = pages("old", 1, 6)
-        try library.setPrivate(true, range: pages("new", 1, 6))
-        try library.setPrivate(true, range: pages("third", 3, 6))
-        #expect(switches.isOn(.recording(shown), marks: try library.loadPrivateMarks(), same: same))
-        #expect(!switches.isOn(.recording(shown), marks: try library.loadPrivateMarks()), "control: without the copies it reads Off")
-        // What turning it off removes.
-        for range in [shown] + same.copies(of: shown) { try library.setPrivate(false, range: range) }
-        #expect(try library.loadPrivateMarks().isEmpty)
-        #expect(!switches.isOn(.recording(shown), marks: try library.loadPrivateMarks(), same: same))
+        for device in ["old", "new", "third"] { try library.setPrivate(true, range: pages(device, 3, 6)) }
+        for (removed, on) in [("old", true), ("new", true), ("third", false)] {
+            try library.setPrivate(false, range: pages(removed, 1, 6))
+            #expect(switches.isOn(.recording(shown), marks: try library.loadPrivateMarks(), same: same) == on)
+            #expect(!switches.isOn(.recording(shown), marks: try library.loadPrivateMarks()), "with no scan, only its own marks show")
+        }
+    }
+
+    /// The same page number with different bytes isn't the same audio: a mark on one never reaches the other.
+    @Test func aDifferentPageUnderTheSameNumberKeepsItsOwnMark() async throws {
+        let split = SameAudio([.init(shown: pages("old", 1, 2), hiddenDevice: "new"), .init(shown: pages("old", 4, 6), hiddenDevice: "new")])
+        let old = "old:1:e1:3:0", new = "new:1:e1:3:0"
+        let (library, marks) = try marks(split, [old: source(pages("old", 3, 3)), new: source(pages("new", 3, 3))],
+                                         shown: [("old", 1...6), ("new", 3...3)])
+        defer { try? FileManager.default.removeItem(at: library.support) }
+        try library.setPrivate(true, range: pages("new", 3, 3))
+        #expect(await marks.privateRecordings(among: [old, new]) == [new])
+        #expect(!PrivateSwitches().isOn(.recording(pages("old", 3, 3)), marks: try library.loadPrivateMarks(), same: split))
+        try library.setPrivate(true, range: pages("old", 3, 3))
+        try library.setPrivate(false, range: pages("old", 3, 3))
+        #expect(await marks.privateRecordings(among: [old, new]) == [new])
+    }
+
+    /// The switch reads the latest scan even while the archive has moved on; an outbound check refuses everything then.
+    @Test func theSwitchUsesTheLatestScanAndOutboundChecksTheCurrentOne() async throws {
+        let id = "old:1:e1:1:0"
+        let (library, marks) = try marks(same, [id: source(pages("old", 1, 6))], shown: [("old", 1...6)])
+        defer { try? FileManager.default.removeItem(at: library.support) }
+        #expect(await marks.privateRecordings(among: [id]).isEmpty)
+        #expect(marks.archive.sameAudio == same)
+        marks.archive.archiveDidChange()
+        #expect(marks.archive.sameAudio == same)
+        #expect(await marks.privateRecordings(among: [id]) == [id])
+        marks.archive.scanFailed(marks.archive.beginScan())
+        #expect(marks.archive.sameAudio.isEmpty)
     }
 
     @Test func copiesAreFoundFromAnyID() {
@@ -109,19 +138,5 @@ import Testing
         #expect(same.copies(of: pages("old", 7, 9)).isEmpty)
         #expect(same.copies(of: pages("old", 1, 6, session: 2)).isEmpty)
         #expect(SameAudio().copies(of: pages("old", 1, 6)).isEmpty)
-    }
-
-    @Test func wordsFromAHiddenCopyAreRecognised() {
-        #expect(same.hides(recordingID: "new:1:e1:1:0", revision: "1:6:6"))
-        #expect(same.hides(recordingID: "new:1:e1:6:0", revision: "6:9:4"), "partly hidden: made again from what is shown")
-        #expect(same.hides(recordingID: "new:1:e1:6:10", revision: nil), "saved before Keeper stored its pages")
-        #expect(!same.hides(recordingID: "new:1:e1:7:0", revision: "7:9:3"))
-        #expect(!same.hides(recordingID: "old:1:e1:1:0", revision: "1:6:6"))
-        #expect(!same.hides(recordingID: "new:2:e1:1:0", revision: "1:6:6"))
-        #expect(!SameAudio().hides(recordingID: "new:1:e1:1:0", revision: "1:6:6"))
-        #expect(!same.hides(recordingID: "not an ID", revision: nil))
-        #expect(same.shownID(for: "new:1:e1:1:0") == "old:1:e1:1:0")
-        #expect(same.shownID(for: "new:1:e1:7:0") == nil)
-        #expect(same.shownID(for: "old:1:e1:1:0") == nil)
     }
 }

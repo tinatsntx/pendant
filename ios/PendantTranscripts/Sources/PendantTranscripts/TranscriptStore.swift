@@ -57,9 +57,6 @@ public actor TranscriptStore {
     private let stampContents: Data
     // Undated transcripts stay readable by ID but have no daily projections.
     let hasCalendarDate: @Sendable (Transcript) -> Bool
-    /// Whether a transcript, given by its recording ID and source, was made from audio Keeper hides because the same
-    /// audio is shown under another Bluetooth ID. Its JSON stays; its words are left out of search, days and passages.
-    private let isHiddenCopy: @Sendable (String, RecordingRevision?) -> Bool
     private let queueStatusFile: URL
     let dayFormat: DateFormatter
     private let timeFormat: DateFormatter
@@ -115,10 +112,8 @@ public actor TranscriptStore {
 
     public init(directory: URL, timeZone: TimeZone = .current,
                 hasCalendarDate: (@Sendable (Transcript) -> Bool)? = nil,
-                isHiddenCopy: @escaping @Sendable (String, RecordingRevision?) -> Bool = { _, _ in false },
                 privacyChanged: @escaping @Sendable () -> Void = {}) throws {
         self.hasCalendarDate = hasCalendarDate ?? { _ in true }
-        self.isHiddenCopy = isHiddenCopy
         guard directory.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
         records = directory.appending(path: "recordings", directoryHint: .isDirectory)
         quarantine = directory.appending(path: "recordings-damaged", directoryHint: .isDirectory)
@@ -213,8 +208,7 @@ public actor TranscriptStore {
         let current = try ensureProjections()
         let index = try TranscriptIndex(url: database)
         let oldDays = try index.days(for: transcript.recordingID)
-        let hidden = isHiddenCopy(transcript.recordingID, transcript.sourceRevision)
-        let newDays = hidden ? [] : days(in: transcript)
+        let newDays = days(in: transcript)
         try Task.checkCancellation()
         try invalidateProjections("save.stamp.remove")
         privacyChanged()
@@ -227,13 +221,9 @@ public actor TranscriptStore {
         // the JSON.
         try index.beginUpdates()
         try index.createPassageSchema()
-        if hidden {
-            try index.remove(transcript.recordingID)
-        } else {
-            try index.update(transcript, days: newDays)
-            try index.replacePassages(of: transcript.recordingID, with: passageRows(in: transcript),
-                                      source: passageSource(of: transcript, savedAs: data))
-        }
+        try index.update(transcript, days: newDays)
+        try index.replacePassages(of: transcript.recordingID, with: passageRows(in: transcript),
+                                  source: passageSource(of: transcript, savedAs: data))
         var affected: [TranscriptDay] = []
         for day in oldDays.union(newDays).sorted() {
             affected.append(try project(day, using: index))
@@ -247,44 +237,6 @@ public actor TranscriptStore {
         if current { try writeStamp("save.stamp.write") }
         notifyObservers()
         return transcript
-    }
-
-    /// Takes hidden copies' words out of the index and the days they were on, for a library saved before Keeper knew
-    /// that audio was saved twice. The saved transcripts are not touched, and words that only the index still holds
-    /// stay there. Returns how many recordings it removed; with none it writes nothing.
-    @discardableResult
-    public func removeHiddenCopies() throws -> Int {
-        let current = try ensureProjections()
-        let index = try TranscriptIndex(url: database)
-        let revisions = try index.revisions()
-        let carriedOver = Set(try index.carriedOver())
-        var gone: [String] = []
-        try index.recordingRows { _, id in
-            if isHiddenCopy(id, revisions[id]), !carriedOver.contains(id), exists(file(for: id)) { gone.append(id) }
-        }
-        guard !gone.isEmpty else { return 0 }
-        try writing(endingWait: false) {
-            try invalidateProjections("hidden.stamp.remove")
-            privacyChanged()
-            defer { privacyChanged() }
-            try index.beginUpdates()
-            try index.createPassageSchema()
-            var days: Set<String> = []
-            for id in gone {
-                try Task.checkCancellation()
-                days.formUnion(try index.days(for: id))
-                try index.remove(id)
-            }
-            var affected: [TranscriptDay] = []
-            for day in days.sorted() { affected.append(try project(day, using: index)) }
-            try checkpoint("hidden.index.commit")
-            try index.commitUpdates()
-            indexGeneration &+= 1
-            for day in affected { try export(day, removingStaleSummary: false) }
-            if current { try writeStamp("hidden.stamp.write") }
-        }
-        notifyObservers()
-        return gone.count
     }
 
     public func transcript(for recordingID: String) throws -> Transcript? {
@@ -468,7 +420,7 @@ public actor TranscriptStore {
         guard !query.isEmpty, limit > 0 else { return [] }
         try Task.checkCancellation()
         try ensureProjections()
-        return try TranscriptIndex(url: database).search(query, limit: limit).filter { !isHiddenCopy($0.recordingID, nil) }
+        return try TranscriptIndex(url: database).search(query, limit: limit)
     }
 
     /// Searches like `search` and reads each match's segments from the saved transcript in the same
@@ -649,10 +601,6 @@ public actor TranscriptStore {
             let data = try Data(contentsOf: url)
             guard let transcript = try? Self.decode(Transcript.self, from: data),
                   file(for: transcript.recordingID).lastPathComponent == url.lastPathComponent else { continue }
-            if isHiddenCopy(transcript.recordingID, transcript.sourceRevision) {
-                indexed.insert(transcript.recordingID)
-                continue
-            }
             let days = days(in: transcript)
             try index.update(transcript, days: days)
             try index.replacePassages(of: transcript.recordingID, with: passageRows(in: transcript),
@@ -904,7 +852,7 @@ public actor TranscriptStore {
             let data = try Data(contentsOf: file(for: id))
             let transcript = try Self.decode(Transcript.self, from: data)
             guard transcript.recordingID == id else { throw CocoaError(.fileReadCorruptFile) }
-            guard hasCalendarDate(transcript), !isHiddenCopy(id, transcript.sourceRevision) else { continue }
+            guard hasCalendarDate(transcript) else { continue }
             let before = passages.count
             for segment in transcript.segments {
                 let date = transcript.startDate(for: segment)

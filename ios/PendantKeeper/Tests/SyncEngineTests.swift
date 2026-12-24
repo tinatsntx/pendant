@@ -15281,15 +15281,15 @@ final class TodayPullEngineTests: XCTestCase, @unchecked Sendable {
 final class NewPhoneIDCharacterizationTests: XCTestCase, @unchecked Sendable {
     private let newID = UUID(uuidString: "0D2B9E44-7C35-4F0A-8E11-5A6B7C8D9E0F")!
 
-    /// Runs one complete sync of pages 0 to 9 with a Pendant the owner picks from the list.
-    private func syncChoosing(_ id: UUID, _ h: Harness, line: UInt = #line) {
+    /// Runs one complete sync of pages 0 to 9, or to `newest`, with a Pendant the owner picks from the list.
+    private func syncChoosing(_ id: UUID, _ h: Harness, newest: UInt32 = 9, line: UInt = #line) {
         XCTAssertEqual(h.engine.phase, .choosing, line: line)
         h.radio.send(.found(id, "Test Pendant"))
         h.engine.choose(id)
         h.radio.ready()
-        h.radio.send(.payload(status(oldest: 0, newest: 9, request: UInt32(h.radio.commands.count))))
+        h.radio.send(.payload(status(oldest: 0, newest: newest, request: UInt32(h.radio.commands.count))))
         XCTAssertEqual(h.engine.phase, .receiving, line: line)
-        deliver(h, Array(0...9))
+        deliver(h, Array(0...newest))
         confirmStop(h, line: line)
         XCTAssertEqual(h.engine.phase, .idle, line: line)
         XCTAssertEqual(h.engine.lastOutcome?.result, .complete, line: line)
@@ -15318,17 +15318,12 @@ final class NewPhoneIDCharacterizationTests: XCTestCase, @unchecked Sendable {
         let once = library.summary()
         XCTAssertEqual(once.pages, 10)
         XCTAssertEqual(once.shown.pages, 10)
-        let choices = h.root.appending(path: "Support/Assistant Library/same-pages.json")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: choices.path), "one Bluetooth ID writes nothing")
 
         h.engine.chooseDifferentPendant()
         syncChoosing(newID, h)
         library = try XCTUnwrap(h.engine.library)
         XCTAssertEqual(library.summary().shown, once.shown, "unchanged for the owner")
         XCTAssertEqual(library.summary().pages, 20)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: choices.path))
-        XCTAssertEqual(try library.samePages.decisions().map(\.shown), [device.uuidString])
-        XCTAssertEqual(try library.samePages.decisions().map(\.hidden), [newID.uuidString])
 
         h.engine.exportArchive(documents: h.documents)
         let exports = h.documents.appending(path: "Exports")
@@ -15342,6 +15337,27 @@ final class NewPhoneIDCharacterizationTests: XCTestCase, @unchecked Sendable {
         library = try XCTUnwrap(h.engine.library)
         XCTAssertEqual(library.summary().shown, once.shown)
         XCTAssertEqual(library.summary().pages, 20)
+    }
+
+    /// Counts made while the order of IDs can't be read, as on a locked iPhone, are not kept: they correct themselves with
+    /// no new page.
+    func testCountsCorrectThemselvesOnceTheOrderOfIDsCanBeRead() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let file = h.root.appending(path: "Support/Assistant Library/bluetooth-ids.json")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true) // A folder can't be read as a file.
+        h.engine.syncNow()
+        syncChoosing(device, h)
+        h.engine.chooseDifferentPendant()
+        syncChoosing(newID, h, newest: 11)
+        let library = try XCTUnwrap(h.engine.library)
+        XCTAssertEqual(library.summary().shown.pages, 12)
+        XCTAssertEqual(library.summary().shown.sessions, 1, "by ID alone the new one comes first and holds every page")
+        try FileManager.default.removeItem(at: file)
+        try Data(#"{"schema":1,"ids":["\#(device.uuidString)","\#(newID.uuidString)"]}"#.utf8).write(to: file)
+        XCTAssertEqual(library.summary().shown.pages, 12)
+        XCTAssertEqual(library.summary().shown.sessions, 2, "pages 0 to 9 of the first ID, and 10 to 11 of the second")
+        XCTAssertEqual(library.summary().pages, 22)
     }
 
     /// Only what Keeper leaves in an iPhone backup reaches the new phone (`KeeperArchiveBackupPolicy`).

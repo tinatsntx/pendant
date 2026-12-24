@@ -796,6 +796,12 @@ public final class ArchivePageIndex: @unchecked Sendable {
         }
     }
 
+    /// Audio the latest published scan found under two Bluetooth IDs, even if the archive has changed since. For a
+    /// Private switch; an outbound check uses `current`.
+    public var sameAudio: SameAudio {
+        lock.withLock { published?.clock.sameAudio ?? SameAudio() }
+    }
+
     /// Whether `scan` is the accepted scan and still current: no newer scan published or failed, and the
     /// archive has not changed since, both read in one locked decision.
     public func isCurrent(_ scan: Scan) -> Bool {

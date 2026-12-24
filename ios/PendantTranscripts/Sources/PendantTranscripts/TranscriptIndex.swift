@@ -121,16 +121,6 @@ struct TranscriptIndex {
         )
     }
 
-    /// Drops a recording's words and days. Its saved JSON is not the index's to remove.
-    func remove(_ recordingID: String) throws {
-        for sql in ["DELETE FROM transcript_fts WHERE rowid = (SELECT rowid FROM recordings WHERE id = ?)",
-                    "DELETE FROM transcript_days WHERE recording_id = ?", "DELETE FROM carried_over WHERE id = ?",
-                    "DELETE FROM recordings WHERE id = ?"] {
-            try db.execute(sql, [recordingID])
-        }
-        try removePassages(of: recordingID)
-    }
-
     /// Every recording the index holds, with its row, passed to `each` as it is read. Read-only. It scans
     /// the table itself, not its UNIQUE index, so damage confined to that index hides no recording. A
     /// failure partway throws after the rows before it were passed.

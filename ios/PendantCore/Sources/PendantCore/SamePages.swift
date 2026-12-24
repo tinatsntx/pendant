@@ -10,12 +10,12 @@ import Glibc
 ///
 /// This decides only what the owner sees. Both copies stay on disk and in the ledger, and nothing that frees or
 /// acknowledges storage reads it: a copy under one ID is never evidence for the other.
-public struct SamePages: Codable, Hashable, Sendable {
+public struct SamePages: Hashable, Sendable {
     public let session: UInt32
     public let epoch: String
     public let first: UInt32
     public let last: UInt32
-    /// The Bluetooth ID whose copy was saved first.
+    /// The Bluetooth ID whose copy is shown: of all those holding these bytes, the first in `BluetoothIDOrder`.
     public let shown: String
     public let hidden: String
 
@@ -28,195 +28,153 @@ public struct SamePages: Codable, Hashable, Sendable {
         self.hidden = hidden
     }
 
-    /// The parts of `gap` that aren't in this ID's hidden copies: a hidden page is saved, so it isn't missing.
+    /// Takes out of `entries`, sorted by scope and then page, each verified page that an earlier Bluetooth ID also holds,
+    /// and says which. Worked out from the ledger's hashes every time. With one ID nothing is compared, read or written.
+    public static func hideCopies(in entries: inout [LedgerEntry], order: BluetoothIDOrder, root: URL) throws -> [SamePages] {
+        guard let first = entries.first, let last = entries.last, first.scope.device != last.scope.device else { return [] }
+        var slices: [Range<Int>] = []
+        var start = 0
+        for end in 1...entries.count where end == entries.count || entries[end].scope != entries[start].scope {
+            slices.append(start..<end)
+            start = end
+        }
+        let ids = try order.order(entries, root: root)
+        let rank = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+        struct Sequence: Hashable { let session: UInt32; let epoch: String }
+        let sequences = Dictionary(grouping: slices) {
+            Sequence(session: entries[$0.lowerBound].scope.session, epoch: entries[$0.lowerBound].scope.epoch)
+        }
+
+        var hidden = [Bool](repeating: false, count: entries.count)
+        var runs: [SamePages] = []
+        for copies in sequences.values where copies.count > 1 {
+            let copies = copies.sorted { rank[entries[$0.lowerBound].scope.device]! < rank[entries[$1.lowerBound].scope.device]! }
+            for later in copies.indices.dropFirst() {
+                // Earliest first, so the copy that matches is one that is shown.
+                for earlier in copies[..<later] {
+                    try Task.checkCancellation()
+                    var kept = earlier.lowerBound, copy = copies[later].lowerBound
+                    var open: ClosedRange<UInt32>?
+                    func close() {
+                        guard let open else { return }
+                        let scope = entries[copies[later].lowerBound].scope
+                        runs.append(SamePages(session: scope.session, epoch: scope.epoch, first: open.lowerBound, last: open.upperBound,
+                                              shown: entries[earlier.lowerBound].scope.device, hidden: scope.device))
+                    }
+                    while kept < earlier.upperBound, copy < copies[later].upperBound {
+                        let index = entries[copy].index
+                        if entries[kept].index < index { kept += 1; continue }
+                        // Different bytes under the same number are different pages: both are shown.
+                        if entries[kept].index == index, !hidden[copy], entries[kept].verified, entries[copy].verified,
+                           entries[kept].sha256 == entries[copy].sha256 {
+                            hidden[copy] = true
+                            if let run = open, UInt64(run.upperBound) + 1 == UInt64(index) {
+                                open = run.lowerBound...index
+                            } else {
+                                close()
+                                open = index...index
+                            }
+                        }
+                        copy += 1
+                    }
+                    close()
+                }
+            }
+        }
+        if !runs.isEmpty { entries = zip(entries, hidden).compactMap { $1 ? nil : $0 } }
+        return runs.sorted {
+            ($0.session, $0.epoch, $0.hidden, $0.first, $0.shown) < ($1.session, $1.epoch, $1.hidden, $1.first, $1.shown)
+        }
+    }
+
+    /// The parts of `gap` that aren't in this ID's hidden copies: a hidden page is saved, so it isn't missing. `runs` are
+    /// in the order `hideCopies` gives.
     public static func missing(_ gap: ClosedRange<UInt32>, in scope: PageScope, hidden runs: [SamePages]) -> [ClosedRange<UInt32>] {
+        let here = (scope.session, scope.epoch, scope.device)
+        var low = 0, high = runs.count
+        while low < high {
+            let middle = (low + high) / 2, run = runs[middle], place = (run.session, run.epoch, run.hidden)
+            if place < here || (place == here && run.last < gap.lowerBound) { low = middle + 1 } else { high = middle }
+        }
         var result: [ClosedRange<UInt32>] = []
         var next = gap.lowerBound
-        let here = runs.filter {
-            $0.hidden == scope.device && $0.session == scope.session && $0.epoch == scope.epoch
-                && $0.first <= gap.upperBound && $0.last >= gap.lowerBound
-        }
-        for run in here.sorted(by: { $0.first < $1.first }) {
+        for run in runs[low...] {
+            guard (run.session, run.epoch, run.hidden) == here, run.first <= gap.upperBound else { break }
             if run.first > next { result.append(next...(run.first - 1)) }
             guard run.last < gap.upperBound else { return result }
-            next = max(next, run.last + 1)
+            next = run.last + 1
         }
         result.append(next...gap.upperBound)
         return result
     }
-
-    fileprivate static func inOrder(_ lhs: SamePages, _ rhs: SamePages) -> Bool {
-        (lhs.session, lhs.epoch, lhs.shown, lhs.hidden, lhs.first, lhs.last)
-            < (rhs.session, rhs.epoch, rhs.shown, rhs.hidden, rhs.first, rhs.last)
-    }
-
-    /// The same pages as the fewest runs, in a fixed order.
-    fileprivate static func merged(_ runs: [SamePages]) -> [SamePages] {
-        var result: [SamePages] = []
-        for run in runs.sorted(by: inOrder) {
-            if let last = result.last, last.session == run.session, last.epoch == run.epoch, last.shown == run.shown,
-               last.hidden == run.hidden, UInt64(run.first) <= UInt64(last.last) + 1 {
-                result[result.count - 1] = SamePages(session: run.session, epoch: run.epoch, first: last.first,
-                                                     last: max(last.last, run.last), shown: run.shown, hidden: run.hidden)
-            } else {
-                result.append(run)
-            }
-        }
-        return result
-    }
 }
 
-/// Finds pages saved under more than one Bluetooth ID, and picks the copy to show: the one saved first.
+/// The Bluetooth IDs in the archive, first to last. Of identical pages, the copy whose ID comes first is shown.
 ///
-/// The ledger holds no save time and its order changes between launches, so the first decision for a page compares file
-/// dates: the earlier of the page file's and its lookup file's, then the ID itself if they are equal. A ledger repair,
-/// an offload or a restore can change those dates, so each decision is kept in `file` and never made again. Without
-/// `file` (tests and previews), decisions last as long as this object.
-public final class SamePageFilter: @unchecked Sendable {
-    public struct Result: Sendable {
-        /// Offsets, in the entries given, of the copies not to show.
-        public var hidden = IndexSet()
-        public var runs: [SamePages] = []
-    }
-
+/// The list is made once the archive holds a second ID, by each ID's earliest page file date and then the ID itself.
+/// After that IDs are only added at the end, since a repair, an offload or a restore can change those dates. Problems
+/// with `file` never reach the caller: the order worked out here is used until the file can be read or written. Without
+/// `file` (tests and previews), the list lasts as long as this object.
+public final class BluetoothIDOrder: @unchecked Sendable {
     private struct Saved: Codable {
         var schema = 1
-        var runs: [SamePages]
+        var ids: [String]
     }
 
     private let file: URL?
-    /// Held for a whole decision, so a scan and the archive's counts can't pick different copies.
-    private let deciding = NSLock()
-    /// Guards `decided` alone, so a screen reading the decisions never waits for a scan.
     private let lock = NSLock()
-    private var decided: [SamePages]?
+    private var ids: [String] = []
+    /// The file was read, or there is none worth keeping.
+    private var loaded = false
     private var needsSave = false
 
     public init(file: URL? = nil) { self.file = file }
 
-    /// Every decision so far, for readers without the ledger's entries. Throws while the file can't be read, as when the
-    /// iPhone is locked.
-    public func decisions() throws -> [SamePages] {
-        try lock.withLock { try load() }
-    }
-
-    /// Entries may come in any order, and only verified ones are matched. With one Bluetooth ID nothing is read,
-    /// compared or written.
-    public func find(in entries: [LedgerEntry], root: URL) throws -> Result {
-        guard let device = entries.first?.scope.device, entries.contains(where: { $0.scope.device != device }) else {
-            return Result()
-        }
-        return try deciding.withLock { try decide(entries, root: root) }
-    }
-
-    private struct Sequence: Hashable { let session: UInt32; let epoch: String }
-
-    private func decide(_ entries: [LedgerEntry], root: URL) throws -> Result {
-        var offsets: [PageScope: [Int]] = [:]
-        var start = 0
-        while start < entries.count {
-            let scope = entries[start].scope
-            var end = start + 1
-            while end < entries.count, entries[end].scope == scope { end += 1 }
-            offsets[scope, default: []].append(contentsOf: (start..<end).filter { entries[$0].verified })
-            start = end
-        }
-        let groups = Dictionary(grouping: offsets.keys) { Sequence(session: $0.session, epoch: $0.epoch) }
-            .filter { $0.value.count > 1 }
-        guard !groups.isEmpty else { return Result() }
-        let earlier = try decisions()
-        let known = Dictionary(grouping: earlier) { Sequence(session: $0.session, epoch: $0.epoch) }
-
-        var hidden: [Int] = []
-        var found: [SamePages] = []
-        for (sequence, scopes) in groups {
-            let copies = scopes.sorted { $0.device < $1.device }.map { scope in
-                let list = offsets[scope]!
-                let sorted = zip(list, list.dropFirst()).allSatisfy { entries[$0].index <= entries[$1].index }
-                return sorted ? list : list.sorted { entries[$0].index < entries[$1].index }
-            }
-            try match(copies, entries: entries, known: (known[sequence] ?? []).sorted { $0.first < $1.first },
-                      root: root, hidden: &hidden, found: &found)
-        }
-        let result = Result(hidden: IndexSet(hidden), runs: SamePages.merged(found))
-        let all = SamePages.merged(earlier + result.runs)
-        if all != earlier {
-            lock.withLock { decided = all }
-            needsSave = true
-        }
-        save(all)
-        return result
-    }
-
-    /// Walks one sequence's copies, each in page order, together.
-    private func match(_ copies: [[Int]], entries: [LedgerEntry], known: [SamePages], root: URL,
-                       hidden: inout [Int], found: inout [SamePages]) throws {
-        var positions = copies.map(\.startIndex)
-        var open: [[String]: Int] = [:]
-        var active: [SamePages] = []
-        var nextKnown = 0
-        var steps = 0
-        while true {
-            steps += 1
-            if steps.isMultiple(of: 4096) { try Task.checkCancellation() }
-            var index: UInt32?
-            var remaining = 0
-            for (copy, position) in positions.enumerated() where position < copies[copy].count {
-                remaining += 1
-                index = min(index ?? .max, entries[copies[copy][position]].index)
-            }
-            // A page can only repeat while two IDs still have pages.
-            guard let index, remaining > 1 else { return }
-            var here: [Int] = []
-            for copy in copies.indices {
-                while positions[copy] < copies[copy].count, entries[copies[copy][positions[copy]]].index == index {
-                    here.append(copies[copy][positions[copy]])
-                    positions[copy] += 1
-                }
-            }
-            guard here.count > 1 else { continue }
-            while nextKnown < known.count, known[nextKnown].first <= index {
-                active.append(known[nextKnown])
-                nextKnown += 1
-            }
-            active.removeAll { $0.last < index }
-
-            // Different bytes under the same number are different pages: both are shown.
-            while let first = here.first {
-                let same = here.filter { entries[$0].sha256 == entries[first].sha256 }
-                here.removeAll { same.contains($0) }
-                let devices = same.map { entries[$0].scope.device }
-                guard Set(devices).count > 1 else { continue }
-                let shown = active.first { devices.contains($0.shown) && devices.contains($0.hidden) }?.shown
-                    ?? firstSaved(same.map { entries[$0] }, root: root)
-                for offset in same where entries[offset].scope.device != shown {
-                    let device = entries[offset].scope.device
-                    hidden.append(offset)
-                    if let run = open[[shown, device]], UInt64(found[run].last) + 1 >= UInt64(index) {
-                        found[run] = SamePages(session: found[run].session, epoch: found[run].epoch, first: found[run].first,
-                                               last: index, shown: shown, hidden: device)
-                    } else {
-                        open[[shown, device]] = found.count
-                        found.append(SamePages(session: entries[offset].scope.session, epoch: entries[offset].scope.epoch,
-                                               first: index, last: index, shown: shown, hidden: device))
-                    }
-                }
-            }
+    /// `devices` in order, without touching any page. `settled` is false while the order could still change: an ID isn't
+    /// listed yet, or the file couldn't be read or saved.
+    public func current(_ devices: Set<String>) -> (ids: [String], settled: Bool) {
+        lock.withLock {
+            load()
+            let unlisted = devices.subtracting(ids)
+            return (ids.filter(devices.contains) + unlisted.sorted(), unlisted.isEmpty && loaded && !needsSave)
         }
     }
 
-    private func firstSaved(_ entries: [LedgerEntry], root: URL) -> String {
-        entries.map { entry in
-            // Offloading removes the page file, and a ledger repair rewrites the lookup file. Neither makes a date earlier.
-            let lookup = "ledger/index/\(entry.scope.directoryName)/\(entry.index).json"
-            return (date: min(Self.modified(root.path + "/" + entry.rawPath), Self.modified(root.path + "/" + lookup)),
-                    device: entry.scope.device)
-        }.min { ($0.date, $0.device) < ($1.date, $1.device) }!.device
+    /// Every ID in order, once those in `entries` are listed.
+    func order(_ entries: [LedgerEntry], root: URL) throws -> [String] {
+        let devices = Set(entries.lazy.map(\.scope.device))
+        let unlisted = lock.withLock {
+            load()
+            return devices.subtracting(ids)
+        }
+        // Outside the lock: this can look at every page file, and the archive's counts must not wait for it.
+        let dates = unlisted.count > 1 ? try Self.firstSaved(unlisted, entries, root: root) : [:]
+        return lock.withLock {
+            for id in unlisted.sorted(by: { (dates[$0] ?? 0, $0) < (dates[$1] ?? 0, $1) }) where !ids.contains(id) {
+                ids.append(id)
+                needsSave = true
+            }
+            save()
+            return ids
+        }
     }
 
-    private static func modified(_ path: String) -> Double {
+    private static func firstSaved(_ devices: Set<String>, _ entries: [LedgerEntry], root: URL) throws -> [String: Double] {
+        var dates = Dictionary(uniqueKeysWithValues: devices.map { ($0, Double.infinity) })
+        for (offset, entry) in entries.enumerated() {
+            if offset.isMultiple(of: 1024) { try Task.checkCancellation() }
+            guard let earliest = dates[entry.scope.device] else { continue }
+            // An offloaded page's file is gone, but its lookup file stays.
+            let date = modified(root.path + "/" + entry.rawPath)
+                ?? modified(root.path + "/ledger/index/\(entry.scope.directoryName)/\(entry.index).json")
+            if let date, date < earliest { dates[entry.scope.device] = date }
+        }
+        return dates
+    }
+
+    private static func modified(_ path: String) -> Double? {
         var info = stat()
-        guard lstat(path, &info) == 0 else { return .infinity }
+        guard lstat(path, &info) == 0 else { return nil }
         #if canImport(Darwin)
         return Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9
         #else
@@ -224,25 +182,31 @@ public final class SamePageFilter: @unchecked Sendable {
         #endif
     }
 
-    private func load() throws -> [SamePages] {
-        if let decided { return decided }
-        var runs: [SamePages] = []
+    private func load() {
+        guard !loaded else { return }
+        var saved: [String] = []
         if let file {
             do {
                 let data = try Data(contentsOf: file)
-                // A damaged file is replaced by decisions made again from the dates.
-                if let saved = try? JSONDecoder().decode(Saved.self, from: data), saved.schema == 1 {
-                    runs = saved.runs.filter { $0.first <= $0.last && $0.shown != $0.hidden }
+                // A damaged file is made again from the dates.
+                if let read = try? JSONDecoder().decode(Saved.self, from: data), read.schema == 1 {
+                    for id in read.ids where !saved.contains(id) { saved.append(id) }
                 }
-            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {}
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            } catch {
+                return // A locked iPhone, for example. Tried again next time.
+            }
         }
-        decided = runs
-        return runs
+        // What was worked out while the file couldn't be read follows what it says.
+        let added = ids.filter { !saved.contains($0) }
+        ids = saved + added
+        needsSave = !added.isEmpty
+        loaded = true
     }
 
-    /// A full disk must not hide the recordings list, so a failed save is tried again at the next scan.
-    private func save(_ runs: [SamePages]) {
-        guard needsSave, let file else { return }
+    private func save() {
+        guard loaded, needsSave else { return }
+        guard let file else { needsSave = false; return }
         do {
             let folder = file.deletingLastPathComponent()
             #if os(iOS)
@@ -255,10 +219,8 @@ public final class SamePageFilter: @unchecked Sendable {
             if !FileManager.default.fileExists(atPath: folder.path) {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: protection)
             }
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            try encoder.encode(Saved(runs: runs)).write(to: file, options: options)
+            try JSONEncoder().encode(Saved(ids: ids)).write(to: file, options: options)
             needsSave = false
-        } catch {}
+        } catch {} // Tried again at the next scan.
     }
 }

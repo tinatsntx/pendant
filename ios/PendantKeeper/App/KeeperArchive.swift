@@ -82,7 +82,8 @@ public final class KeeperArchive: @unchecked Sendable {
     public let root: URL
     let archive: Archive
     /// Which copy of a page saved under two Bluetooth IDs the owner sees. Display only: nothing that syncs or frees reads it.
-    let samePages: SamePageFilter
+    /// Kept in Assistant Library, which the iPhone's backup includes.
+    let bluetoothIDs: BluetoothIDOrder
     private var known: [Key: LedgerEntry] = [:]
     private var knownByDeviceIndex: [DeviceIndexKey: LedgerEntry] = [:]
     /// Evidence names ("unverified/<name>", "conflicts/<name>") kept before this build recorded provenance.
@@ -127,21 +128,6 @@ public final class KeeperArchive: @unchecked Sendable {
     static let evidenceByteLimit = 4 * 1024 * 1024
     private final class Weak { weak var value: (any ArchiveConsumer)?; init(_ v: any ArchiveConsumer) { value = v } }
 
-    private static let samePagesLock = NSLock()
-    nonisolated(unsafe) private static var samePagesByFolder: [String: SamePageFilter] = [:]
-
-    /// One per support folder, so the archive, the transcripts and the Private switches agree on the copy shown. The
-    /// choices are kept in Assistant Library, which the iPhone's backup includes, so a restore keeps them too.
-    static func samePages(in support: URL) -> SamePageFilter {
-        let folder = support.resolvingSymlinksInPath().standardizedFileURL
-        return samePagesLock.withLock {
-            if let filter = samePagesByFolder[folder.path] { return filter }
-            let filter = SamePageFilter(file: folder.appending(path: "Assistant Library/same-pages.json"))
-            samePagesByFolder[folder.path] = filter
-            return filter
-        }
-    }
-
     public static func defaultRoot() throws -> URL {
         try SyncJournalStore.defaultDirectory().appending(path: "Archive", directoryHint: .isDirectory)
     }
@@ -152,7 +138,7 @@ public final class KeeperArchive: @unchecked Sendable {
         self.policy = policy
         self.root = parent.resolvingSymlinksInPath().appending(path: root.lastPathComponent, directoryHint: .isDirectory)
             .standardizedFileURL
-        samePages = Self.samePages(in: parent)
+        bluetoothIDs = BluetoothIDOrder(file: self.root.deletingLastPathComponent().appending(path: "Assistant Library/bluetooth-ids.json"))
         self.now = now
         // Capture files stay writable while locked if they were open (plan: CompleteUnlessOpen).
         var recovered: [Key: LedgerEntry] = [:]
@@ -817,31 +803,23 @@ public final class KeeperArchive: @unchecked Sendable {
         } else {
             var days: [String: Int] = [:]
             var sessions = Set<SessionKey>()
-            func show(_ entry: LedgerEntry) {
+            // One Bluetooth ID needs no order. An unsettled one is used now and worked out again next time.
+            let device = known.first?.key.device
+            let order = known.keys.contains { $0.device != device }
+                ? bluetoothIDs.current(Set(known.values.lazy.filter(\.verified).map(\.scope.device))) : (ids: [], settled: true)
+            // Recovery and ingestion already maintain this index on the archive work queue.
+            for (key, entry) in known where entry.classification != .malformed {
+                result.pages += 1
+                if order.ids.count > 1, isCopy(entry, key, order.ids) { continue }
                 result.shown.pages += 1
                 if let day = Self.dayFolder(in: entry.rawPath) {
                     days[day, default: 0] += 1
                 }
                 sessions.insert(SessionKey(device: entry.scope.device, session: entry.scope.session))
             }
-            // Recovery and ingestion already maintain this index on the archive work queue.
-            for entry in known.values where entry.classification != .malformed {
-                result.pages += 1
-                show(entry)
-            }
-            if Set(sessions.map(\.device)).count > 1 {
-                let entries = known.values.filter { $0.classification != .malformed }
-                // If the earlier choices can't be read now, every file counts until the next summary.
-                if let hidden = try? samePages.find(in: entries, root: root).hidden, !hidden.isEmpty {
-                    result.shown = ArchiveSummary.Counts()
-                    days = [:]
-                    sessions = []
-                    for (offset, entry) in entries.enumerated() where !hidden.contains(offset) { show(entry) }
-                }
-            }
             result.shown.days = days.keys.sorted().map { ArchiveSummary.Day(day: $0, pages: days[$0] ?? 0) }
             result.shown.sessions = sessions.count
-            cachedSummaryStats = (pages: result.pages, shown: result.shown)
+            if order.settled { cachedSummaryStats = (pages: result.pages, shown: result.shown) }
         }
         if result.pages == 0 && !result.hasEvidence {
             result.hasOnlyReceipts = ["unverified", "conflicts"].contains { folder in
@@ -849,6 +827,14 @@ public final class KeeperArchive: @unchecked Sendable {
             }
         }
         return result
+    }
+
+    /// Whether an earlier Bluetooth ID holds the same page, byte for byte, as `SamePages.hideCopies` finds for the lists.
+    private func isCopy(_ entry: LedgerEntry, _ key: Key, _ ids: [String]) -> Bool {
+        entry.verified && ids.prefix { $0 != key.device }.contains {
+            guard let other = known[Key(device: $0, session: key.session, index: key.index)] else { return false }
+            return other.verified && other.sha256 == entry.sha256 && other.scope.epoch == entry.scope.epoch
+        }
     }
 
     struct ReviewEvidenceGroup: Equatable, Sendable, Identifiable {
@@ -943,12 +929,13 @@ public final class KeeperArchive: @unchecked Sendable {
 
     private static func dayFolder(in rawPath: String) -> String? {
         guard rawPath.hasPrefix("raw/") else { return nil }
+        let slash = UInt8(ascii: "/") // Bytes: the counts read every page's path.
         let rest = rawPath.dropFirst(4)
-        guard let slash1 = rest.firstIndex(of: "/") else { return nil }
+        guard let slash1 = rest.utf8.firstIndex(of: slash) else { return nil }
         let afterDay = rest[rest.index(after: slash1)...]
-        guard let slash2 = afterDay.firstIndex(of: "/") else { return nil }
+        guard let slash2 = afterDay.utf8.firstIndex(of: slash) else { return nil }
         let afterScope = afterDay[afterDay.index(after: slash2)...]
-        guard !afterScope.isEmpty, afterScope.firstIndex(of: "/") == nil else { return nil }
+        guard !afterScope.isEmpty, afterScope.utf8.firstIndex(of: slash) == nil else { return nil }
         return String(rest[..<slash1])
     }
 

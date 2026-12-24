@@ -40,7 +40,8 @@ final class RecordingIndexTests: XCTestCase {
             + scan.issues.map { "issue \($0.scope.device) \($0.reason) \($0.indices)" }
     }
 
-    /// The same pages saved again under a new Bluetooth ID are listed once, wherever the two sets overlap.
+    /// The same pages saved again under a new Bluetooth ID are listed once, wherever the two sets overlap. Transcription
+    /// works from this list, so a page already listed is not transcribed again.
     func testIdenticalPagesUnderAnotherBluetoothIDAreListedOnce() throws {
         for (pages, tail) in [(UInt32(1)...8, []), (UInt32(1)...10, ["new:7:initial:9:0 9-10 []"]), (3...6, []),
                               (7...9, ["new:7:initial:9:0 9-9 []"])] {
