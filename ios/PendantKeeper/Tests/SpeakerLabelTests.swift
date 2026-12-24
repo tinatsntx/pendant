@@ -293,6 +293,27 @@ final class SpeakerLabelTests: XCTestCase {
         for words in ["d", "new"] { XCTAssertEqual(book.person(at: said(0, 0.000_001, words, in: "t"))?.id, ann) }
     }
 
+    /// One sample of the 16 kHz audio is enough for a majority, however long the passage is.
+    func testOneSampleMoreThanHalfIsAMajority() throws {
+        for offset in [0, 172_800] as [Double] {
+            for samples in [161, 1_000_001, 9_600_001] {
+                func at(_ sample: Int) -> Double { offset + Double(sample) / 16_000 }
+                var (book, ann, bo) = try pair()
+                try book.label(said(at(0), at(samples), "first"), as: ann)
+                try book.label(said(at(0), at(samples / 2), "a"), as: bo)
+                for words in ["first", "new"] {
+                    XCTAssertEqual(book.person(at: said(at(0), at(samples), words))?.id, ann, "\(samples) samples at \(offset)")
+                }
+                try book.label(said(at(0), at(samples / 2 + 1), "b"), as: bo)
+                for words in ["first", "new"] {
+                    XCTAssertEqual(book.person(at: said(at(0), at(samples), words))?.id, bo, "\(samples) samples at \(offset)")
+                }
+                // An even number of samples can be an exact half.
+                XCTAssertNil(book.person(at: said(at(0), at(2 * (samples / 2 + 1)), "tie", in: "r")).flatMap { $0.id == bo ? $0 : nil })
+            }
+        }
+    }
+
     /// The passage's own label is newer than what it replaced, even if its time can't be read any more.
     func testADamagedTimeNeverBringsAnOlderNameToItsExactPassage() throws {
         let file = SpeakerFile(file: try folder().appendingPathComponent("speakers.json"))
