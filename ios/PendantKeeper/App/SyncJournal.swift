@@ -257,7 +257,8 @@ struct SyncJournal: Codable, Equatable {
         if let current, active?.window == nil {
             active?.window = saved.first { $0.peripheral == current && $0.window != nil }?.window
         }
-        var used = Set(history.map(\.id) + [active].compactMap { $0?.id }), shared = false
+        // Missing pages outlive their history row, which is trimmed.
+        var used = Set(history.map(\.id) + (outstanding ?? []).map(\.id) + [active].compactMap { $0?.id }), shared = false
         for i in kept.indices where !used.insert(kept[i].id).inserted {
             kept[i].id = UUID()
             shared = true

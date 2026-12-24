@@ -15745,7 +15745,9 @@ final class SetAsideDownloadTests: XCTestCase, @unchecked Sendable {
         var journal = try crowdedJournal(base)
         let first = try XCTUnwrap(journal.setAside?[0].id)
         journal.setAside?[1].id = first
-        for shared in [try XCTUnwrap(journal.active).id, try XCTUnwrap(journal.history.last).id] {
+        let missing = try XCTUnwrap(journal.outstanding?.first).id
+        XCTAssertFalse(journal.history.contains { $0.id == missing }, "its history row is gone")
+        for shared in [try XCTUnwrap(journal.active).id, try XCTUnwrap(journal.history.last).id, missing] {
             var damaged = journal
             damaged.setAside?[0].id = shared
             try JSONEncoder.keeper.encode(damaged).write(to: journalFile(base.root))
@@ -15758,6 +15760,7 @@ final class SetAsideDownloadTests: XCTestCase, @unchecked Sendable {
             XCTAssertNotEqual(loaded.setAside?[0].id, shared)
             XCTAssertEqual(loaded.active?.id, journal.active?.id)
             XCTAssertEqual(loaded.history, journal.history)
+            XCTAssertEqual(loaded.outstanding, journal.outstanding)
             XCTAssertTrue(loaded.storageLockIsPending)
         }
         journal.active = nil
