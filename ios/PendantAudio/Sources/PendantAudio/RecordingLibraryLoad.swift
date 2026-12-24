@@ -50,7 +50,8 @@ public final class RecordingLibraryLoad {
             let (updates, reporter) = AsyncStream<RecordingIndex.IndexProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
             let updateProgress = Task {
                 for await update in updates {
-                    guard attempt == activeAttempt else { return }
+                    // An update taken just before the scan ended can arrive after it. It must not start the spinner again.
+                    guard attempt == activeAttempt, loadingID == id else { return }
                     activeProgress = update
                 }
             }
