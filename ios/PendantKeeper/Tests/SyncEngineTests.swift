@@ -578,9 +578,6 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
     func testClockAfterValidOffBeforeStartOncePerLinkAndFailureIsNonfatal() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        // Called once before each clock write, so a running pause sees the time audio is about to carry.
-        var readings: [Int] = []
-        h.engine.willSetPendantClock = { readings.append(h.radio.clocks.count) }
         h.engine.launch()
         for turn in 0...3 {
             h.radio.failClock = turn == 3
@@ -588,7 +585,6 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
             h.radio.replyToClock = turn == 0
             startSync(h, oldest: 1, newest: 3, timeOutClock: turn == 2)
             XCTAssertEqual(h.radio.clocks.map(\.position), Array([1, 5, 9].prefix(turn + 1)))
-            XCTAssertEqual(readings, Array(0...turn))
             if turn == 0 {
                 let expected = try CommandPolicy.setTime(milliseconds: UInt64(h.clock.date.timeIntervalSince1970 * 1000))
                     .encode(messageIndex: .max, requestID: UInt64(UInt32.max))
@@ -601,6 +597,33 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(events.filter { $0.detail == "Pendant clock write failed." }.count, [0, 1, 1, 2][turn])
             XCTAssertEqual(events.filter { $0.detail.contains("No Pendant clock reply") }.count, turn >= 2 ? 1 : 0)
         }
+    }
+
+    /// During a pause whose clock changed, the Pendant's clock stays, and the rest of the sync is as with a clock write.
+    /// With nothing known, no such pause, or after Resume, the clock is set.
+    func testClockIsLeftAloneOnlyWhileThePauseSaysSo() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        let skipped = "Skipped Pendant clock update: the iPhone's clock changed."
+        var sent: [[KeeperCommand]] = []
+        for (turn, answer) in [nil, false, true, false].enumerated() {
+            var asked = 0
+            if let answer { h.engine.leavesPendantClock = { asked += 1; return answer } }
+            let before = h.radio.commands.count, clocks = h.radio.clocks.count
+            startSync(h, oldest: 1, newest: 3)
+            deliver(h, [1, 2, 3])
+            confirmStop(h)
+            sent.append(Array(h.radio.commands[before...]))
+            XCTAssertEqual(asked, answer == nil ? 0 : 1)
+            XCTAssertEqual(h.radio.clocks.count - clocks, answer == true ? 0 : 1, "sync \(turn)")
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(h.engine.lastOutcome?.received, 3)
+            XCTAssertEqual((h.engine.diagnostics.bluetoothEvents ?? []).filter { $0.detail == skipped }.count, turn >= 2 ? 1 : 0)
+        }
+        XCTAssertEqual(sent[0], [.status, .startBatch, .stopBatch, .status])
+        XCTAssertEqual(Set(sent.map { "\($0)" }).count, 1)
+        XCTAssertFalse(skipped.localizedCaseInsensitiveContains("pause"))
     }
 
     func testClockWaitCancelsOnEndEvenIfTheReplyAndTimerArriveLater() async throws {

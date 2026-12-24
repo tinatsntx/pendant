@@ -14,8 +14,8 @@ private func reading(_ seconds: TimeInterval, uptime: TimeInterval? = nil) -> Pa
     PauseReading(date: at(seconds), uptime: uptime ?? 50_000 + seconds)
 }
 
-private func finished(_ from: TimeInterval, _ to: TimeInterval, later: TimeInterval? = nil) -> PrivateStretch {
-    PrivateStretch(start: at(from), end: at(to), laterStart: later.map(at))
+private func finished(_ from: TimeInterval, _ to: TimeInterval, changed: Bool = false) -> PrivateStretch {
+    PrivateStretch(start: at(from), end: at(to), clockChanged: changed)
 }
 
 private func id(_ page: UInt32) -> String { "dev:1:e1:\(page):0" }
@@ -47,22 +47,12 @@ private final class PauseArchive: TranscriptSourceReader, @unchecked Sendable {
     }
 }
 
-private final class Clock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = reading(0)
-    var now: PauseReading {
-        get { lock.withLock { value } }
-        set { lock.withLock { value = newValue } }
-    }
-}
-
 /// Keeper's screen state in the app's own order (`KeeperAIState`): tap and hold, write, then read the file again.
 /// `write` and `reload` are separate, so a test can tap in between.
 private final class Phone {
     let support = FileManager.default.temporaryDirectory.appending(path: "pause-\(UUID().uuidString)", directoryHint: .isDirectory)
     let library: AssistantLibrary
     let recorder = PauseArchive()
-    let clock = Clock()
     var pending = PendingPrivateMarks()
     var switches = PrivateSwitches()
     var marks = PrivateMarkSet()
@@ -73,31 +63,25 @@ private final class Phone {
 
     var file: URL { support.appending(path: AssistantLibrary.folderName).appending(path: "private-marks.json") }
     var privacy: StoredPrivacyMarks {
-        StoredPrivacyMarks(library: library, transcripts: recorder, archive: recorder.index, pending: pending, clock: { [clock] in clock.now })
+        StoredPrivacyMarks(library: library, transcripts: recorder, archive: recorder.index, pending: pending)
     }
     var running: PrivateStretch? { switches.runningPause(marks: marks, pending: pending) }
     var problem: String? { switches.pauseProblem(marks: marks, pending: pending) }
 
     @discardableResult func pause(_ now: PauseReading) -> Bool {
-        clock.now = now
         guard let change = switches.pause(at: now, marks: marks, pending: pending) else { return false }
         queue.append(change)
         return true
     }
 
     @discardableResult func resume(_ now: PauseReading) -> PauseChange? {
-        clock.now = now
         guard let change = switches.resume(at: now, marks: marks, pending: pending) else { return nil }
         queue.append(change)
         return change
     }
 
-    /// What the app does at launch, in the foreground, at a clock change and before it sets the Pendant's clock.
-    func readClock(_ now: PauseReading) {
-        clock.now = now
-        pending.note(now)
-        _ = try? library.savePauseClock(pending.readings)
-    }
+    /// What a sync asks before it sets the Pendant's clock (`KeeperAIState.pauseClockMoved`).
+    func leavesPendantClock(_ now: PauseReading) -> Bool { running?.clockMoved(at: now) ?? false }
 
     func saveAgain() -> Bool {
         guard let change = switches.pauseAgain(marks: marks, pending: pending) else { return false }
@@ -161,7 +145,6 @@ private final class Phone {
         phone.resume(reading(3600))
         try phone.save()
         // Synced a day after Resume: judged by when it was recorded.
-        phone.clock.now = reading(90_000)
         phone.recorder.sync(4, 3000, 3300)
         phone.recorder.sync(5, 3500, 5000)
         phone.recorder.sync(6, 4000, 5000)
@@ -237,7 +220,6 @@ private final class Phone {
         #expect(phone.running?.start == at(0))
         // The iPhone restarted too: its running time starts again.
         let later = reading(40 * 86_400, uptime: 30)
-        phone.clock.now = later
         phone.recorder.sync(1, 39 * 86_400, 39 * 86_400 + 60)
         #expect(await phone.isPrivate(1))
         #expect(phone.running?.duration(at: later) == TimeInterval(40 * 86_400))
@@ -255,7 +237,6 @@ private final class Phone {
         #expect(phone.running?.start == at(0))
         #expect(phone.problem == "Pause wasn't saved: The disk is full. This pause isn't saved, so it lasts only until Keeper closes. Try again.")
         #expect(await phone.isPrivate(1))
-        phone.clock.now = reading(500)
         #expect(phone.pause(reading(500)) == false)
         #expect(phone.saveAgain())
         #expect(phone.saveAgain() == false)
@@ -408,55 +389,41 @@ private final class Phone {
 
     // MARK: Clocks
 
-    /// The iPhone's clock went back an hour and a half in a one-hour pause, so Resume reads earlier than Pause.
+    /// The iPhone's clock went back an hour and a half in a one-hour pause, so Resume reads earlier than Pause. The start
+    /// stays, and the pause lasts as long as it did.
     @Test func aClockMovedBeforeTheStartNeverReversesThePause() async throws {
         let phone = Phone()
         phone.pause(reading(0))
         try phone.save()
-        let end = reading(-1800, uptime: 53_600)
-        // While it runs, audio timed by the new clock counts already.
-        phone.clock.now = end
-        phone.recorder.sync(1, -5300, -5200)
-        phone.recorder.sync(2, 3500, 3550)
-        phone.recorder.sync(3, -5800, -5600)
-        phone.recorder.sync(4, 3800, 3900)
-        #expect(await phone.isPrivate(1))
-        phone.resume(end)
+        phone.resume(reading(-1800, uptime: 53_600))
         try phone.save()
-        // By the new clock it ran from -5400 to -1800; by the old one from 0 to 3600.
-        #expect(phone.marks.stretches == [finished(-5400, 3600, later: 0)])
-        #expect(await phone.isPrivate(1))
-        #expect(await phone.isPrivate(2))
-        #expect(await phone.isPrivate(3) == false)
-        #expect(await phone.isPrivate(4) == false)
+        #expect(phone.marks.stretches == [finished(0, 3600, changed: true)])
     }
 
-    /// Moved back by less than the pause: the end is after the start, yet both clocks' times are covered.
-    @Test func aClockMovedBackALittleStillCoversBothTimes() throws {
+    /// The end is the later of the date and the running time since the tap. After a restart only the time since it is known.
+    @Test func thePauseEndsByTheLaterClock() {
         let running = PrivateStretch(startingAt: reading(0))
-        let end = reading(600, uptime: 51_800)
-        #expect(running.ended(at: end) == finished(-1200, 1800, later: 0))
-        #expect(running.ended(at: end).clockChanged)
-    }
-
-    /// The iPhone restarted and its clock reads before the start: how long the pause was is unknown, and the result is
-    /// still in order, covers both readings and is reported.
-    @Test func aRestartWithAnEarlierClockIsStillInOrder() {
-        let running = PrivateStretch(startingAt: reading(0))
-        let end = reading(-3600, uptime: 60)
-        #expect(running.ended(at: end) == finished(-3660, 60, later: 0))
-        #expect(running.ended(at: PauseReading(date: at(-40), uptime: 0)) == finished(-40, 0, later: 0))
+        for (end, expected) in [(reading(600, uptime: 51_800), finished(0, 1800, changed: true)),
+                                (reading(14_700, uptime: 50_300), finished(0, 14_700, changed: true)),
+                                (reading(7200, uptime: 60), finished(0, 7200)),
+                                (reading(-3600, uptime: 60), finished(0, 60)),
+                                (reading(-40, uptime: 0), finished(0, 1))] {
+            #expect(running.ended(at: end) == expected)
+            #expect(running.duration(at: end) == expected.duration(at: end))
+        }
     }
 
     /// Ordinary time corrections change nothing.
     @Test func ordinaryClocksGiveExactlyTheTaps() {
         let running = PrivateStretch(startingAt: PauseReading(date: at(0.7), uptime: 50_000.7))
         #expect(running.start == at(0))
-        for (end, expected) in [(reading(600.2), 601.0), (reading(600, uptime: 50_629), 600), (reading(600, uptime: 50_571), 600)] {
-            #expect(running.seen(at: end) == running)
+        for (end, expected) in [(reading(600.2), 601.0), (reading(600, uptime: 50_629), 629), (reading(600, uptime: 50_571), 600)] {
+            #expect(!running.clockMoved(at: end))
             #expect(running.ended(at: end) == finished(0, expected))
         }
         #expect(running.ended(at: reading(0.7)) == finished(0, 1))
+        // Beyond 30 seconds either way the clock counts as changed.
+        for off in [32.0, -32] { #expect(running.clockMoved(at: reading(600 + off, uptime: 50_600))) }
         // Set back a few seconds, as an ordinary correction does: the end never falls before the start.
         #expect(running.ended(at: reading(-3, uptime: 50_001)) == finished(0, 1))
     }
@@ -617,8 +584,8 @@ private final class Phone {
 
     /// A damaged pause makes the whole file unreadable: everything is Private and the file is left as it is.
     @Test(arguments: [#"[]"#, #"[{}]"#, #"[{"start": 100, "end": 50}]"#, #"[{"start": 100, "end": 100}]"#, #"[{"start": 100}]"#,
-                      #"[{"start": 100, "uptime": 2e9}]"#, #"[{"start": 100, "uptime": -2e9}]"#,
-                      #"[{"start": 100, "uptime": 5, "laterStart": 100}]"#, #"[{"start": 100, "end": 200, "laterStart": 201}]"#, #"[{"start": 100, "end": 200, "uptime": 5}]"#, #"[{"start": 1e300, "uptime": 5}]"#,
+                      #"[{"start": 100, "uptime": 2e9}]"#, #"[{"start": 100, "uptime": -1}]"#,
+                      #"[{"start": 100, "uptime": 5, "changed": true}]"#, #"[{"start": 100, "end": 200, "uptime": 5}]"#, #"[{"start": 1e300, "uptime": 5}]"#,
                       #"[{"start": 100, "end": 1e300}]"#, #"[{"start": 100, "uptime": 5}, {"start": 200, "uptime": 6}]"#, #""none""#])
     func aDamagedPauseMakesEverythingPrivate(_ pauses: String) async throws {
         let phone = Phone()
@@ -721,47 +688,17 @@ private struct SlowSources: TranscriptSourceReader {
         #expect(await phone.isPrivate(1))
     }
 
-    /// A failed Resume under a moved clock left a finished pause held that no screen listed.
+    /// A failed Resume leaves nothing behind but the pause it didn't end.
     @Test func aFailedResumeLeavesNothingBehind() async throws {
         let phone = Phone()
         phone.pause(reading(0))
         try phone.save()
         phone.resume(reading(-1800, uptime: 53_600))
         try phone.save(failing: "Full")
+        #expect(phone.pending.isEmpty && phone.running?.isRunning == true)
         phone.resume(reading(4000))
         try phone.save()
-        #expect(phone.pending.isEmpty)
-        #expect(phone.pending.snapshot.stretches.isEmpty)
-        // The clock as it was at the failed tap still counts.
-        #expect(phone.marks.stretches == [finished(-5400, 4000, later: 0)])
-    }
-
-    /// Clock back an hour, audio stamped, clock restored: that audio stays Private, during the pause and after.
-    @Test func audioTimedByAMovedClockStaysPrivateOnceItIsRestored() async throws {
-        let phone = Phone()
-        phone.pause(reading(0))
-        try phone.save()
-        phone.clock.now = reading(-3000, uptime: 50_600)
-        phone.recorder.sync(1, -2900, -2800)
-        #expect(await phone.isPrivate(1))
-        phone.clock.now = reading(1200)
-        #expect(await phone.isPrivate(1), "while the pause is on")
-        phone.resume(reading(1800))
-        try phone.save()
-        #expect(await phone.isPrivate(1), "after Resume")
-    }
-
-    /// The same when Keeper closes while the clock is wrong: the check itself saved it.
-    @Test func aMovedClockIsSavedInCaseKeeperCloses() async throws {
-        let phone = Phone()
-        phone.pause(reading(0))
-        try phone.save()
-        phone.clock.now = reading(-3000, uptime: 50_600)
-        phone.recorder.sync(1, -2900, -2800)
-        #expect(await phone.isPrivate(1))
-        try phone.relaunch()
-        phone.clock.now = reading(1200)
-        #expect(await phone.isPrivate(1))
+        #expect(phone.marks.stretches == [finished(0, 4000)])
     }
 
     /// A tap while the sources are read, before the check answers.
@@ -819,173 +756,25 @@ private struct SlowSources: TranscriptSourceReader {
         try phone.save()
         #expect(phone.problem == nil && phone.running == nil)
         #expect(phone.marks.stretches.count == 1)
-        // A changed clock may use half the room, and the end still fits after it.
-        try put(file(limit - 300))
-        try phone.reload()
-        phone.readClock(reading(-3000, uptime: 50_700))
-        #expect(try phone.library.loadPrivateMarks().runningPause?.clockChanged == true)
-        phone.resume(reading(-2000, uptime: 51_700))
-        try phone.save()
-        #expect(phone.marks.stretches == [finished(-3700, 1700, later: 0)])
     }
 
-    /// At the last byte other changes may use, a moved clock and then the end still fit, and turning a mark off is allowed.
-    @Test func theRoomKeptFitsAMovedClockAndTheEnd() throws {
-        let phone = Phone()
-        let start = PauseReading(date: at(0.123456), uptime: 1_234_567.891)
-        phone.pause(start)
-        try phone.save()
-        let running = try #require(phone.marks.runningPause)
+    /// The room kept fits the longest end.
+    @Test func theRoomKeptFitsTheEnd() throws {
+        let running = PrivateStretch(startingAt: PauseReading(date: at(0.123456), uptime: 1_234_567.891))
         func size(_ stretch: PrivateStretch) throws -> Int { try AssistantLibrary.encodeMarks(PrivateMarkSet(stretches: [stretch])).count }
-        let moved = running.seen(at: PauseReading(date: at(-9999.123456), uptime: 1_234_600.7)).seen(at: PauseReading(date: at(1e6 + 0.1), uptime: 3.3))
-        let half = AssistantLibrary.roomToEndPause / 2
-        #expect(try size(moved) - size(running) <= half)
-        #expect(try size(moved.ended(at: PauseReading(date: at(2e6 + 0.7), uptime: 9.9))) - size(moved) <= half)
-        #expect(moved.clockChanged)
+        let ended = running.ended(at: PauseReading(date: at(2e6 + 0.7), uptime: 1_234_600.7))
+        #expect(ended.clockChanged)
+        #expect(try size(ended) - size(running) <= AssistantLibrary.roomToEndPause)
     }
 
-    /// The write fails, as on a locked iPhone: the reading still counts, and the next chance saves it.
-    @Test func aReadingThatCannotBeSavedStillCounts() async throws {
-        let phone = Phone()
-        phone.pause(reading(0))
-        try phone.save()
-        phone.recorder.sync(1, -2900, -2800)
-        let epoch = phone.pending.epoch.value, generation = phone.pending.generation
-        #expect(phone.pending.note(reading(-3000, uptime: 50_600)))
-        #expect(phone.pending.epoch.value != epoch && phone.pending.generation != generation)
-        phone.clock.now = reading(1200)
-        #expect(await phone.isPrivate(1))
-        // Saved by now: the check found the clock changed again.
-        #expect(try phone.library.loadPrivateMarks().runningPause?.start == at(-3600))
-        #expect(try phone.library.loadPrivateMarks().runningPause?.clockChanged == true)
-        #expect(phone.running?.start == at(-3600))
-        #expect(phone.pending.effective(phone.marks).pauses(covering: DateInterval(start: at(-3500), end: at(-3400))).count == 1)
-    }
-
-    /// A pause whose save failed follows the clock too, and is saved whole.
-    @Test func anUnsavedPauseFollowsTheClock() throws {
-        let phone = Phone()
-        phone.pause(reading(0))
-        try phone.save(failing: "Full")
-        phone.readClock(reading(-3000, uptime: 50_600))
-        #expect(!FileManager.default.fileExists(atPath: phone.file.path))
-        #expect(phone.saveAgain())
-        try phone.save()
-        #expect(phone.marks.runningPause?.start == at(-3600))
-    }
-
-    /// A clock moved forward explains itself, while the pause is on, in the file and in the list.
-    @Test func aForwardJumpIsExplained() throws {
-        let phone = Phone()
-        phone.pause(reading(0))
-        try phone.save()
-        phone.readClock(reading(14_580, uptime: 50_180))
-        #expect(phone.running?.clockChanged == true)
-        #expect(phone.running?.start == at(0))
-        phone.resume(reading(14_700, uptime: 50_300))
-        try phone.save()
-        try phone.relaunch()
-        let pause = try #require(phone.switches.finishedPauses(marks: phone.marks).first)
-        #expect(pause == finished(0, 14_700, later: 14_400))
-        #expect(pause.clockChanged)
-        #expect(pause.duration(at: reading(20_000)) == 14_700)
-    }
-
-    /// Clock forward an hour, back, and Resume: what the Pendant may have stamped by the forward clock is covered.
-    @Test func aForwardClockRestoredStillCoversItsTimes() throws {
-        let phone = Phone()
-        phone.pause(reading(0))
-        try phone.save()
-        phone.readClock(reading(4200, uptime: 50_600))
-        phone.readClock(reading(1200))
-        phone.resume(reading(1800))
-        try phone.save()
-        #expect(phone.marks.stretches == [finished(0, 5400, later: 3600)])
-    }
-
-    /// Automatic time: small corrections write nothing, say nothing and make nothing stale.
-    @Test func ordinaryCorrectionsAreInvisible() async throws {
-        let phone = Phone()
-        phone.pause(reading(0))
-        try phone.save()
-        let file = try Data(contentsOf: phone.file), revision = phone.library.settingsRevision
-        let epoch = phone.library.privacyEpoch.value, holds = phone.pending.epoch.value
-        for (seconds, off) in [(600.0, 25.0), (1200, -25), (90_000, 3)] {
-            phone.readClock(reading(seconds + off, uptime: 50_000 + seconds))
-            _ = await phone.privacy.unavailable()
-        }
-        #expect(phone.running?.start == at(0) && phone.running?.clockChanged == false)
-        #expect(try Data(contentsOf: phone.file) == file)
-        #expect(phone.library.settingsRevision == revision)
-        #expect(phone.library.privacyEpoch.value == epoch && phone.pending.epoch.value == holds)
-    }
-
-    /// The iPhone restarted. Seen at the first launch after it, the pause goes on counting, also once it has been up longer
-    /// than it had been at the tap. A right clock is never called changed.
-    @Test func aRestartIsRememberedOnceSeen() async throws {
-        let phone = Phone()
-        phone.pause(PauseReading(date: at(0), uptime: 3600))
-        try phone.save()
-        try phone.relaunch()
-        phone.readClock(reading(7200, uptime: 600))
-        #expect(phone.running?.clockChanged == false && phone.running?.start == at(0))
-        try phone.relaunch()
-        phone.recorder.sync(1, 20_000, 20_100)
-        // Six hours and a half after the restart, with the clock moved back six hours.
-        phone.resume(reading(3600, uptime: 18_600))
-        try phone.save()
-        #expect(phone.marks.stretches == [finished(-21_600, 25_200, later: 0)])
-        #expect(await phone.isPrivate(1))
-    }
-
-    /// The limit: a restart Keeper first sees when the iPhone has been up longer than at the tap can't be told from a clock
-    /// moved forward. The times are right, and the note names both.
-    @Test func aRestartSeenTooLateStillCoversTheTaps() {
-        let running = PrivateStretch(startingAt: PauseReading(date: at(0), uptime: 3600))
-        let ended = running.ended(at: reading(40_000, uptime: 20_000))
-        #expect(ended.start == at(0) && ended.end == at(40_000) && ended.clockChanged)
-        #expect(PauseWording.clockChanged.contains("clock changed") && PauseWording.clockChanged.contains("iPhone restarted"))
-    }
-
-    /// Readings from before the tap, and ones that arrive late, say nothing about a pause.
-    @Test func onlyReadingsDuringThePauseCount() throws {
-        let phone = Phone()
-        phone.readClock(reading(-9000, uptime: 40_000))
-        phone.readClock(reading(-50_000, uptime: 41_000))
-        phone.pause(reading(0))
-        #expect(phone.pending.readings == [reading(0)])
-        #expect(!phone.pending.note(reading(-60_000, uptime: 49_999)))
-        #expect(phone.running?.start == at(0) && phone.running?.clockChanged == false)
-    }
-
-    /// The file and a hold can know the same pause by different readings. Together, and when it ends, it keeps both.
-    @Test func onePauseKnownByTwoReadingsKeepsBoth() throws {
-        let phone = Phone()
-        let raw = PrivateStretch(startingAt: reading(0))
-        let back = raw.seen(at: reading(-3000, uptime: 50_600)), ahead = raw.seen(at: reading(4200, uptime: 50_600))
-        for (first, second) in [(back, ahead), (ahead, back), (raw, back), (ahead, raw)] {
+    /// The file and a hold name the same pause. The earlier start stays, whichever has it.
+    @Test func onePauseInTheFileAndHeldKeepsTheEarlierStart() throws {
+        let early = PrivateStretch(startingAt: reading(0)), late = PrivateStretch(startingAt: reading(900))
+        for (first, second) in [(early, late), (late, early)] {
             var marks = PrivateMarkSet(stretches: [first])
             marks.formUnion(PrivateMarkSet(stretches: [second]))
-            let joined = try #require(marks.runningPause)
-            #expect(marks.stretches.count == 1)
-            #expect(joined.start == min(first.start, second.start))
-            #expect(joined.laterStart == [first, second].compactMap(\.laterStart).max())
+            #expect(marks.stretches == [early])
         }
-        try phone.library.startPause(ahead)
-        try phone.library.endPause(as: finished(0, 9000))
-        #expect(try phone.library.loadPrivateMarks().stretches == [finished(0, 9000, later: 3600)])
-    }
-
-    /// A reading taken once the pause has ended never brings it back.
-    @Test func aLateReadingNeverRevivesAPause() throws {
-        let phone = Phone()
-        phone.pause(reading(0))
-        try phone.save()
-        phone.resume(reading(600))
-        try phone.save()
-        phone.readClock(reading(-3000, uptime: 51_000))
-        try phone.reload()
-        #expect(phone.running == nil && phone.marks.stretches == [finished(0, 600)])
     }
 
     /// A mark that changes during the check itself makes it start over, and one that never settles ends as Private. A sync or
@@ -1010,5 +799,226 @@ private struct SlowSources: TranscriptSourceReader {
         #expect(always.0 == [id(1), id(5)] && always.1 == 3)
         let sync = await check { _, pending in pending.epoch.advance() }
         #expect(sync.0.isEmpty && sync.1 == 1)
+    }
+}
+
+// MARK: Review round 2 (PR #111)
+
+/// A Pendant and an iPhone with clocks of their own. `real` is the time that passes, in seconds since the tap on Pause.
+private final class Day {
+    let phone = Phone()
+    var real: TimeInterval = 0
+    /// What the iPhone's and the Pendant's clocks are ahead of `real`.
+    var iphone: TimeInterval = 0, pendant: TimeInterval = 0
+    var started: TimeInterval = -50_000
+    private(set) var clockSets = 0
+
+    var now: PauseReading { PauseReading(date: at(real + iphone), uptime: real - started) }
+
+    /// A sync, as `SyncEngine.updateClockOnce` treats the Pendant's clock.
+    func sync() {
+        guard !phone.leavesPendantClock(now) else { return }
+        clockSets += 1
+        pendant = iphone
+    }
+
+    /// A minute of speech, then the time after it.
+    func speak(_ page: UInt32, then wait: TimeInterval = 600) {
+        phone.recorder.sync(page, real + pendant, real + pendant + 60)
+        real += wait
+    }
+
+    func arePrivate(_ pages: ClosedRange<UInt32>) async -> Bool {
+        let ids = Set(pages.map(id))
+        return await phone.privacy.privateRecordings(among: ids) == ids
+    }
+}
+
+/// The rule that replaced the clock readings: the Pendant keeps the clock of the tap while the iPhone's is changed.
+@Suite struct PauseRound2Tests {
+    enum Move: CaseIterable { case back, forward, thereAndBack, forwardAndBack }
+
+    /// The clock is changed in a pause with a sync after each change. Keeper closes at each step, or stays open.
+    @Test(arguments: Move.allCases, [false, true]) func everythingSaidInAPauseStaysPrivate(_ move: Move, _ relaunches: Bool) async throws {
+        let day = Day(), phone = day.phone
+        func step() throws { if relaunches { try phone.relaunch() } }
+        day.real = -4000
+        day.sync()
+        day.speak(1, then: 4000)
+        phone.pause(day.now)
+        try phone.save()
+        try step()
+        day.speak(2)
+        let jump: TimeInterval = move == .back || move == .thereAndBack ? -3000 : 14_400
+        day.iphone = jump
+        day.sync()
+        #expect(day.clockSets == 1 && day.pendant == 0, "set to a changed clock")
+        try step()
+        day.speak(3)
+        #expect(phone.leavesPendantClock(day.now))
+        if move == .thereAndBack || move == .forwardAndBack {
+            day.iphone = 0
+            day.sync()
+            #expect(day.clockSets == 2, "the clock agrees again")
+        }
+        try step()
+        day.speak(4)
+        #expect(await day.arePrivate(2...4), "while it runs")
+        let length = day.real
+        phone.resume(day.now)
+        try phone.save()
+        try step()
+        #expect(await day.arePrivate(2...4), "after Resume")
+        #expect(await phone.isPrivate(1) == false)
+        #expect(phone.marks.stretches == [finished(0, length + max(0, day.iphone), changed: day.iphone != 0)])
+        // The next sync sets the clock as usual.
+        let sets = day.clockSets
+        day.sync()
+        #expect(day.clockSets == sets + 1 && day.pendant == day.iphone)
+        if day.iphone == 0 {
+            day.real += 200
+            day.speak(5)
+            #expect(await phone.isPrivate(5) == false)
+        }
+    }
+
+    /// The iPhone restarts too. A clock that is right or moved forward still covers everything. Moved back as well, the pause
+    /// ends by the time since the restart: the limit the guide states.
+    @Test(arguments: [0, 14_400, -3000] as [TimeInterval]) func aRestartDuringAPause(_ jump: TimeInterval) async throws {
+        let day = Day(), phone = day.phone
+        phone.pause(day.now)
+        try phone.save()
+        day.speak(2)
+        day.started = day.real
+        day.iphone = jump
+        day.real += 60
+        try phone.relaunch()
+        #expect(!phone.leavesPendantClock(day.now), "nothing can be said after a restart")
+        day.sync()
+        day.speak(3)
+        #expect(await phone.isPrivate(3) == (jump >= 0))
+        phone.resume(day.now)
+        try phone.save()
+        #expect(await day.arePrivate(2...2) && phone.running == nil)
+        #expect(await phone.isPrivate(3) == (jump >= 0))
+        #expect(phone.marks.stretches == [finished(0, jump < 0 ? 660 : 1260 + jump)])
+    }
+
+    /// A restart Keeper first sees when the iPhone has been up longer than at the tap looks like a changed clock. The times
+    /// are right, and the note names both.
+    @Test func aRestartSeenTooLateStillCoversTheTaps() {
+        let running = PrivateStretch(startingAt: PauseReading(date: at(0), uptime: 3600))
+        #expect(running.ended(at: reading(40_000, uptime: 20_000)) == finished(0, 40_000, changed: true))
+        #expect(PauseWording.clockChanged.contains("clock changed") && PauseWording.clockChanged.contains("iPhone restarted"))
+    }
+
+    /// Five minutes, on an iPhone that has been up for two days.
+    @Test(arguments: [false, true]) func aNormalPauseIsAsLongAsItWas(_ relaunches: Bool) async throws {
+        let day = Day(), phone = day.phone
+        day.started = -172_800
+        phone.pause(day.now)
+        try phone.save()
+        if relaunches { try phone.relaunch() }
+        #expect(await phone.privacy.unavailable() == StoredPrivacyMarks.stillChecking)
+        day.real = 300
+        day.sync()
+        #expect(day.clockSets == 1)
+        phone.resume(day.now)
+        try phone.save()
+        #expect(phone.marks.stretches == [finished(0, 300)])
+        #expect(phone.switches.finishedPauses(marks: phone.marks).first?.clockChanged == false)
+    }
+
+    /// Pause, Resume, Pause with slow writes and a clock moved between them: each keeps its own start and nothing of the other.
+    @Test func quickPausesNeverMix() throws {
+        let day = Day(), phone = day.phone
+        phone.pause(day.now)
+        day.real = 5
+        day.iphone = -3000
+        #expect(phone.leavesPendantClock(day.now), "a pause not written yet counts")
+        phone.resume(day.now)
+        #expect(!phone.pause(day.now), "still ending")
+        phone.write()
+        #expect(phone.leavesPendantClock(day.now), "ending, not ended")
+        phone.write()
+        try phone.reload()
+        #expect(!phone.leavesPendantClock(day.now))
+        day.real = 10
+        #expect(phone.pause(day.now))
+        #expect(!phone.leavesPendantClock(day.now), "it started by the clock as it is now")
+        try phone.save()
+        day.real = 70
+        phone.resume(day.now)
+        try phone.save()
+        #expect(phone.marks.stretches == [finished(0, 5, changed: true), finished(-2990, -2930)])
+    }
+
+    /// The marks are read a moment after launch: until then the clock is set as without a pause, then the pause counts.
+    @Test func aPauseCountsOnceTheMarksAreRead() throws {
+        let phone = Phone()
+        phone.pause(reading(0))
+        try phone.save()
+        phone.pending = PendingPrivateMarks()
+        phone.switches = PrivateSwitches()
+        phone.marks = PrivateMarkSet()
+        let moved = reading(-3000, uptime: 50_600)
+        #expect(!phone.leavesPendantClock(moved))
+        try phone.reload()
+        #expect(phone.leavesPendantClock(moved))
+    }
+
+    /// Someone who never pauses: the clock is changed over and over, and nothing is kept, written or made stale.
+    @Test func clockChangesWithoutAPauseDoNothing() async throws {
+        let day = Day(), phone = day.phone
+        phone.recorder.sync(1, -9000, -8000)
+        try phone.library.setPrivate(true, day: "2026-12-01", timeZone: TimeZone(identifier: "UTC")!)
+        try phone.reload()
+        let file = try Data(contentsOf: phone.file), revision = phone.privacy.handoffRevision()
+        let epoch = phone.library.privacyEpoch.value, holds = phone.pending.epoch.value
+        for i in 1...200 {
+            day.real += 60
+            day.iphone = i % 2 == 0 ? 7200 : -7200
+            day.sync()
+            #expect(await phone.isPrivate(1) == false)
+        }
+        #expect(day.clockSets == 200)
+        #expect(try Data(contentsOf: phone.file) == file)
+        #expect(phone.privacy.handoffRevision() == revision && phone.pending.isEmpty)
+        #expect(phone.library.privacyEpoch.value == epoch && phone.pending.epoch.value == holds)
+    }
+
+    /// A tap between reading the holds and the file: every answer looks again, and one that never settles is the safe one.
+    @Test func aTapWhileTheFileIsReadCounts() async throws {
+        final class Reads: @unchecked Sendable { var count = 0 }
+        func marks(settles: Bool) -> (StoredPrivacyMarks, Phone, Reads) {
+            let phone = Phone(), reads = Reads(), pending = phone.pending, library = phone.library
+            phone.recorder.sync(1, 100, 200)
+            var marks = phone.privacy
+            marks.loadMarks = {
+                let stored = try library.loadPrivateMarks()
+                reads.count += 1
+                if reads.count == 1 || !settles {
+                    pending.hold(PrivateMarkSet(stretches: [PrivateStretch(startingAt: reading(0))]), key: "\(reads.count)")
+                }
+                return stored
+            }
+            return (marks, phone, reads)
+        }
+        for settles in [true, false] {
+            let passes = settles ? 2 : 3
+            var (check, phone, reads) = marks(settles: settles)
+            #expect(await check.privateDayStretches() == (settles ? [DateInterval(start: at(-120), end: .distantFuture)] : nil))
+            #expect(reads.count == passes)
+            (check, phone, reads) = marks(settles: settles)
+            #expect(await check.dependsOnArchive())
+            #expect(reads.count == passes)
+            (check, phone, reads) = marks(settles: settles)
+            #expect(await check.privateRecordings(among: [id(1)]) == [id(1)])
+            #expect(reads.count == passes)
+            (check, phone, reads) = marks(settles: settles)
+            phone.recorder.index.archiveDidChange()
+            #expect(await check.unavailable() == (settles ? StoredPrivacyMarks.stillChecking : nil))
+            #expect(reads.count == passes)
+        }
     }
 }

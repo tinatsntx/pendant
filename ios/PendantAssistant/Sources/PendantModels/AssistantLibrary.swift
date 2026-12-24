@@ -809,14 +809,8 @@ extension AssistantLibrary {
         try updateMarks { marks in marks.endPause(as: finished) }
     }
 
-    /// Saves what these clock readings changed about the running pause (`PrivateStretch.seen`), and returns whether they
-    /// changed anything. Only the pause in the file: one that isn't there, or has ended, is never written back.
-    @discardableResult public func savePauseClock(_ readings: [PauseReading]) throws -> Bool {
-        try updateMarks(leaving: Self.roomToEndPause / 2) { marks in marks.follow(readings) }
-    }
-
-    /// Bytes every other change leaves free while a pause is running, so its end can always be saved. Half is for the
-    /// clock's changes. A finished pause takes under 100 bytes more than a running one.
+    /// Bytes every other change leaves free while a pause is running, so its end can always be saved. A finished pause
+    /// takes under 100 bytes more than a running one.
     static let roomToEndPause = 512
 
     /// Removes exactly this finished pause, so its time counts as Private only if another mark covers it.
@@ -830,8 +824,7 @@ extension AssistantLibrary {
 
     /// Every change to the marks: one atomic replace of the file, or nothing. A change that would make
     /// the file larger than Keeper reads is refused before anything is written.
-    @discardableResult
-    private func updateMarks(leaving room: Int = roomToEndPause, _ change: (inout PrivateMarkSet) -> Void) throws -> Bool {
+    private func updateMarks(_ change: (inout PrivateMarkSet) -> Void) throws {
         Self.marksLock.lock()
         defer { Self.marksLock.unlock() }
         var marks: PrivateMarkSet
@@ -842,11 +835,11 @@ extension AssistantLibrary {
         }
         let before = marks
         change(&marks)
-        guard marks != before else { return false }
+        guard marks != before else { return }
         let data = try Self.encodeMarks(marks)
         let limit = Self.sizeLimit(Self.privateMarksName)
         // While a pause runs, only a change that makes the file no larger may use the room kept to end it.
-        guard data.count <= limit, marks.runningPause == nil || data.count + room <= limit
+        guard data.count <= limit, marks.runningPause == nil || data.count + Self.roomToEndPause <= limit
                 || (try? Self.encodeMarks(before).count).map({ data.count <= $0 }) == true else {
             throw AssistantLibraryError(Self.marksFullMessage)
         }
@@ -856,7 +849,6 @@ extension AssistantLibrary {
         privacyEpoch.advance()
         defer { privacyEpoch.advance() }
         try write(data, named: Self.privateMarksName)
-        return true
     }
 
     /// Schema 1, written before day marks kept their time zone.

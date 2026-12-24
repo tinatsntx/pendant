@@ -50,18 +50,6 @@ final class KeeperPrivacy: Sendable {
                                          archive: archive, pending: pending, epoch: .shared)
     }
 
-    /// Takes a reading of the iPhone's clocks for a running pause (`PendingPrivateMarks.note`): at launch, on each return to
-    /// the foreground, when the clock is changed and right before Keeper sets the Pendant's clock. It returns at once and
-    /// can't fail. What it changed counts from here on, and is saved behind it. A write that fails, as on a locked iPhone,
-    /// is made again at the next reading.
-    func readClock() {
-        let changed = pendingMarks.note(.now())
-        Task.detached(priority: .utility) { [library, pendingMarks] in
-            let saved = (try? library.savePauseClock(pendingMarks.readings)) ?? false
-            if changed || saved { await KeeperAIState.shared.pauseClockChanged() }
-        }
-    }
-
     /// Builds hand-off and Shortcuts text through the shared source check, bound to the settings
     /// revision so text composed before a mark change is composed again before it is sent.
     var composer: HandoffComposer {

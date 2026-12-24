@@ -129,7 +129,7 @@ final class RecapSourceGuardTests: XCTestCase {
         let handoff = try source("KeeperHandoff.swift")
         let change = section(handoff, from: "private func changeMark(", to: "\n    }\n")
         let write = offset(of: "let failure = await Self.write(edit, to: library)", in: change)
-        let remove = offset(of: "if covers { KeeperRecaps.removeTextNowPrivate() }", in: change)
+        let remove = offset(of: "if value { KeeperRecaps.removeTextNowPrivate() }", in: change)
         XCTAssertGreaterThan(write, 0)
         XCTAssertGreaterThan(remove, write)
         XCTAssertEqual(occurrences(of: "removeTextNowPrivate()", in: handoff), 1)

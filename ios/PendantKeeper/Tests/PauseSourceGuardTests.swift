@@ -74,7 +74,8 @@ final class PauseSourceGuardTests: XCTestCase {
         XCTAssertEqual(occurrences(of: "Text(PauseWording.keepsRecording)", in: views), 1)
         // A changed clock is explained while the pause runs and in the list.
         XCTAssertEqual(occurrences(of: "Label(PauseWording.clockChanged", in: views), 2)
-        XCTAssertEqual(occurrences(of: "if pause.clockChanged {", in: views), 2)
+        XCTAssertTrue(running.contains("if pause.clockMoved(at: .now()) {"))
+        XCTAssertEqual(occurrences(of: "if pause.clockChanged {", in: views), 1)
         // The screen under the bar fills the space, so the bar is at the top. Large text scrolls in a fixed height.
         XCTAssertTrue(views.contains("frame(maxWidth: .infinity, maxHeight: .infinity).safeAreaInset(edge: .top"))
         XCTAssertTrue(views.contains("if textSize.isAccessibilitySize {\n            ScrollView { content }.frame(height: 200)"))
@@ -86,18 +87,23 @@ final class PauseSourceGuardTests: XCTestCase {
         }
     }
 
-    /// The iPhone's clock is read at launch, on each return to the foreground, when it is changed, and before Keeper sets the
-    /// Pendant's clock. The reading never waits for a file.
-    func testTheClockIsReadWheneverItCanMatter() throws {
+    /// A sync asks memory whether to leave the Pendant's clock alone. The marks are read at launch, and again at an unlock if
+    /// they couldn't be. Nothing watches the iPhone's clock.
+    func testASyncAsksMemoryAboutTheClock() throws {
         let app = try source("PendantKeeperApp.swift")
         let launch = try section(app, from: "didFinishLaunchingWithOptions options", to: "\n    }\n")
-        XCTAssertLessThan(try offset("        readPauseClock()\n", in: launch), try offset("engine.launch()", in: launch))
-        XCTAssertTrue(launch.contains("[UIApplication.willEnterForegroundNotification, .NSSystemClockDidChange]"))
-        XCTAssertTrue(launch.contains("engine.willSetPendantClock = { KeeperPrivacy.shared?.readClock() }"))
-        XCTAssertTrue(app.contains("@objc nonisolated private func readPauseClock() { KeeperPrivacy.shared?.readClock() }"))
-        let read = try section(try source("AIServices.swift"), from: "func readClock() {", to: "\n    }\n")
-        XCTAssertLessThan(try offset("pendingMarks.note(.now())", in: read), try offset("Task.detached", in: read))
-        XCTAssertLessThan(try offset("Task.detached", in: read), try offset("savePauseClock(", in: read))
+        XCTAssertLessThan(try offset("let marks = KeeperAIState.shared\n        engine.leavesPendantClock = { marks.pauseClockMoved }", in: launch),
+                          try offset("engine.launch()", in: launch))
+        let unlock = try section(app, from: "func applicationProtectedDataDidBecomeAvailable", to: "\n    }\n")
+        XCTAssertLessThan(try offset("if !KeeperAIState.shared.privacyReadable { KeeperAIState.shared.reload() }", in: unlock),
+                          try offset("engine.setProtectedDataAvailable(true)", in: unlock))
+        let state = try source("KeeperHandoff.swift")
+        XCTAssertTrue(state.contains("var pauseClockMoved: Bool { runningPause?.clockMoved(at: .now()) ?? false }"))
+        // A failed read keeps the marks read before it, so a pause stays known while the iPhone is locked.
+        XCTAssertTrue(state.contains("if let marks = loaded.marks {\n            self.marks = marks\n"))
+        for name in ["PendantKeeperApp.swift", "KeeperHandoff.swift", "AIServices.swift", "SyncEngine.swift", "PauseViews.swift"] {
+            XCTAssertFalse(try source(name).contains("SystemClockDidChange"), name)
+        }
     }
 
     /// Every screen that names a pause asks the marks the checks use.
@@ -105,7 +111,6 @@ final class PauseSourceGuardTests: XCTestCase {
         let state = try source("KeeperHandoff.swift")
         XCTAssertTrue(state.contains("services.pendingMarks.effective(marks).pauses(covering: span)"))
         XCTAssertTrue(state.contains("switches.runningPause(marks: marks, pending: services.pendingMarks)"))
-        XCTAssertTrue(state.contains("let covers = value || pause?.stretch.clockChanged == true"))
     }
 
     /// A finished pause is removed only from the question that says what it uncovers.

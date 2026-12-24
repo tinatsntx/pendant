@@ -382,6 +382,9 @@ final class KeeperAIState {
         return switches.runningPause(marks: marks, pending: services.pendingMarks)
     }
 
+    /// Whether a pause is running and the iPhone's clock no longer agrees with its tap. Until the marks are read, no.
+    var pauseClockMoved: Bool { runningPause?.clockMoved(at: .now()) ?? false }
+
     /// Whether Resume was tapped and its write is under way.
     var pauseEnding: Bool { switches.isEndingPause }
 
@@ -409,12 +412,6 @@ final class KeeperAIState {
         guard let services, privacyReadable, pauseTaps.accept(at: now),
               let change = switches.pause(at: now, marks: marks, pending: services.pendingMarks) else { return }
         changePause(change)
-    }
-
-    /// The iPhone's clock changed what the running pause covers (`KeeperPrivacy.readClock`).
-    func pauseClockChanged() {
-        privacyRevision += 1
-        reload()
     }
 
     /// Ends the running pause. It stays on until the finished one is saved.
@@ -467,8 +464,7 @@ final class KeeperAIState {
     /// full disk cannot fail a second time. Turning a switch off drops its holds at once. Turning one on
     /// then removes the conversation cards, the undecided to-do suggestions and the recap and scheduled-prompt
     /// text it makes Private (the hold counts even if the write failed). A pause was asked for and held already
-    /// (`PauseChange`), and Resume lets go of it only once its end is saved. After a change of the clock Resume removes
-    /// that text too, since the pause covers more than it did at the tap on Pause.
+    /// (`PauseChange`), and Resume lets go of it only once its end is saved.
     private func changeMark(_ subject: PrivateSwitches.Subject, value: Bool, hold: PrivateMarkSet?, pause: PauseChange? = nil,
                             _ edit: @escaping @Sendable (AssistantLibrary) throws -> Void) {
         guard let services else { return }
@@ -489,12 +485,11 @@ final class KeeperAIState {
             switches.written(number, value, subject, failure: failure)
             if let pause { switches.finish(pause, failure: failure, pending: services.pendingMarks) }
             reload()
-            let covers = value || pause?.stretch.clockChanged == true
-            if covers { KeeperAutomation.removeConversationCardsNowPrivate() }
+            if value { KeeperAutomation.removeConversationCardsNowPrivate() }
             // Phase 4a-1: and the undecided to-do suggestions it makes Private.
-            if covers { KeeperTodos.removeSuggestionsNowPrivate() }
+            if value { KeeperTodos.removeSuggestionsNowPrivate() }
             // Phase 4b-1: and the recap and scheduled-prompt text drawn from it.
-            if covers { KeeperRecaps.removeTextNowPrivate() }
+            if value { KeeperRecaps.removeTextNowPrivate() }
         }
     }
 

@@ -49,7 +49,7 @@ final class ConversationCardsSourceGuardTests: XCTestCase {
         let handoff = try source("KeeperHandoff.swift")
         let change = section(handoff, from: "private func changeMark(", to: "\n    }\n")
         let write = offset(of: "let failure = await Self.write(edit, to: library)", in: change)
-        let remove = offset(of: "if covers { KeeperAutomation.removeConversationCardsNowPrivate() }", in: change)
+        let remove = offset(of: "if value { KeeperAutomation.removeConversationCardsNowPrivate() }", in: change)
         XCTAssertGreaterThan(write, 0)
         XCTAssertGreaterThan(remove, write)
         XCTAssertEqual(occurrences(of: "removeConversationCardsNowPrivate()", in: change), 1)

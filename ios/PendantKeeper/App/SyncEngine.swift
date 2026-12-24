@@ -419,8 +419,8 @@ final class SyncEngine {
     /// A scheduling hint only. A locked sync can ask iOS for a later speech pass
     /// without opening protected files or waiting for Today to be visible.
     var onNewAudioArchived: (@MainActor () -> Void)?
-    /// Called right before the Pendant's clock is set, for a running pause: audio carries the new time from then on.
-    var willSetPendantClock: (@MainActor () -> Void)?
+    /// Whether to leave the Pendant's clock as it is. Answers at once, from memory.
+    var leavesPendantClock: (@MainActor () -> Bool)?
     let automation: AutoSyncScheduler?
     private var attempt: SyncOrigin?
     private var checkedSnapshot: TrialStorageSnapshot?
@@ -3500,6 +3500,11 @@ final class SyncEngine {
             resume()
             return
         }
+        if leavesPendantClock?() == true {
+            recordBluetoothDiagnostic(detail: "Skipped Pendant clock update: the iPhone's clock changed.")
+            resume()
+            return
+        }
         let generation = connection
         clockWritten = false
         afterClock = resume
@@ -3518,7 +3523,6 @@ final class SyncEngine {
                 self.disconnect(then: retry, onTimeout: retry)
             }
         }
-        willSetPendantClock?()
         do {
             try radio.writeClock(milliseconds: value) { clockRequest = $0 }
         } catch {

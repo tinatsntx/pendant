@@ -78,16 +78,18 @@ struct PauseControls: View {
             }
             // Counts on while the screen is open, so a pause left on for days says so.
             TimelineView(.periodic(from: .now, by: 30)) { _ in
-                VStack(alignment: .leading, spacing: 2) {
-                    Label("Private \(pause.times)", systemImage: "lock.fill").font(.headline)
-                    Text("On for \(PauseWording.length(pause.duration(at: .now())))").font(.subheadline)
+                VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("Private \(pause.times)", systemImage: "lock.fill").font(.headline)
+                        Text("On for \(PauseWording.length(pause.duration(at: .now())))").font(.subheadline)
+                    }
+                    .accessibilityElement(children: .combine)
+                    if pause.clockMoved(at: .now()) {
+                        Label(PauseWording.clockChanged, systemImage: "clock.badge.exclamationmark").font(.footnote)
+                    }
                 }
-                .accessibilityElement(children: .combine)
             }
             Text(PauseWording.keepsRecording).font(.footnote)
-            if pause.clockChanged {
-                Label(PauseWording.clockChanged, systemImage: "clock.badge.exclamationmark").font(.footnote)
-            }
             if let problem = state.pauseProblem {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote)
             }

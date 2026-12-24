@@ -190,12 +190,9 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         // no file: AI files (the usage ledger, the activity log) are read only when an AI feature first
         // needs them, so they can never delay sync or Bluetooth restoration.
         _ = KeeperPrivacy.shared
-        // A running pause follows the iPhone's clock. Each reading is taken at once, and any file is read behind it.
-        readPauseClock()
-        for name in [UIApplication.willEnterForegroundNotification, .NSSystemClockDidChange] {
-            NotificationCenter.default.addObserver(self, selector: #selector(readPauseClock), name: name, object: nil)
-        }
-        engine.willSetPendantClock = { KeeperPrivacy.shared?.readClock() }
+        // A running pause is known from memory when a sync asks. Making the state reads the marks off the main actor.
+        let marks = KeeperAIState.shared
+        engine.leavesPendantClock = { marks.pauseClockMoved }
         // Phase 4b-2: a tap on a recap alert, including one that launched Keeper, opens its entry on Today. Other
         // alerts' taps open Keeper as before. Set before launch finishes, so the launching tap is delivered.
         KeeperRecapAlerts.routeTaps(to: self)
@@ -237,6 +234,8 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
 
     func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
         KeeperMedia.protectedDataChanged()
+        // Launched while locked, Keeper couldn't read the marks. Read them before the sync an unlock starts.
+        if !KeeperAIState.shared.privacyReadable { KeeperAIState.shared.reload() }
         engine.setProtectedDataAvailable(true)
         automation.retryRecent()
     }
@@ -258,9 +257,6 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
             libraryBackground.end()
         }
     }
-
-    /// `NSSystemClockDidChange` may come on any thread.
-    @objc nonisolated private func readPauseClock() { KeeperPrivacy.shared?.readClock() }
 
     @objc private func handleDidBecomeActive() {
         applyIdleTimer(resetTimer: true)
