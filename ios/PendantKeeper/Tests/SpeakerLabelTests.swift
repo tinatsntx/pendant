@@ -1,4 +1,5 @@
 import Foundation
+import PendantCore
 import XCTest
 @testable import PendantKeeper
 
@@ -33,6 +34,22 @@ final class SpeakerLabelTests: XCTestCase {
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file.file)) as? [String: Any])
         change(&json)
         try JSONSerialization.data(withJSONObject: json).write(to: file.file)
+    }
+
+    private func damageTimes(in file: SpeakerFile, to time: Any, where chosen: (Int) -> Bool) throws {
+        try rewrite(file) { json in
+            var spans = json["spans"] as? [[String: Any]] ?? []
+            for index in spans.indices where chosen(index) { spans[index]["time"] = time }
+            json["spans"] = spans
+        }
+    }
+
+    /// The book as a build from before labels had a time would have left it.
+    private func withoutTimes(_ book: SpeakerBook) throws -> SpeakerBook {
+        let file = SpeakerFile(file: try folder().appendingPathComponent("speakers.json"))
+        try file.write(book)
+        try rewrite(file) { $0["spans"] = nil; $0["placed"] = nil }
+        return try file.read()
     }
 
     private func saveTranscript(_ passages: [(Double, Double, String)], of recording: String, in folder: URL) throws {
@@ -109,7 +126,10 @@ final class SpeakerLabelTests: XCTestCase {
         try book.label(said(1, 4, "c"), as: ann)
         book.forget(ann)
         XCTAssertNil(book.person(at: said(0, 2)))
-        XCTAssertFalse(String(decoding: try JSONEncoder().encode(book), as: UTF8.self).contains(ann.uuidString))
+        let saved = String(decoding: try JSONEncoder().encode(book), as: UTF8.self)
+        XCTAssertFalse(saved.contains(ann.uuidString))
+        XCTAssertFalse(saved.contains(said(0, 2, "a").id), "it replaced nobody")
+        XCTAssertTrue(saved.contains(said(1, 4, "c").id), "it replaced Bo")
     }
 
     func testTimesThatCoverNothingKeepOnlyTheExactLabel() throws {
@@ -227,18 +247,10 @@ final class SpeakerLabelTests: XCTestCase {
         book.place(SpeakerTimes())
         try file.write(book)
         let whole = try Data(contentsOf: file.file)
-        let damage: [(inout [String: Any]) -> Void] = [
-            { span in span["time"] = "?" },
-            { span in span["person"] = "?" },
-            { span in span["time"] = ["recording": "r", "start": 9, "end": 1, "reading": 2] },
-        ]
-        for change in damage {
+        let reversed: [String: Any] = ["recording": "r", "start": 9, "end": 1, "reading": 2]
+        for time in ["?", reversed] as [Any] {
             try whole.write(to: file.file)
-            try rewrite(file) { json in
-                var spans = json["spans"] as? [[String: Any]] ?? []
-                change(&spans[0])
-                json["spans"] = spans
-            }
+            try damageTimes(in: file, to: time) { $0 == 0 }
             let saved = try file.read()
             XCTAssertEqual(saved.people, book.people)
             XCTAssertEqual(saved.person(at: said(0, 2, "a"))?.id, ann)
@@ -252,6 +264,240 @@ final class SpeakerLabelTests: XCTestCase {
         XCTAssertEqual(try file.read().unplaced.count, 2)
     }
 
+    func testExactWordsThatComeBackNeedMoreThanHalfToo() throws {
+        for newer in ["named", "cleared", "forgotten"] {
+            var (book, ann, bo) = try pair()
+            try book.label(said(0, 4, "first"), as: ann)
+            try book.label(said(0, 1.5, "a"), as: newer == "cleared" ? nil : bo)
+            XCTAssertEqual(book.person(at: said(0, 4, "first"))?.id, ann, "most is still Ann's")
+            try book.label(said(0, 2, "b"), as: newer == "cleared" ? nil : bo)
+            if newer == "forgotten" { book.forget(bo) }
+            XCTAssertNil(book.person(at: said(0, 4, "first")), newer)
+            XCTAssertNil(book.person(at: said(0, 4, "other")), newer)
+        }
+    }
+
+    func testNewerLabelsOfTheSamePersonDoNotCountAgainstAnOlderOne() throws {
+        var (book, ann, bo) = try pair()
+        try book.label(said(0, 4, "old"), as: ann)
+        book = try withoutTimes(book)
+        try book.label(said(0, 1.5, "a"), as: ann)
+        try book.label(said(1.5, 3, "b"), as: bo)
+        XCTAssertEqual(book.person(at: said(0, 4, "old"))?.id, ann)
+        try book.label(said(1, 1.5, "c"), as: bo)
+        XCTAssertNil(book.person(at: said(0, 4, "old")), "half is Bo's now")
+    }
+
+    /// Every name must be the one that holds more than half of the passage on a plain timeline, painted in the
+    /// order things happened, whether or not the words were labelled themselves.
+    func testNamesMatchAPlainTimeline() throws {
+        var seed: UInt64 = 42
+        func random(_ below: Int) -> Int {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Int((seed >> 33) % UInt64(below))
+        }
+        let length = 10
+        for round in 0..<150 {
+            var book = SpeakerBook()
+            var people = try ["Ann", "Bo", "Cy"].map { try book.save($0, isMe: false) }
+            var timeline = [UUID?](repeating: nil, count: length)
+            var labelled: [(from: Int, to: Int, words: String)] = []
+            func passage(_ from: Int, _ to: Int, _ words: String) -> SpeakerPassage { said(Double(from), Double(to), words) }
+            func majority(_ from: Int, _ to: Int) -> UUID? {
+                Set(timeline[from..<to]).first { id in id != nil && timeline[from..<to].filter { $0 == id }.count * 2 > to - from } ?? nil
+            }
+            func label(_ from: Int, _ to: Int, _ words: String, _ id: UUID?) throws {
+                try book.label(passage(from, to, words), as: id)
+                for cell in from..<to { timeline[cell] = id }
+                labelled.append((from, to, words))
+            }
+            func change(_ count: Int) throws {
+                for step in 0..<count {
+                    if random(8) == 0, people.count > 1 {
+                        let gone = people.remove(at: random(people.count))
+                        book.forget(gone)
+                        timeline = timeline.map { $0 == gone ? nil : $0 }
+                    } else {
+                        let who = random(4) == 0 ? nil : people[random(people.count)]
+                        if random(4) == 0, let again = labelled.randomElement(at: random) {
+                            try label(again.from, again.to, again.words, who)
+                        } else {
+                            let from = random(length - 1)
+                            try label(from, from + 1 + random(length - from), "\(round) \(count) \(step)", who)
+                        }
+                    }
+                }
+            }
+            func check(_ when: String) {
+                for one in labelled {
+                    XCTAssertEqual(book.person(at: passage(one.from, one.to, one.words))?.id, majority(one.from, one.to),
+                                   "round \(round) \(when): exact \(one)")
+                }
+            }
+            // One transcript labelled by an older build, so its passages don't overlap.
+            var at = 0
+            var older: [String: SpeakerTime] = [:]
+            while at < length {
+                let end = min(length, at + 1 + random(5))
+                try label(at, end, "old", people[random(3)])
+                older[passage(at, end, "old").id] = passage(at, end, "old").time
+                at = end
+            }
+            book = try JSONDecoder().decode(SpeakerBook.self, from: JSONEncoder().encode(try withoutTimes(book)))
+            try change(random(6))
+            check("before the lookup")
+            let waiting = book.unplaced
+            book.place(SpeakerTimes(times: older.filter { waiting.contains($0.key) }))
+            XCTAssertTrue(book.unplaced.isEmpty)
+            for part in 0..<2 {
+                check("after the lookup")
+                for from in 0..<length {
+                    for to in (from + 1)...length {
+                        XCTAssertEqual(book.person(at: passage(from, to, "new"))?.id, majority(from, to), "round \(round): \(from)-\(to)")
+                    }
+                }
+                if part == 0 { try change(1 + random(5)) }
+            }
+        }
+    }
+
+    func testARemovalWithADamagedTimeStaysRemoved() throws {
+        let file = SpeakerFile(file: try folder().appendingPathComponent("speakers.json"))
+        var (book, ann, bo) = try pair()
+        try book.label(said(0, 4, "first"), as: ann)
+        try book.label(said(0, 4, "second"), as: nil)
+        try book.label(said(0, 4, "forgotten"), as: bo)
+        book.place(SpeakerTimes())
+        try file.write(book)
+        try damageTimes(in: file, to: "?") { $0 > 0 }
+        var saved = try file.read()
+        for words in ["second", "forgotten"] {
+            XCTAssertEqual(saved.person(at: said(0, 4, words))?.id, words == "second" ? nil : bo)
+        }
+        XCTAssertEqual(saved.unplaced, [said(0, 4, "second").id, said(0, 4, "forgotten").id])
+        // Looked up in vain, saved without a time, and not looked up again at every start.
+        saved.place(SpeakerTimes())
+        saved.forget(bo)
+        try file.write(saved)
+        saved = try file.read()
+        XCTAssertTrue(saved.unplaced.isEmpty)
+        XCTAssertNil(saved.person(at: said(0, 4, "second")))
+        XCTAssertNil(saved.person(at: said(0, 4, "forgotten")))
+        XCTAssertEqual(saved.person(at: said(0, 4, "new"))?.id, ann, "the accepted limit")
+
+        // Found again, a removal goes back to its own place: newer than the label it removed.
+        (book, ann, bo) = try pair()
+        try book.label(said(0, 4, "first"), as: ann)
+        try book.label(said(0, 4, "second"), as: nil)
+        try file.write(book)
+        try damageTimes(in: file, to: "?") { $0 == 1 }
+        saved = try file.read()
+        XCTAssertEqual(saved.person(at: said(0, 4, "new"))?.id, ann)
+        saved.place(SpeakerTimes(times: [said(0, 4, "second").id: try XCTUnwrap(said(0, 4).time)]))
+        XCTAssertNil(saved.person(at: said(0, 4, "new")))
+    }
+
+    func testForgettingWhileOlderLabelsWaitKeepsTheirNamesReplaced() throws {
+        var (book, ann, bo) = try pair()
+        try book.label(said(0, 4, "old"), as: ann)
+        book = try withoutTimes(book)
+        try book.label(said(0, 4, "newer"), as: bo)
+        book.forget(bo)
+        book.place(SpeakerTimes(times: [said(0, 4, "old").id: try XCTUnwrap(said(0, 4).time)]))
+        XCTAssertNil(book.person(at: said(0, 4, "newer")))
+        XCTAssertNil(book.person(at: said(0, 4, "newest")))
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(book), as: UTF8.self).contains(bo.uuidString))
+    }
+
+    func testACancelledLookupStopsAtTheNextTranscript() async throws {
+        let dir = try folder()
+        let file = SpeakerFile(file: dir.appendingPathComponent("speakers.json"))
+        let transcripts = dir.appendingPathComponent("recordings", isDirectory: true)
+        try FileManager.default.createDirectory(at: transcripts, withIntermediateDirectories: true)
+        var (book, ann, _) = try pair()
+        try book.label(said(0, 2, "one"), as: ann)
+        try file.write(withoutTimes(book))
+        try saveTranscript([(0, 2, "one")], of: "r", in: transcripts)
+        let cancelled = await Task { () -> Result<SpeakerTimes?, any Error> in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return Result { try file.findTimes(in: transcripts) }
+        }.value
+        XCTAssertNil(try cancelled.get())
+        XCTAssertEqual(try file.findTimes(in: transcripts)?.times.count, 1)
+    }
+
+    @MainActor
+    func testACancelledCallerStopsItsLookupAndGoesNoFurther() async throws {
+        let lookups = SpeakerLookups()
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let part = SpeakerTimes(times: ["a": try XCTUnwrap(said(0, 1).time)], complete: false)
+        var saved: [SpeakerTimes] = []
+        let caller = Task { @MainActor in
+            try await lookups.run(find: {
+                start.yield()
+                while !Task.isCancelled { usleep(1_000) }
+                return part
+            }, save: { saved.append($0) })
+        }
+        for await _ in started { break }
+        caller.cancel()
+        let result = await caller.result
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(saved, [part], "what it found is kept")
+        // Cancelled before it began: it doesn't look at all.
+        let late = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await lookups.run(find: { part }, save: { saved.append($0) })
+        }
+        let lateResult = await late.result
+        XCTAssertThrowsError(try lateResult.get())
+        XCTAssertEqual(saved.count, 1)
+    }
+
+    @MainActor
+    func testALockStopsEveryLookupAndNothingIsWritten() async throws {
+        let lookups = SpeakerLookups()
+        let (started, start) = AsyncStream<Void>.makeStream()
+        var saved = 0
+        let callers = (0..<2).map { _ in
+            Task { @MainActor in
+                try await lookups.run(find: {
+                    start.yield()
+                    while !Task.isCancelled { usleep(1_000) }
+                    return SpeakerTimes()
+                }, save: { _ in saved += 1 })
+            }
+        }
+        var count = 0
+        for await _ in started { count += 1; if count == 2 { break } }
+        lookups.stop()
+        for caller in callers { try await caller.value }
+        XCTAssertEqual(saved, 0)
+        try await lookups.run(find: { SpeakerTimes() }, save: { _ in saved += 1 })
+        XCTAssertEqual(saved, 1, "after the unlock")
+    }
+
+    @MainActor
+    func testAFailedLookupIsTriedAgainByTheNextCaller() async throws {
+        let lookups = SpeakerLookups()
+        var saves = 0
+        try await lookups.run(find: { throw CocoaError(.fileReadNoPermission) }, save: { _ in saves += 1 })
+        XCTAssertEqual(saves, 0)
+        try await lookups.run(find: { SpeakerTimes() }, save: { _ in saves += 1; throw CocoaError(.fileWriteOutOfSpace) })
+        try await lookups.run(find: { SpeakerTimes() }, save: { _ in saves += 1 })
+        XCTAssertEqual(saves, 2)
+    }
+
+    /// Nothing in a saved transcript says how its pages were read. Version 2 dates from before speaker names, so
+    /// every name was given on it or on a transcript Keeper already queued again for its changed length.
+    func testAChangeInHowPagesAreReadNeedsADecisionAboutNames() {
+        XCTAssertEqual(FlashPage.interpretationRevision, 2, """
+            Speaker names compare times by this number. Before raising it, decide how to treat a name given, or \
+            looked up, on a transcript from the old reading: it would be saved with the new number although its \
+            times may not fit the audio. See "Speaker names" in ios/PendantKeeper/README.md.
+            """)
+    }
+
     /// The SwiftUI side can't run here: both screens and every replacement of a transcript.
     func testScreensShareTheLookupAndReplacementsWaitForOlderLabels() throws {
         let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -261,12 +507,13 @@ final class SpeakerLabelTests: XCTestCase {
         for screen in ["RecordingsTab", "RecentConversations"] {
             XCTAssertTrue(try source("PendantKeeper/App/\(screen).swift").contains("SpeakerButton(passage: SpeakerPassage(recordingID:"))
         }
-        let wait = "await KeeperSpeakers.shared.placeOlderLabels()\n"
+        let wait = "try await KeeperSpeakers.shared.placeOlderLabels()\n"
         XCTAssertTrue(try source("PendantKeeper/App/RecordingsTab.swift").contains(wait + "            try await index.prepareDownload(recording)"))
         let auto = try source("PendantKeeper/App/KeeperAutoTranscription.swift")
         let refresh = try XCTUnwrap(auto.range(of: "private func refresh() async throws -> RecordingIndex.Snapshot {"))
         XCTAssertLessThan(try XCTUnwrap(auto.range(of: wait)).lowerBound, try XCTUnwrap(auto.range(of: "scans.read(generation")).lowerBound)
         XCTAssertGreaterThan(try XCTUnwrap(auto.range(of: wait)).lowerBound, refresh.lowerBound)
+        XCTAssertTrue(try source("PendantKeeper/App/SpeakerLabels.swift").contains("func lock() { book = nil; lookups.stop() }"))
         // Where `findTimes` looks for the saved transcripts.
         XCTAssertTrue(try source("PendantTranscripts/Sources/PendantTranscripts/TranscriptStore.swift")
             .contains("records = directory.appending(path: \"recordings\", directoryHint: .isDirectory)"))
@@ -324,4 +571,8 @@ final class SpeakerLabelTests: XCTestCase {
         XCTAssertThrowsError(try SpeakerFile(file: file).findTimes(in: file.deletingLastPathComponent()))
         XCTAssertEqual(try Data(contentsOf: file), Data([0xff]))
     }
+}
+
+private extension Array {
+    func randomElement(at random: (Int) -> Int) -> Element? { isEmpty ? nil : self[random(count)] }
 }

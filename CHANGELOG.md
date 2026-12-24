@@ -4,7 +4,7 @@ What changed in Pendant Keeper, newest first, by the day it reached `main`. Numb
 
 ## Unreleased
 
-- A name you give a speaker stays with that moment when the recording is transcribed again, even if the words change. If a new passage is mostly someone else, or no one you named, it shows no name. ([#110](https://github.com/tinatsntx/pendant/pull/110))
+- A name you give a speaker stays with that moment when the recording is transcribed again, even if the words change. If a new passage is mostly someone else, or no one you named, it shows no name. Names that already disappeared before this update do not come back. ([#110](https://github.com/tinatsntx/pendant/pull/110))
 
 ## 2026-12-23
 

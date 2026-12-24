@@ -62,39 +62,51 @@ struct SpeakerBook: Codable, Equatable {
     private var placed = false
     var me: Person? { people.first(where: \.isMe) }
 
+    /// Who it names is in `labels`. A key that isn't there is a name the owner removed or a person they had
+    /// Keeper forget, so an older label can't bring a name back.
     private struct Span: Codable, Equatable {
-        /// The passage's key in `labels`.
         let key: String
-        /// Nil where the owner removed a name, so an older label can't bring it back.
-        var person: UUID?
-        let time: SpeakerTime
+        /// Nil if the saved time was damaged. The entry still counts for its exact passage.
+        var time: SpeakerTime?
     }
 
     init() {}
 
     /// Builds from before labels had a time read `people` and `labels`, and drop the rest when they write. A time
-    /// that can't be read costs only itself, and its label is looked up again.
+    /// that can't be read costs only itself, and is looked up again.
     init(from decoder: any Decoder) throws {
-        struct Readable: Decodable {
-            let span: Span?
-            init(from decoder: any Decoder) { span = (try? Span(from: decoder)).flatMap { $0.time.isUsable ? $0 : nil } }
+        struct Saved: Decodable {
+            enum CodingKeys: CodingKey { case key, time }
+            var span: Span?
+            var damaged = false
+            init(from decoder: any Decoder) {
+                guard let values = try? decoder.container(keyedBy: CodingKeys.self),
+                      let key = try? values.decode(String.self, forKey: .key) else { damaged = true; return }
+                let time = (try? values.decode(SpeakerTime.self, forKey: .time)).flatMap { $0.isUsable ? $0 : nil }
+                span = Span(key: key, time: time)
+                damaged = time == nil && values.contains(.time)
+            }
         }
         let values = try decoder.container(keyedBy: CodingKeys.self)
         people = try values.decode([Person].self, forKey: .people)
         labels = try values.decode([String: UUID].self, forKey: .labels)
-        let saved = try? values.decode([Readable].self, forKey: .spans)
+        let saved = try? values.decode([Saved].self, forKey: .spans)
         spans = saved?.compactMap(\.span) ?? []
-        placed = saved?.count == spans.count && (try? values.decode(Bool.self, forKey: .placed)) == true
+        placed = saved?.contains(where: \.damaged) == false && (try? values.decode(Bool.self, forKey: .placed)) == true
     }
 
     func person(at passage: SpeakerPassage) -> Person? {
-        let newer = spans[(spans.lastIndex { $0.key == passage.id }.map { $0 + 1 } ?? 0)...]
         var id = labels[passage.id]
         if let time = passage.time {
-            // These exact words can come back after someone else was named on other words for the same time.
             let half = (time.end - time.start) / 2
-            if id == nil || Self.shares(of: time, in: newer).values.reduce(0, +) > half {
-                id = Self.shares(of: time, in: spans[...]).first { $0.key != nil && $0.value > half }?.key
+            let own = spans.lastIndex { $0.key == passage.id }
+            // A label or removal for exactly these words holds until newer ones give half the time to anyone else.
+            // Then it no longer has more than half, and these words are like any others.
+            let known = own != nil || id != nil
+            let newer = spans[(own.map { $0 + 1 } ?? 0)...]
+            let others = known ? shares(of: time, in: newer).filter { $0.key != id }.values.reduce(0, +) : half
+            if others >= half {
+                id = shares(of: time, in: spans[...]).first { $0.key != nil && $0.value > half }?.key
             }
         }
         return people.first { $0.id == id }
@@ -102,15 +114,17 @@ struct SpeakerBook: Codable, Equatable {
 
     /// Seconds of `time` that belong to each person. Nil stands for a removed name, and for a time from another
     /// way of reading the pages.
-    private static func shares(of time: SpeakerTime, in spans: ArraySlice<Span>) -> [UUID?: Double] {
+    private func shares(of time: SpeakerTime, in spans: ArraySlice<Span>) -> [UUID?: Double] {
         var free = [time.start..<time.end]
         var shares: [UUID?: Double] = [:]
-        for span in spans.reversed() where span.time.overlaps(time) {
+        for span in spans.reversed() {
+            guard !free.isEmpty else { break }
+            guard let other = span.time, other.overlaps(time) else { continue }
             var left: [Range<Double>] = []
             for part in free {
-                let taken = part.clamped(to: span.time.start..<span.time.end)
+                let taken = part.clamped(to: other.start..<other.end)
                 guard !taken.isEmpty else { left.append(part); continue }
-                shares[span.time.reading == time.reading ? span.person : nil, default: 0] += taken.upperBound - taken.lowerBound
+                shares[other.reading == time.reading ? labels[span.key] : nil, default: 0] += taken.upperBound - taken.lowerBound
                 left += [part.lowerBound..<taken.lowerBound, taken.upperBound..<part.upperBound].filter { !$0.isEmpty }
             }
             free = left
@@ -148,31 +162,36 @@ struct SpeakerBook: Codable, Equatable {
         if let id, !people.contains(where: { $0.id == id }) { throw Problem.missingPerson }
         labels[passage.id] = id
         spans.removeAll { $0.key == passage.id }
-        if let time = passage.time { spans.append(Span(key: passage.id, person: id, time: time)) }
+        if let time = passage.time { spans.append(Span(key: passage.id, time: time)) }
     }
 
     mutating func forget(_ id: UUID) {
         people.removeAll { $0.id == id }
+        let forgotten = Set(labels.filter { $0.value == id }.keys)
         labels = labels.filter { $0.value != id }
-        // A forgotten name that had replaced someone else's leaves its time without a name, not with the old one.
+        // Where a forgotten name had replaced someone else's, its time stays without a name instead of going back
+        // to the old one. While older labels wait for their time, any of them might be that one.
+        let waiting = !unplaced.isEmpty
         spans = spans.indices.compactMap { index in
-            var span = spans[index]
-            guard span.person == id else { return span }
-            span.person = nil
-            let replaced = spans[..<index].contains { $0.person != nil && $0.person != id && $0.time.overlaps(span.time) }
-            return replaced ? span : nil
+            let span = spans[index]
+            guard forgotten.contains(span.key), !waiting, let time = span.time else { return span }
+            return spans[..<index].contains { labels[$0.key] != nil && $0.time?.overlaps(time) == true } ? span : nil
         }
     }
 
-    /// Labels from before labels had a time, until they were looked up once.
-    var unplaced: Set<String> { placed ? [] : Set(labels.keys).subtracting(spans.map(\.key)) }
+    /// Labels and removals without a time, until they were looked up once: those from before labels had one, and
+    /// those whose saved time was damaged.
+    var unplaced: Set<String> {
+        placed ? [] : Set(labels.keys).union(spans.map(\.key)).subtracting(spans.compactMap { $0.time == nil ? nil : $0.key })
+    }
 
-    /// Give those labels the times found for them. They are older than every label that has one. A label whose
-    /// transcript is gone stays as it is.
+    /// Give them the times found for them. Labels from before labels had a time are older than every label that
+    /// has one. A label whose transcript is gone stays as it is.
     mutating func place(_ found: SpeakerTimes) {
-        let waiting = unplaced
+        let waiting = unplaced.subtracting(spans.map(\.key))
+        for index in spans.indices where spans[index].time == nil { spans[index].time = found.times[spans[index].key] }
         spans.insert(contentsOf: found.times.filter { waiting.contains($0.key) }.sorted { $0.value.start < $1.value.start }
-            .map { Span(key: $0.key, person: labels[$0.key], time: $0.value) }, at: 0)
+            .map { Span(key: $0.key, time: $0.value) }, at: 0)
         if found.complete { placed = true }
     }
 }
@@ -194,7 +213,8 @@ struct SpeakerFile {
     }
 
     /// Times for the labels that have none, from the saved transcripts in `folder`. Nil when there is nothing to
-    /// save. It keeps no words and writes nothing.
+    /// save. It keeps no words and writes nothing. Cancelling its task ends it at the next transcript with what it
+    /// has found so far.
     func findTimes(in folder: URL) throws -> SpeakerTimes? {
         struct Saved: Decodable {
             struct Segment: Decodable { let startOffset: Double; let endOffset: Double; let text: String }
@@ -206,6 +226,7 @@ struct SpeakerFile {
         var found = SpeakerTimes()
         for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
         where file.pathExtension == "json" {
+            if Task.isCancelled { found.complete = false; break }
             guard let data = try? Data(contentsOf: file) else { found.complete = false; continue }
             // A damaged transcript shows no passages, so there is nothing in it to wait for.
             guard let saved = try? JSONDecoder().decode(Saved.self, from: data) else { continue }
@@ -236,6 +257,31 @@ struct SpeakerFile {
     }
 }
 
+/// Runs the one-time lookup for callers about to replace a transcript. It remembers nothing: a caller after a
+/// failed or stopped lookup looks again.
+@MainActor
+final class SpeakerLookups {
+    private var running: [UUID: Task<SpeakerTimes?, Never>] = [:]
+
+    /// Throws only if the caller was cancelled, which must then leave the transcript alone. A lookup that fails
+    /// is no reason not to transcribe.
+    func run(find: @escaping @Sendable () throws -> SpeakerTimes?, save: (SpeakerTimes) throws -> Void) async throws {
+        try Task.checkCancellation()
+        let id = UUID()
+        let lookup = Task.detached(priority: .utility) { try? find() }
+        running[id] = lookup
+        let found = await withTaskCancellationHandler { await lookup.value } onCancel: { lookup.cancel() }
+        // `stop` took it out: the iPhone locked, and nothing may be written after that.
+        if running.removeValue(forKey: id) != nil, let found { try? save(found) }
+        try Task.checkCancellation()
+    }
+
+    func stop() {
+        for lookup in running.values { lookup.cancel() }
+        running = [:]
+    }
+}
+
 #if canImport(UIKit)
 import Observation
 import SwiftUI
@@ -246,8 +292,7 @@ import UIKit
 final class KeeperSpeakers {
     static let shared = KeeperSpeakers()
     private(set) var book: SpeakerBook?
-    /// Runs once per unlock, and finds nothing to do once every older label was looked up.
-    @ObservationIgnored private var placing: Task<Void, Never>?
+    @ObservationIgnored private let lookups = SpeakerLookups()
 
     private func library() throws -> SpeakerFile {
         guard KeeperMedia.isUnlocked else { throw CocoaError(.fileReadNoPermission) }
@@ -256,7 +301,7 @@ final class KeeperSpeakers {
             .appendingPathComponent("speakers.json"))
     }
 
-    func lock() { book = nil; placing = nil }
+    func lock() { book = nil; lookups.stop() }
 
     func load() {
         if book == nil { book = try? library().read() }
@@ -272,17 +317,12 @@ final class KeeperSpeakers {
 
     /// Wait for labels from before labels had a time to get theirs. Call before a transcript is replaced: the
     /// time is only known while the transcript they were given on is still saved. While the iPhone is locked the
-    /// names can't be read, so this returns at once and the replacement goes ahead.
-    func placeOlderLabels() async {
+    /// names can't be read, so this returns at once and the replacement goes ahead. Throws if the caller was
+    /// cancelled.
+    func placeOlderLabels() async throws {
         guard let file = try? library(),
               let folder = KeeperTranscripts.directory?.appending(path: "recordings", directoryHint: .isDirectory) else { return }
-        if placing == nil {
-            placing = Task {
-                let found = await Task.detached(priority: .utility) { try? file.findTimes(in: folder) }.value
-                if let found { try? update { $0.place(found) } }
-            }
-        }
-        await placing?.value
+        try await lookups.run(find: { try file.findTimes(in: folder) }, save: { found in try update { $0.place(found) } })
     }
 }
 
@@ -332,9 +372,10 @@ struct SpeakerPicker: View {
         NavigationStack {
             List {
                 if let book = library.book {
+                    let current = book.person(at: passage)
                     Section {
                         Text(verbatim: passage.text)
-                        if book.person(at: passage) != nil {
+                        if current != nil {
                             Button("Remove label from this passage", role: .destructive) {
                                 change { try $0.label(passage, as: nil) }
                             }
@@ -350,7 +391,7 @@ struct SpeakerPicker: View {
                                         HStack {
                                             Text(verbatim: person.title)
                                             Spacer()
-                                            if person.id == book.person(at: passage)?.id {
+                                            if person.id == current?.id {
                                                 Image(systemName: "checkmark")
                                             }
                                         }.contentShape(Rectangle())
@@ -388,7 +429,7 @@ struct SpeakerPicker: View {
                     } header: {
                         Text(editing == nil ? "New person" : "Edit saved person")
                     } footer: {
-                        Text("Names stay on this iPhone. A label applies only to this passage. If the recording is transcribed again, the name stays with the same moment. Changing a saved name updates all its labels.")
+                        Text("Names stay on this iPhone. A label applies only to this passage. If the recording is transcribed again, a name you choose now stays with the same moment. Changing a saved name updates all its labels.")
                     }
                 } else {
                     ContentUnavailableView("Names unavailable", systemImage: "lock",

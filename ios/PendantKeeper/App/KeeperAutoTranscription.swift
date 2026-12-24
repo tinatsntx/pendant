@@ -476,7 +476,7 @@ final class KeeperAutoTranscription {
 
     private func refresh() async throws -> RecordingIndex.Snapshot {
         // Every automatic replacement of a transcript follows a refresh.
-        await KeeperSpeakers.shared.placeOlderLabels()
+        try await KeeperSpeakers.shared.placeOlderLabels()
         // A commit, move, lock or unlock separates readers, even within one sync.
         let generation = KeeperArchive.privacyGeneration
         return try await scans.read(generation: generation) { try await self.scanArchive() }
