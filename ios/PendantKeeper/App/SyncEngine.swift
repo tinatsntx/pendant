@@ -419,6 +419,8 @@ final class SyncEngine {
     /// A scheduling hint only. A locked sync can ask iOS for a later speech pass
     /// without opening protected files or waiting for Today to be visible.
     var onNewAudioArchived: (@MainActor () -> Void)?
+    /// Called right before the Pendant's clock is set, for a running pause: audio carries the new time from then on.
+    var willSetPendantClock: (@MainActor () -> Void)?
     let automation: AutoSyncScheduler?
     private var attempt: SyncOrigin?
     private var checkedSnapshot: TrialStorageSnapshot?
@@ -3516,6 +3518,7 @@ final class SyncEngine {
                 self.disconnect(then: retry, onTimeout: retry)
             }
         }
+        willSetPendantClock?()
         do {
             try radio.writeClock(milliseconds: value) { clockRequest = $0 }
         } catch {

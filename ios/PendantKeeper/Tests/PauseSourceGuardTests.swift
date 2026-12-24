@@ -35,7 +35,7 @@ final class PauseSourceGuardTests: XCTestCase {
             XCTAssertTrue(body.contains("privacyReadable, pauseTaps.accept(at: now)"), name)
             XCTAssertLessThan(try offset(call, in: body), try offset("changePause(change)", in: body), name)
         }
-        XCTAssertTrue(state.contains("changeMark(change.subject, value: change.starts, hold: nil, pause: change) { library in try change.write(to: library) }"))
+        XCTAssertTrue(state.contains("changeMark(.pause, value: change.starts, hold: nil, pause: change) { library in try change.write(to: library) }"))
         XCTAssertTrue(state.contains("changeMark(.finishedPause(pause), value: false, hold: nil) { library in try library.removePause(pause) }"))
         let change = try section(state, from: "private func changeMark(", to: "\n    }\n")
         let write = try offset("let failure = await Self.write(edit, to: library)", in: change)
@@ -65,15 +65,47 @@ final class PauseSourceGuardTests: XCTestCase {
         XCTAssertTrue(controls.contains("Text(PauseWording.before)"))
         let running = try section(controls, from: "private func running(", to: "\n    }")
         XCTAssertTrue(running.contains("Text(PauseWording.keepsRecording)"))
-        XCTAssertTrue(running.contains("PauseWording.length(pause.duration(at: now))"))
+        XCTAssertTrue(running.contains("PauseWording.length(pause.duration(at: .now()))"))
         XCTAssertTrue(running.contains("if let problem = state.pauseProblem {"))
-        XCTAssertTrue(controls.contains("if state.pauseClockMoved {"))
+        // The buttons stack when they don't fit, and there is none while Resume is being saved.
+        XCTAssertLessThan(try offset("ViewThatFits(in: .horizontal)", in: running), try offset("TimelineView", in: running))
+        let buttons = try section(controls, from: "private var buttons", to: "\n    }")
+        XCTAssertLessThan(try offset("if state.pauseEnding {", in: buttons), try offset("Button(\"Resume\"", in: buttons))
+        XCTAssertEqual(occurrences(of: "Text(PauseWording.keepsRecording)", in: views), 1)
+        // A changed clock is explained while the pause runs and in the list.
+        XCTAssertEqual(occurrences(of: "Label(PauseWording.clockChanged", in: views), 2)
+        XCTAssertEqual(occurrences(of: "if pause.clockChanged {", in: views), 2)
+        // The screen under the bar fills the space, so the bar is at the top. Large text scrolls in a fixed height.
+        XCTAssertTrue(views.contains("frame(maxWidth: .infinity, maxHeight: .infinity).safeAreaInset(edge: .top"))
+        XCTAssertTrue(views.contains("if textSize.isAccessibilitySize {\n            ScrollView { content }.frame(height: 200)"))
         for text in ["PauseWording.partly", "PauseWording.margin", "PauseWording.flatBattery"] {
             XCTAssertTrue(views.contains("Text(\(text))"), text)
         }
         for claim in ["stops recording", "recording stopped", "recording is paused", "Recording paused", "Pause recording"] {
             XCTAssertFalse(views.localizedCaseInsensitiveContains(claim), claim)
         }
+    }
+
+    /// The iPhone's clock is read at launch, on each return to the foreground, when it is changed, and before Keeper sets the
+    /// Pendant's clock. The reading never waits for a file.
+    func testTheClockIsReadWheneverItCanMatter() throws {
+        let app = try source("PendantKeeperApp.swift")
+        let launch = try section(app, from: "didFinishLaunchingWithOptions options", to: "\n    }\n")
+        XCTAssertLessThan(try offset("        readPauseClock()\n", in: launch), try offset("engine.launch()", in: launch))
+        XCTAssertTrue(launch.contains("[UIApplication.willEnterForegroundNotification, .NSSystemClockDidChange]"))
+        XCTAssertTrue(launch.contains("engine.willSetPendantClock = { KeeperPrivacy.shared?.readClock() }"))
+        XCTAssertTrue(app.contains("@objc nonisolated private func readPauseClock() { KeeperPrivacy.shared?.readClock() }"))
+        let read = try section(try source("AIServices.swift"), from: "func readClock() {", to: "\n    }\n")
+        XCTAssertLessThan(try offset("pendingMarks.note(.now())", in: read), try offset("Task.detached", in: read))
+        XCTAssertLessThan(try offset("Task.detached", in: read), try offset("savePauseClock(", in: read))
+    }
+
+    /// Every screen that names a pause asks the marks the checks use.
+    func testScreensAndChecksShareOnePause() throws {
+        let state = try source("KeeperHandoff.swift")
+        XCTAssertTrue(state.contains("services.pendingMarks.effective(marks).pauses(covering: span)"))
+        XCTAssertTrue(state.contains("switches.runningPause(marks: marks, pending: services.pendingMarks)"))
+        XCTAssertTrue(state.contains("let covers = value || pause?.stretch.clockChanged == true"))
     }
 
     /// A finished pause is removed only from the question that says what it uncovers.

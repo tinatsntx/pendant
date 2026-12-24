@@ -43,9 +43,9 @@ Keeper can't pause it either. Its [Pause](guide.md#pause) button, like marking a
 
 The Pendant stamps each page with its own clock. Limitful sets that clock every time it connects, because it can be wrong after the battery runs flat.
 
-**The current Keeper build does not set the clock yet.** After a flat battery, new recordings can carry a wrong date and appear on the wrong day. A Private mark on the right day would then miss them, so mark such recordings Private one by one.
+Keeper sets it too, to the iPhone's time, before it downloads. If that fails, the sync goes on without it. Recordings with an impossible date show as **Date unknown** and count as Private.
 
-A change in progress will have Keeper set the clock when it connects. Recordings with an impossible date will show as **Date unknown** and count as Private. Dates stamped before the clock was set may still be wrong. The [changelog](../CHANGELOG.md) will say when it ships.
+After a flat battery, what the Pendant records before the next sync can still carry a wrong date that looks possible, and appear on the wrong day. A Private mark on the right day, or a pause, would then miss it, so mark such recordings Private one by one.
 
 ## Moving to a new iPhone
 

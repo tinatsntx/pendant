@@ -31,20 +31,29 @@ public struct PauseReading: Sendable, Equatable {
 
 /// One pause: from the tap on Pause to the tap on Resume, as absolute times by the iPhone's clock, in whole seconds
 /// rounded outward. No time zone is stored or read. A pause with no `end` is still running.
+///
+/// If the iPhone's clock is changed during a pause, Keeper may set the Pendant to the new time, so audio of the same
+/// pause carries times by either clock. The pause keeps the earliest and the latest start any clock reading gave
+/// (`seen`), and ends as late as the latest one says. Both only ever move apart.
 public struct PrivateStretch: Codable, Hashable, Sendable {
-    /// Kept Private on each side of a pause, because the taps are timed by the iPhone and the audio by the Pendant.
-    /// Keeper sets the Pendant's clock when it connects to sync, within about two seconds, and a page holds about a
-    /// second and a half of sound. Between syncs the Pendant's clock runs on its own. Its drift hasn't been measured;
-    /// two minutes allows for a poor crystal (100 parts per million, about 9 seconds a day) over 13 days without a sync.
-    /// It can't allow for a clock that restarted after a flat battery, which may be wrong by any amount until a sync.
+    /// Kept Private on each side of a pause, because the taps are timed by the iPhone and the audio by the Pendant. An
+    /// estimate. Keeper sets the Pendant's clock when it connects to sync, within about two seconds, and a page holds about
+    /// a second and a half of sound. A change of the iPhone's clock up to `clockTolerance` isn't followed. The rest allows
+    /// for a poor crystal in the Pendant (100 parts per million, about 9 seconds a day) over 9 days without a sync. Its
+    /// drift hasn't been measured. It can't allow for a clock that restarted after a flat battery, which may be wrong by
+    /// any amount until a sync.
     public static let margin: TimeInterval = 120
-    /// Disagreements between the date and the running time up to this are rounding and ordinary time corrections.
-    static let clockTolerance: TimeInterval = 5
+    /// The date and the running time may disagree by this much before the clock counts as changed: automatic time
+    /// corrections, and the two drifting apart in a pause of weeks.
+    static let clockTolerance: TimeInterval = 30
 
     public private(set) var start: Date
+    /// The latest start, once the clock was changed during the pause. Nil while every reading agreed with `start`.
+    private(set) var laterStart: Date?
     /// Nil while the pause is running.
     public private(set) var end: Date?
-    /// Seconds since the iPhone started, at the tap on Pause. Kept only while the pause is running.
+    /// Seconds since the iPhone started, at the tap on Pause. After a restart, what they would have been, which may be below
+    /// zero. Kept only while the pause is running.
     private(set) var uptime: TimeInterval?
 
     /// A pause that starts now.
@@ -55,15 +64,19 @@ public struct PrivateStretch: Codable, Hashable, Sendable {
     }
 
     /// A finished pause.
-    public init(start: Date, end: Date) {
+    public init(start: Date, end: Date, laterStart: Date? = nil) {
         self.start = Self.down(start)
-        self.end = max(Self.up(end), Self.down(start).addingTimeInterval(1))
+        self.laterStart = laterStart
+        self.end = max(Self.up(end), Self.down(start).addingTimeInterval(1), laterStart ?? .distantPast)
     }
 
     private static func down(_ date: Date) -> Date { Date(timeIntervalSinceReferenceDate: date.timeIntervalSinceReferenceDate.rounded(.down)) }
     private static func up(_ date: Date) -> Date { Date(timeIntervalSinceReferenceDate: date.timeIntervalSinceReferenceDate.rounded(.up)) }
 
     public var isRunning: Bool { end == nil }
+
+    /// Whether the clock was changed during the pause, so it covers more than the two taps.
+    public var clockChanged: Bool { laterStart != nil }
 
     /// Everything the pause keeps Private, `margin` included. A running pause has no end, so audio synced later counts.
     public var covered: DateInterval {
@@ -78,52 +91,56 @@ public struct PrivateStretch: Codable, Hashable, Sendable {
         return other.end.map { $0 <= end } ?? false
     }
 
-    /// How long a running pause has certainly lasted, whatever happened to the date meanwhile. After a restart this is
-    /// only the time since it, so it is never too long.
-    private func elapsed(at reading: PauseReading) -> TimeInterval {
-        guard let uptime else { return 0 }
-        return max(0, reading.uptime >= uptime ? reading.uptime - uptime : reading.uptime)
-    }
-
-    /// How long the pause has lasted, for the screen.
-    public func duration(at reading: PauseReading) -> TimeInterval {
-        if let end { return end.timeIntervalSince(start) }
-        return max(elapsed(at: reading), reading.date.timeIntervalSince(start))
-    }
-
-    /// A running pause as the clock shows it now. If the iPhone's clock was moved back, the pause began earlier by the
-    /// new clock than the time stored, so it starts there: audio timed by either clock stays Private.
-    public func widened(at reading: PauseReading) -> PrivateStretch {
-        guard isRunning else { return self }
-        let began = reading.date.addingTimeInterval(-elapsed(at: reading))
-        guard began < start.addingTimeInterval(-Self.clockTolerance) else { return self }
-        var result = self
-        result.start = Self.down(began)
+    /// Both starts of this pause and of another reading of it.
+    func joined(with other: PrivateStretch) -> PrivateStretch {
+        var result = start <= other.start ? self : other
+        result.laterStart = [laterStart, other.laterStart].compactMap { $0 }.max()
         return result
     }
 
-    /// The pause ended now. If the iPhone's clock was moved back meanwhile, even to before the start, it covers the pause
-    /// by the old clock and by the new one, and all between: never less than was paused, and never an end before its start.
-    public func ended(at reading: PauseReading) -> PrivateStretch {
-        guard isRunning else { return self }
-        let byOldClock = start.addingTimeInterval(elapsed(at: reading))
-        let end = byOldClock > reading.date.addingTimeInterval(Self.clockTolerance) ? byOldClock : reading.date
-        // Moved back by less than the tolerance, the end can still fall before the start; `init(start:end:)` puts it after.
-        return PrivateStretch(start: widened(at: reading).start, end: end)
+    /// A running pause after one more look at the iPhone's clocks: unchanged unless the clock was changed or the iPhone
+    /// restarted. A restart shows only as a running time below the one kept, since iOS gives apps no boot identifier. The
+    /// date then says how long the pause has lasted, or, if that was moved back too, the running time says at least how long.
+    func seen(at reading: PauseReading) -> PrivateStretch {
+        guard isRunning, let uptime else { return self }
+        let latest = laterStart ?? start
+        let restarted = reading.uptime < uptime
+        let lasted = restarted ? max(reading.uptime, reading.date.timeIntervalSince(latest)) : reading.uptime - uptime
+        let began = reading.date.addingTimeInterval(-lasted)
+        var result = self
+        if began < start.addingTimeInterval(-Self.clockTolerance) {
+            result.start = Self.down(began)
+            result.laterStart = latest
+        } else if began > latest.addingTimeInterval(Self.clockTolerance) {
+            result.laterStart = Self.up(began)
+        }
+        if restarted { result.uptime = (reading.uptime - lasted).rounded(.down) }
+        return result
     }
 
-    /// Whether ending the pause now covers more than the two taps, because the clock was moved back.
-    public func clockMovedBack(at reading: PauseReading) -> Bool {
-        guard isRunning else { return false }
-        return widened(at: reading) != self
+    /// The pause ended now, by the clock that says it ended last: never less than was paused, never an end before its start.
+    public func ended(at reading: PauseReading) -> PrivateStretch {
+        let pause = seen(at: reading)
+        guard pause.isRunning, let uptime = pause.uptime else { return self }
+        let latest = (pause.laterStart ?? pause.start).addingTimeInterval(reading.uptime - uptime)
+        let end = latest > reading.date.addingTimeInterval(Self.clockTolerance) ? latest : reading.date
+        // Moved back by less than the tolerance, the end can still fall before the start; `init(start:end:)` puts it after.
+        return PrivateStretch(start: pause.start, end: end, laterStart: pause.laterStart)
+    }
+
+    /// How long the pause has lasted, for the screen: what ending it now would save.
+    public func duration(at reading: PauseReading) -> TimeInterval {
+        let pause = ended(at: reading)
+        return pause.end.map { $0.timeIntervalSince(pause.start) } ?? 0
     }
 
     /// Whether the file may hold it: real times, in order, with the running time only on a running pause.
     var isValid: Bool {
         let real = Date.distantPast...Date.distantFuture
-        guard real.contains(start) else { return false }
-        guard let end else { return uptime.map { $0.isFinite && $0 >= 0 } ?? false }
-        return real.contains(end) && start < end && uptime == nil
+        guard real.contains(start), laterStart.map({ real.contains($0) && start < $0 }) ?? true else { return false }
+        // 30 years of running time, in either direction.
+        guard let end else { return uptime.map { abs($0) <= 1e9 } ?? false }
+        return real.contains(end) && start < end && (laterStart ?? start) <= end && uptime == nil
     }
 }
 
@@ -141,16 +158,13 @@ public struct PauseTaps: Sendable {
     }
 }
 
-/// One tap on Pause or Resume: what to write, once its holds are in place (`PrivateSwitches.pause`, `resume`).
+/// One tap on Pause or Resume: what to write (`PrivateSwitches.pause`, `resume`).
 public struct PauseChange: Sendable {
     public let number: Int
-    public let subject: PrivateSwitches.Subject
     /// True for Pause, false for Resume.
     public let starts: Bool
-    /// What the change writes: the running pause, or the finished one.
+    /// What the change writes: the running pause, or the finished one, whole.
     public let stretch: PrivateStretch
-    /// Set when the iPhone's clock was moved back during the pause, so more than the two taps stays Private.
-    public let clockMovedBack: Bool
 
     public func write(to library: AssistantLibrary) throws {
         if starts { try library.startPause(stretch) } else { try library.endPause(as: stretch) }
@@ -158,17 +172,18 @@ public struct PauseChange: Sendable {
 }
 
 extension PrivateSwitches {
-    /// The pause to show as running: the owner's last tap while its write is under way, then the file's, then one whose
-    /// write failed and which is only held until Keeper closes (`problem(.pause)` says so).
+    /// The pause to show as running: saved or only held, until its end is saved. While this has one, no other can start.
     public func runningPause(marks: PrivateMarkSet, pending: PendingPrivateMarks) -> PrivateStretch? {
-        if let asked = askedPause { return asked.on ? asked.stretch : nil }
-        return marks.runningPause ?? pending.snapshot.runningPause
+        pending.effective(marks).runningPause
     }
+
+    /// Whether Resume was tapped and isn't saved yet. The pause still shows, and counts, as running.
+    public var isEndingPause: Bool { asked(.pause) == false }
 
     /// What went wrong with the last Pause or Resume, and that the pause isn't saved when the file has none.
     public func pauseProblem(marks: PrivateMarkSet, pending: PendingPrivateMarks) -> String? {
-        guard let running = runningPause(marks: marks, pending: pending), let message = problem(.pause(running)) else { return nil }
-        let unsaved = askedPause == nil && marks.runningPause == nil && !message.contains(PauseWording.untilClosed)
+        guard runningPause(marks: marks, pending: pending) != nil, let message = problem(.pause) else { return nil }
+        let unsaved = asked(.pause) == nil && marks.runningPause == nil && !message.contains(PauseWording.untilClosed)
         return unsaved ? message + " " + PauseWording.untilClosed : message
     }
 
@@ -177,52 +192,45 @@ extension PrivateSwitches {
         marks.stretches.filter { !$0.isRunning && isOn(.finishedPause($0), marks: marks) }.sorted { $0.start > $1.start }
     }
 
-    /// The owner tapped Pause. It is held from here on, before anything is written. Nil when a pause is already running.
+    /// The owner tapped Pause. It is held from here on, before anything is written. Nil while a pause is running or ending.
     public mutating func pause(at reading: PauseReading, marks: PrivateMarkSet, pending: PendingPrivateMarks) -> PauseChange? {
         guard runningPause(marks: marks, pending: pending) == nil else { return nil }
-        return start(PrivateStretch(startingAt: reading), pending: pending)
+        let pause = PrivateStretch(startingAt: reading)
+        pending.hold(PrivateMarkSet(stretches: [pause]), key: Subject.pause.key, from: reading)
+        return PauseChange(number: request(true, .pause), starts: true, stretch: pause)
     }
 
-    /// Writes a pause again whose first write failed. It keeps its start.
+    /// Writes a pause again whose first write failed, from its first tap.
     public mutating func pauseAgain(marks: PrivateMarkSet, pending: PendingPrivateMarks) -> PauseChange? {
-        guard askedPause == nil, marks.runningPause == nil, let held = pending.snapshot.runningPause else { return nil }
-        return start(held, pending: pending)
+        guard asked(.pause) == nil, marks.runningPause == nil, let held = runningPause(marks: marks, pending: pending) else { return nil }
+        return PauseChange(number: request(true, .pause), starts: true, stretch: held)
     }
 
-    private mutating func start(_ stretch: PrivateStretch, pending: PendingPrivateMarks) -> PauseChange {
-        let subject = Subject.pause(stretch)
-        pending.hold(PrivateMarkSet(stretches: [stretch]), key: subject.key)
-        return PauseChange(number: request(true, subject), subject: subject, starts: true, stretch: stretch, clockMovedBack: false)
-    }
-
-    /// The owner tapped Resume. The running pause is not let go until the finished one is saved (`finish`), so a failed
-    /// write leaves it on. The finished one is held too, so a new pause tapped before that never leaves a gap.
+    /// The owner tapped Resume. The pause keeps running, by its own hold or the file, until its end is saved (`finish`), so
+    /// a failed write changes nothing. Nil when nothing is running or the pause is ending already.
     public mutating func resume(at reading: PauseReading, marks: PrivateMarkSet, pending: PendingPrivateMarks) -> PauseChange? {
-        guard let running = runningPause(marks: marks, pending: pending) else { return nil }
-        let ended = running.ended(at: reading)
-        pending.hold(PrivateMarkSet(stretches: [ended]), key: Subject.finishedPause(ended).key)
-        let subject = Subject.pause(running)
-        return PauseChange(number: request(false, subject), subject: subject, starts: false, stretch: ended,
-                           clockMovedBack: running.clockMovedBack(at: reading))
+        pending.note(reading)
+        guard !isEndingPause, let running = runningPause(marks: marks, pending: pending) else { return nil }
+        return PauseChange(number: request(false, .pause), starts: false, stretch: running.ended(at: reading))
     }
 
     /// A pause's write ended. Call after `written`, before the file is read again.
     public func finish(_ change: PauseChange, failure: String?, pending: PendingPrivateMarks) {
-        guard !change.starts, failure == nil, isLatest(change.number, change.subject) else { return }
-        pending.release(key: change.subject.key)
+        if !change.starts, failure == nil { pending.release(key: Subject.pause.key) }
     }
 }
 
 /// What the pause screens say, kept here so tests can hold it to the truth: the Pendant never stops recording.
 public enum PauseWording {
     public static let keepsRecording = "The Pendant keeps recording. Keeper still copies and keeps the audio."
-    public static let before = "Marks time as Private until you resume. The Pendant keeps recording."
+    public static let before = "Marks time as Private until you resume. The Pendant keeps recording, and Keeper still copies and keeps the audio."
     public static let partly = "A recording only partly inside a pause is Private as a whole."
     public static let margin = "Keeper adds 2 minutes on each side of a pause, because the Pendant's clock and the iPhone's can differ."
     public static let flatBattery = "If the Pendant's battery ran flat, its clock can be wrong until the next sync, and a pause can miss what it recorded. Mark those recordings Private yourself."
     public static let turnOff = "To stop the recording itself, turn the Pendant off with its button."
     public static let removeWarning = "Keeper can use the words from this time again in Ask, recaps, to-dos and conversation cards, unless another Private mark covers them."
-    public static let clockMoved = "Your iPhone's clock was moved back during this pause. Keeper keeps the time Private by both the old and the new clock, so the pause may look longer than it was. If the times look wrong, mark the day Private too."
+    public static let ending = "Ending…"
+    public static let clockChanged = "Your iPhone's clock changed during this pause, or the iPhone restarted. Keeper keeps the time Private by every clock it saw, so the pause may look longer than it was. If the times look wrong, mark the day Private too."
 
     /// Under a day's or recording's Private switch while a pause covers some of it.
     public static func covering(isDay: Bool, times: String) -> String {

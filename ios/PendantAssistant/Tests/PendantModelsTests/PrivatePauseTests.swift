@@ -14,7 +14,9 @@ private func reading(_ seconds: TimeInterval, uptime: TimeInterval? = nil) -> Pa
     PauseReading(date: at(seconds), uptime: uptime ?? 50_000 + seconds)
 }
 
-private func finished(_ from: TimeInterval, _ to: TimeInterval) -> PrivateStretch { PrivateStretch(start: at(from), end: at(to)) }
+private func finished(_ from: TimeInterval, _ to: TimeInterval, later: TimeInterval? = nil) -> PrivateStretch {
+    PrivateStretch(start: at(from), end: at(to), laterStart: later.map(at))
+}
 
 private func id(_ page: UInt32) -> String { "dev:1:e1:\(page):0" }
 
@@ -90,6 +92,13 @@ private final class Phone {
         return change
     }
 
+    /// What the app does at launch, in the foreground, at a clock change and before it sets the Pendant's clock.
+    func readClock(_ now: PauseReading) {
+        clock.now = now
+        pending.note(now)
+        _ = try? library.savePauseClock(pending.readings)
+    }
+
     func saveAgain() -> Bool {
         guard let change = switches.pauseAgain(marks: marks, pending: pending) else { return false }
         queue.append(change)
@@ -103,7 +112,7 @@ private final class Phone {
         if failure == nil {
             do { try change.write(to: library) } catch { failure = AssistantLibrary.describe(error) }
         }
-        switches.written(change.number, change.starts, change.subject, failure: failure)
+        switches.written(change.number, change.starts, .pause, failure: failure)
         switches.finish(change, failure: failure, pending: pending)
     }
 
@@ -314,6 +323,7 @@ private final class Phone {
         #expect(neither.running?.start == at(0))
         #expect(neither.problem?.contains("It stays on.") == true)
         #expect(neither.problem?.contains("only until Keeper closes") == true)
+        #expect(neither.saveAgain())
     }
 
     // MARK: Quick taps
@@ -346,42 +356,37 @@ private final class Phone {
         #expect(try phone.library.loadPrivateMarks().stretches == [finished(0, 600)])
     }
 
-    /// Pause, Resume, Pause before anything is written: nothing between is lost, on the way or in the file.
-    @Test func tapsFasterThanTheWritesAllCount() async throws {
+    /// From the tap on Resume until its end is saved the pause still runs, and neither button does anything.
+    @Test func aPauseIsEndingUntilItsEndIsSaved() async throws {
         let phone = Phone()
         phone.recorder.sync(1, 10, 20)
         phone.recorder.sync(2, 9000, 9100)
+        #expect(!phone.switches.isEndingPause)
         phone.pause(reading(0))
+        #expect(!phone.switches.isEndingPause)
         phone.resume(reading(600))
-        phone.pause(reading(3000))
-        #expect(await phone.isPrivate(1))
-        #expect(await phone.isPrivate(2))
-        for step in 0..<3 {
+        for step in 0..<2 {
+            #expect(phone.running?.start == at(0) && phone.switches.isEndingPause, "before write \(step)")
+            #expect(!phone.pause(reading(3000)))
+            #expect(phone.resume(reading(3000)) == nil)
+            #expect(!phone.saveAgain())
+            #expect(await phone.isPrivate(2), "before write \(step)")
             phone.write()
-            #expect(await phone.isPrivate(1), "after write \(step)")
-            #expect(await phone.isPrivate(2), "after write \(step)")
         }
         try phone.reload()
-        #expect(phone.pending.isEmpty)
-        #expect(phone.running?.start == at(3000))
-        #expect(phone.marks.stretches.count == 2)
-        #expect(phone.marks.stretches.contains(finished(0, 600)))
-    }
+        #expect(phone.running == nil && phone.pending.isEmpty && !phone.switches.isEndingPause)
+        #expect(phone.marks.stretches == [finished(0, 600)])
+        #expect(await phone.isPrivate(1))
+        #expect(await phone.isPrivate(2) == false)
+        #expect(phone.pause(reading(3000)))
 
-    /// The first pause was never saved, and a new one is tapped while its Resume waits to be written.
-    @Test func aNewPauseBeforeAnUnsavedOnesResumeIsWrittenLeavesNoGap() async throws {
-        let phone = Phone()
-        phone.recorder.sync(1, 10, 20)
-        phone.pause(reading(0))
-        try phone.save(failing: "Full")
-        phone.resume(reading(600))
-        phone.pause(reading(3000))
-        #expect(await phone.isPrivate(1))
-        phone.write(failing: "Full")
-        #expect(await phone.isPrivate(1))
+        // A failed Resume gives the button back.
         try phone.save()
-        #expect(phone.running?.start == at(3000))
-        #expect(await phone.isPrivate(1))
+        phone.resume(reading(3600))
+        #expect(phone.switches.isEndingPause)
+        try phone.save(failing: "Full")
+        #expect(phone.running?.start == at(3000) && !phone.switches.isEndingPause)
+        #expect(phone.pending.isEmpty)
     }
 
     /// A read that began before the newest Pause was written shows the old running pause. It settles nothing.
@@ -393,7 +398,7 @@ private final class Phone {
         let stale = try phone.library.loadPrivateMarks()
         let written = phone.switches.changesWritten
         phone.resume(reading(600))
-        phone.write()
+        try phone.save()
         phone.pause(reading(3000))
         phone.switches.loaded(written: written)
         phone.pending.settle(with: stale, waiting: phone.switches.waiting)
@@ -416,11 +421,10 @@ private final class Phone {
         phone.recorder.sync(3, -5800, -5600)
         phone.recorder.sync(4, 3800, 3900)
         #expect(await phone.isPrivate(1))
-        let change = try #require(phone.resume(end))
-        #expect(change.clockMovedBack)
+        phone.resume(end)
         try phone.save()
         // By the new clock it ran from -5400 to -1800; by the old one from 0 to 3600.
-        #expect(phone.marks.stretches == [finished(-5400, 3600)])
+        #expect(phone.marks.stretches == [finished(-5400, 3600, later: 0)])
         #expect(await phone.isPrivate(1))
         #expect(await phone.isPrivate(2))
         #expect(await phone.isPrivate(3) == false)
@@ -431,8 +435,8 @@ private final class Phone {
     @Test func aClockMovedBackALittleStillCoversBothTimes() throws {
         let running = PrivateStretch(startingAt: reading(0))
         let end = reading(600, uptime: 51_800)
-        #expect(running.clockMovedBack(at: end))
-        #expect(running.ended(at: end) == finished(-1200, 1800))
+        #expect(running.ended(at: end) == finished(-1200, 1800, later: 0))
+        #expect(running.ended(at: end).clockChanged)
     }
 
     /// The iPhone restarted and its clock reads before the start: how long the pause was is unknown, and the result is
@@ -440,17 +444,16 @@ private final class Phone {
     @Test func aRestartWithAnEarlierClockIsStillInOrder() {
         let running = PrivateStretch(startingAt: reading(0))
         let end = reading(-3600, uptime: 60)
-        #expect(running.clockMovedBack(at: end))
-        #expect(running.ended(at: end) == finished(-3660, 60))
-        #expect(running.ended(at: PauseReading(date: at(-10), uptime: 0)) == finished(-10, 0))
+        #expect(running.ended(at: end) == finished(-3660, 60, later: 0))
+        #expect(running.ended(at: PauseReading(date: at(-40), uptime: 0)) == finished(-40, 0, later: 0))
     }
 
-    /// Ordinary time corrections and a clock moved forward change nothing but the end.
+    /// Ordinary time corrections change nothing.
     @Test func ordinaryClocksGiveExactlyTheTaps() {
         let running = PrivateStretch(startingAt: PauseReading(date: at(0.7), uptime: 50_000.7))
         #expect(running.start == at(0))
-        for (end, expected) in [(reading(600.2), 601.0), (reading(600, uptime: 50_603), 600), (reading(4200, uptime: 50_600), 4200)] {
-            #expect(!running.clockMovedBack(at: end))
+        for (end, expected) in [(reading(600.2), 601.0), (reading(600, uptime: 50_629), 600), (reading(600, uptime: 50_571), 600)] {
+            #expect(running.seen(at: end) == running)
             #expect(running.ended(at: end) == finished(0, expected))
         }
         #expect(running.ended(at: reading(0.7)) == finished(0, 1))
@@ -515,6 +518,7 @@ private final class Phone {
         phone.recorder.sync(2, 5100, 5200)
         phone.pause(reading(0))
         phone.resume(reading(600))
+        try phone.save()
         phone.pause(reading(5000))
         try phone.save()
         let wrong = finished(0, 600)
@@ -613,7 +617,8 @@ private final class Phone {
 
     /// A damaged pause makes the whole file unreadable: everything is Private and the file is left as it is.
     @Test(arguments: [#"[]"#, #"[{}]"#, #"[{"start": 100, "end": 50}]"#, #"[{"start": 100, "end": 100}]"#, #"[{"start": 100}]"#,
-                      #"[{"start": 100, "uptime": -1}]"#, #"[{"start": 100, "end": 200, "uptime": 5}]"#, #"[{"start": 1e300, "uptime": 5}]"#,
+                      #"[{"start": 100, "uptime": 2e9}]"#, #"[{"start": 100, "uptime": -2e9}]"#,
+                      #"[{"start": 100, "uptime": 5, "laterStart": 100}]"#, #"[{"start": 100, "end": 200, "laterStart": 201}]"#, #"[{"start": 100, "end": 200, "uptime": 5}]"#, #"[{"start": 1e300, "uptime": 5}]"#,
                       #"[{"start": 100, "end": 1e300}]"#, #"[{"start": 100, "uptime": 5}, {"start": 200, "uptime": 6}]"#, #""none""#])
     func aDamagedPauseMakesEverythingPrivate(_ pauses: String) async throws {
         let phone = Phone()
@@ -673,12 +678,337 @@ private final class Phone {
 
     /// The Pendant never stops recording, and no text suggests that it does.
     @Test func theWordsSayThePendantKeepsRecording() {
-        #expect(PauseWording.before.contains("The Pendant keeps recording"))
+        #expect(PauseWording.before.contains("The Pendant keeps recording, and Keeper still copies and keeps the audio."))
         #expect(PauseWording.keepsRecording.contains("The Pendant keeps recording"))
         #expect(PauseWording.margin.contains("\(Int(PrivateStretch.margin / 60)) minutes"))
         for (seconds, words) in [(-5, "less than a minute"), (59, "less than a minute"), (60, "1 min"), (3600, "1 hr"), (11_100, "3 hr 5 min"),
                                  (86_400, "1 day"), (187_300, "2 days 4 hr")] as [(TimeInterval, String)] {
             #expect(PauseWording.length(seconds) == words)
         }
+    }
+}
+
+// MARK: Review round 1 (PR #111)
+
+/// Hands over its sources only after `during` has run, as if the owner tapped while they were read.
+private struct SlowSources: TranscriptSourceReader {
+    let base: PauseArchive
+    let during: @Sendable () -> Void
+    func sources(of ids: Set<String>) async -> [String: TranscriptSource] {
+        let read = await base.sources(of: ids)
+        during()
+        return read
+    }
+}
+
+/// The problems the two reviews reproduced, and the rules that fix them.
+@Suite struct PauseRound1Tests {
+    /// Pause A and its Resume fail and Pause B is tapped: A's time and its message were lost.
+    @Test func aFailedPauseIsNeverReplacedByTheNext() async throws {
+        let phone = Phone()
+        phone.recorder.sync(1, 100, 200)
+        phone.pause(reading(0))
+        try phone.save(failing: "Full")
+        phone.resume(reading(600))
+        phone.pause(reading(3000))
+        phone.write(failing: "Full")
+        try phone.save()
+        #expect(phone.problem != nil)
+        phone.resume(reading(4000))
+        try phone.save()
+        #expect(phone.problem == nil)
+        try phone.relaunch()
+        #expect(await phone.isPrivate(1))
+    }
+
+    /// A failed Resume under a moved clock left a finished pause held that no screen listed.
+    @Test func aFailedResumeLeavesNothingBehind() async throws {
+        let phone = Phone()
+        phone.pause(reading(0))
+        try phone.save()
+        phone.resume(reading(-1800, uptime: 53_600))
+        try phone.save(failing: "Full")
+        phone.resume(reading(4000))
+        try phone.save()
+        #expect(phone.pending.isEmpty)
+        #expect(phone.pending.snapshot.stretches.isEmpty)
+        // The clock as it was at the failed tap still counts.
+        #expect(phone.marks.stretches == [finished(-5400, 4000, later: 0)])
+    }
+
+    /// Clock back an hour, audio stamped, clock restored: that audio stays Private, during the pause and after.
+    @Test func audioTimedByAMovedClockStaysPrivateOnceItIsRestored() async throws {
+        let phone = Phone()
+        phone.pause(reading(0))
+        try phone.save()
+        phone.clock.now = reading(-3000, uptime: 50_600)
+        phone.recorder.sync(1, -2900, -2800)
+        #expect(await phone.isPrivate(1))
+        phone.clock.now = reading(1200)
+        #expect(await phone.isPrivate(1), "while the pause is on")
+        phone.resume(reading(1800))
+        try phone.save()
+        #expect(await phone.isPrivate(1), "after Resume")
+    }
+
+    /// The same when Keeper closes while the clock is wrong: the check itself saved it.
+    @Test func aMovedClockIsSavedInCaseKeeperCloses() async throws {
+        let phone = Phone()
+        phone.pause(reading(0))
+        try phone.save()
+        phone.clock.now = reading(-3000, uptime: 50_600)
+        phone.recorder.sync(1, -2900, -2800)
+        #expect(await phone.isPrivate(1))
+        try phone.relaunch()
+        phone.clock.now = reading(1200)
+        #expect(await phone.isPrivate(1))
+    }
+
+    /// A tap while the sources are read, before the check answers.
+    @Test func aTapWhileTheSourcesAreReadCounts() async throws {
+        let range = RecordingRange.pages(device: "dev", session: 1, epoch: "e1", first: 1, last: 1)
+        let utc = TimeZone(identifier: "UTC")!
+        for mark in [PrivateMarkSet(stretches: [PrivateStretch(startingAt: reading(0))]), PrivateMarkSet(recordingRanges: [range]),
+                     PrivateMarkSet(dayMarks: [PrivateDayMark(day: "2026-12-24", timeZone: "UTC", shown: try #require(PrivateDayMark.interval(of: "2026-12-24", in: utc)))])] {
+            let phone = Phone()
+            phone.recorder.sync(1, 100, 200)
+            let pending = phone.pending
+            let marks = StoredPrivacyMarks(library: phone.library, transcripts: SlowSources(base: phone.recorder) { pending.hold(mark, key: "tap") },
+                                           archive: phone.recorder.index, pending: pending)
+            #expect(await marks.privateRecordings(among: [id(1)]) == [id(1)])
+        }
+    }
+
+    /// The file fills up during a pause: the other change is refused, and Resume is saved.
+    @Test func aFileFilledDuringAPauseStillTakesItsEnd() throws {
+        let phone = Phone()
+        phone.pause(reading(0))
+        try phone.save()
+        let limit = AssistantLibrary.sizeLimit(AssistantLibrary.privateMarksName)
+        let running = try #require(phone.marks.runningPause)
+        // Exactly `size` bytes: many short marks, and a few whose device names take up the rest.
+        func file(_ size: Int) throws -> [RecordingRange] {
+            func ranges(_ count: Int, _ pad: Int) -> [RecordingRange] {
+                (0..<count).map { i in
+                    let extra = min(79, max(0, pad - i * 79))
+                    return .pages(device: "d" + String(repeating: "x", count: extra), session: UInt32(10_000 + i), epoch: "e1", first: 1, last: 1)
+                }
+            }
+            func bytes(_ ranges: [RecordingRange]) throws -> Int {
+                try AssistantLibrary.encodeMarks(PrivateMarkSet(recordingRanges: ranges, stretches: [running])).count
+            }
+            let each = try (bytes(ranges(1010, 0)) - bytes(ranges(1000, 0))) / 10
+            let count = 1000 + (size - (try bytes(ranges(1000, 0)))) / each
+            let result = ranges(count, size - (try bytes(ranges(count, 0))))
+            try #require(try bytes(result) == size)
+            return result
+        }
+        func put(_ ranges: [RecordingRange]) throws {
+            try AssistantLibrary.encodeMarks(PrivateMarkSet(recordingRanges: ranges, stretches: [running])).write(to: phone.file)
+        }
+        var all = try file(limit)
+        let last = all.removeLast()
+        try put(all)
+        let before = try Data(contentsOf: phone.file)
+        #expect(throws: AssistantLibraryError(AssistantLibrary.marksFullMessage)) { try phone.library.setPrivate(true, range: last) }
+        #expect(try Data(contentsOf: phone.file) == before)
+        // Turning a mark off is never refused for room.
+        try phone.library.setPrivate(false, range: all[0])
+        try put(all)
+        phone.resume(reading(600))
+        try phone.save()
+        #expect(phone.problem == nil && phone.running == nil)
+        #expect(phone.marks.stretches.count == 1)
+        // A changed clock may use half the room, and the end still fits after it.
+        try put(file(limit - 300))
+        try phone.reload()
+        phone.readClock(reading(-3000, uptime: 50_700))
+        #expect(try phone.library.loadPrivateMarks().runningPause?.clockChanged == true)
+        phone.resume(reading(-2000, uptime: 51_700))
+        try phone.save()
+        #expect(phone.marks.stretches == [finished(-3700, 1700, later: 0)])
+    }
+
+    /// At the last byte other changes may use, a moved clock and then the end still fit, and turning a mark off is allowed.
+    @Test func theRoomKeptFitsAMovedClockAndTheEnd() throws {
+        let phone = Phone()
+        let start = PauseReading(date: at(0.123456), uptime: 1_234_567.891)
+        phone.pause(start)
+        try phone.save()
+        let running = try #require(phone.marks.runningPause)
+        func size(_ stretch: PrivateStretch) throws -> Int { try AssistantLibrary.encodeMarks(PrivateMarkSet(stretches: [stretch])).count }
+        let moved = running.seen(at: PauseReading(date: at(-9999.123456), uptime: 1_234_600.7)).seen(at: PauseReading(date: at(1e6 + 0.1), uptime: 3.3))
+        let half = AssistantLibrary.roomToEndPause / 2
+        #expect(try size(moved) - size(running) <= half)
+        #expect(try size(moved.ended(at: PauseReading(date: at(2e6 + 0.7), uptime: 9.9))) - size(moved) <= half)
+        #expect(moved.clockChanged)
+    }
+
+    /// The write fails, as on a locked iPhone: the reading still counts, and the next chance saves it.
+    @Test func aReadingThatCannotBeSavedStillCounts() async throws {
+        let phone = Phone()
+        phone.pause(reading(0))
+        try phone.save()
+        phone.recorder.sync(1, -2900, -2800)
+        let epoch = phone.pending.epoch.value, generation = phone.pending.generation
+        #expect(phone.pending.note(reading(-3000, uptime: 50_600)))
+        #expect(phone.pending.epoch.value != epoch && phone.pending.generation != generation)
+        phone.clock.now = reading(1200)
+        #expect(await phone.isPrivate(1))
+        // Saved by now: the check found the clock changed again.
+        #expect(try phone.library.loadPrivateMarks().runningPause?.start == at(-3600))
+        #expect(try phone.library.loadPrivateMarks().runningPause?.clockChanged == true)
+        #expect(phone.running?.start == at(-3600))
+        #expect(phone.pending.effective(phone.marks).pauses(covering: DateInterval(start: at(-3500), end: at(-3400))).count == 1)
+    }
+
+    /// A pause whose save failed follows the clock too, and is saved whole.
+    @Test func anUnsavedPauseFollowsTheClock() throws {
+        let phone = Phone()
+        phone.pause(reading(0))
+        try phone.save(failing: "Full")
+        phone.readClock(reading(-3000, uptime: 50_600))
+        #expect(!FileManager.default.fileExists(atPath: phone.file.path))
+        #expect(phone.saveAgain())
+        try phone.save()
+        #expect(phone.marks.runningPause?.start == at(-3600))
+    }
+
+    /// A clock moved forward explains itself, while the pause is on, in the file and in the list.
+    @Test func aForwardJumpIsExplained() throws {
+        let phone = Phone()
+        phone.pause(reading(0))
+        try phone.save()
+        phone.readClock(reading(14_580, uptime: 50_180))
+        #expect(phone.running?.clockChanged == true)
+        #expect(phone.running?.start == at(0))
+        phone.resume(reading(14_700, uptime: 50_300))
+        try phone.save()
+        try phone.relaunch()
+        let pause = try #require(phone.switches.finishedPauses(marks: phone.marks).first)
+        #expect(pause == finished(0, 14_700, later: 14_400))
+        #expect(pause.clockChanged)
+        #expect(pause.duration(at: reading(20_000)) == 14_700)
+    }
+
+    /// Clock forward an hour, back, and Resume: what the Pendant may have stamped by the forward clock is covered.
+    @Test func aForwardClockRestoredStillCoversItsTimes() throws {
+        let phone = Phone()
+        phone.pause(reading(0))
+        try phone.save()
+        phone.readClock(reading(4200, uptime: 50_600))
+        phone.readClock(reading(1200))
+        phone.resume(reading(1800))
+        try phone.save()
+        #expect(phone.marks.stretches == [finished(0, 5400, later: 3600)])
+    }
+
+    /// Automatic time: small corrections write nothing, say nothing and make nothing stale.
+    @Test func ordinaryCorrectionsAreInvisible() async throws {
+        let phone = Phone()
+        phone.pause(reading(0))
+        try phone.save()
+        let file = try Data(contentsOf: phone.file), revision = phone.library.settingsRevision
+        let epoch = phone.library.privacyEpoch.value, holds = phone.pending.epoch.value
+        for (seconds, off) in [(600.0, 25.0), (1200, -25), (90_000, 3)] {
+            phone.readClock(reading(seconds + off, uptime: 50_000 + seconds))
+            _ = await phone.privacy.unavailable()
+        }
+        #expect(phone.running?.start == at(0) && phone.running?.clockChanged == false)
+        #expect(try Data(contentsOf: phone.file) == file)
+        #expect(phone.library.settingsRevision == revision)
+        #expect(phone.library.privacyEpoch.value == epoch && phone.pending.epoch.value == holds)
+    }
+
+    /// The iPhone restarted. Seen at the first launch after it, the pause goes on counting, also once it has been up longer
+    /// than it had been at the tap. A right clock is never called changed.
+    @Test func aRestartIsRememberedOnceSeen() async throws {
+        let phone = Phone()
+        phone.pause(PauseReading(date: at(0), uptime: 3600))
+        try phone.save()
+        try phone.relaunch()
+        phone.readClock(reading(7200, uptime: 600))
+        #expect(phone.running?.clockChanged == false && phone.running?.start == at(0))
+        try phone.relaunch()
+        phone.recorder.sync(1, 20_000, 20_100)
+        // Six hours and a half after the restart, with the clock moved back six hours.
+        phone.resume(reading(3600, uptime: 18_600))
+        try phone.save()
+        #expect(phone.marks.stretches == [finished(-21_600, 25_200, later: 0)])
+        #expect(await phone.isPrivate(1))
+    }
+
+    /// The limit: a restart Keeper first sees when the iPhone has been up longer than at the tap can't be told from a clock
+    /// moved forward. The times are right, and the note names both.
+    @Test func aRestartSeenTooLateStillCoversTheTaps() {
+        let running = PrivateStretch(startingAt: PauseReading(date: at(0), uptime: 3600))
+        let ended = running.ended(at: reading(40_000, uptime: 20_000))
+        #expect(ended.start == at(0) && ended.end == at(40_000) && ended.clockChanged)
+        #expect(PauseWording.clockChanged.contains("clock changed") && PauseWording.clockChanged.contains("iPhone restarted"))
+    }
+
+    /// Readings from before the tap, and ones that arrive late, say nothing about a pause.
+    @Test func onlyReadingsDuringThePauseCount() throws {
+        let phone = Phone()
+        phone.readClock(reading(-9000, uptime: 40_000))
+        phone.readClock(reading(-50_000, uptime: 41_000))
+        phone.pause(reading(0))
+        #expect(phone.pending.readings == [reading(0)])
+        #expect(!phone.pending.note(reading(-60_000, uptime: 49_999)))
+        #expect(phone.running?.start == at(0) && phone.running?.clockChanged == false)
+    }
+
+    /// The file and a hold can know the same pause by different readings. Together, and when it ends, it keeps both.
+    @Test func onePauseKnownByTwoReadingsKeepsBoth() throws {
+        let phone = Phone()
+        let raw = PrivateStretch(startingAt: reading(0))
+        let back = raw.seen(at: reading(-3000, uptime: 50_600)), ahead = raw.seen(at: reading(4200, uptime: 50_600))
+        for (first, second) in [(back, ahead), (ahead, back), (raw, back), (ahead, raw)] {
+            var marks = PrivateMarkSet(stretches: [first])
+            marks.formUnion(PrivateMarkSet(stretches: [second]))
+            let joined = try #require(marks.runningPause)
+            #expect(marks.stretches.count == 1)
+            #expect(joined.start == min(first.start, second.start))
+            #expect(joined.laterStart == [first, second].compactMap(\.laterStart).max())
+        }
+        try phone.library.startPause(ahead)
+        try phone.library.endPause(as: finished(0, 9000))
+        #expect(try phone.library.loadPrivateMarks().stretches == [finished(0, 9000, later: 3600)])
+    }
+
+    /// A reading taken once the pause has ended never brings it back.
+    @Test func aLateReadingNeverRevivesAPause() throws {
+        let phone = Phone()
+        phone.pause(reading(0))
+        try phone.save()
+        phone.resume(reading(600))
+        try phone.save()
+        phone.readClock(reading(-3000, uptime: 51_000))
+        try phone.reload()
+        #expect(phone.running == nil && phone.marks.stretches == [finished(0, 600)])
+    }
+
+    /// A mark that changes during the check itself makes it start over, and one that never settles ends as Private. A sync or
+    /// a transcription, which moves only the privacy epoch, does neither.
+    @Test func aCheckIsMadeAgainOnlyWhenAMarkChanges() async throws {
+        final class Hook: @unchecked Sendable { var calls = 0; var action: (Int) -> Void = { _ in } }
+        let range = RecordingRange.pages(device: "dev", session: 1, epoch: "e1", first: 1, last: 1)
+        func check(_ action: @escaping (Int, PendingPrivateMarks) -> Void) async -> (Set<String>, Int) {
+            let phone = Phone(), hook = Hook(), pending = phone.pending
+            // The archive's counter is read after the marks, in the same pass.
+            let index = ArchivePageIndex(archiveGeneration: { hook.calls += 1; hook.action(hook.calls); return 0 })
+            index.publish(ArchivePageClock(pages: []), from: index.beginScan())
+            hook.calls = 0
+            let marks = StoredPrivacyMarks(library: phone.library, transcripts: FixedTranscriptSources([:]), archive: index, pending: pending)
+            hook.action = { action($0, pending) }
+            let result = await marks.privateRecordings(among: [id(1), id(5)])
+            return (result, hook.calls)
+        }
+        let once = await check { call, pending in if call == 1 { pending.hold(PrivateMarkSet(recordingRanges: [range]), key: "tap") } }
+        #expect(once.0 == [id(1)] && once.1 == 2)
+        let always = await check { call, pending in pending.hold(PrivateMarkSet(), key: "\(call)") }
+        #expect(always.0 == [id(1), id(5)] && always.1 == 3)
+        let sync = await check { _, pending in pending.epoch.advance() }
+        #expect(sync.0.isEmpty && sync.1 == 1)
     }
 }

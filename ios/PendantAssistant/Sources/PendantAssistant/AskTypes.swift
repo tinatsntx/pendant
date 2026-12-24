@@ -302,7 +302,7 @@ public enum AskNotice: Sendable, Equatable, Hashable, Codable {
     /// Imported Limitless history was sent to the model for this answer (phase 6a-4): it is labelled, stays on this
     /// iPhone, and the chat is backed up like any other.
     case quotesHistory
-    /// Imported Limitless history from days marked Private was left out (phase 6a-4).
+    /// Imported Limitless history from days marked Private or from pauses was left out (phase 6a-4).
     case historyPrivateLeftOut
     /// Imported Limitless history wasn't used, for this reason (an import running, its copy unreadable, Private days
     /// that can't be checked, or the history changing while Ask read it).
@@ -483,7 +483,7 @@ public enum AskWording {
     public static let refused = "The model declined to answer this question."
     /// Phase 6a-4: imported Limitless history in Ask.
     public static let quotesHistory = "Some passages are from your imported Limitless history. They stayed on this iPhone; this chat is in your iCloud device backup like your other Ask chats."
-    public static let historyPrivateLeftOut = "Limitless history from days marked Private was left out."
+    public static let historyPrivateLeftOut = "Limitless history from days marked Private or from pauses was left out."
     public static let historyImporting = "An import is running"
     public static let historyUnavailable = "Keeper couldn't open its copy of the history"
     public static let historyChanged = "The history changed while Keeper read it"

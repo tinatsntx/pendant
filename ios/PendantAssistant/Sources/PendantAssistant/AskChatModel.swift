@@ -16,7 +16,7 @@ public enum AskChatWording {
     public static let starChanged = "Changed since you starred it"
     public static let emptyChat = "Ask about your recordings. Answers are written on this iPhone and cite the passages they come from."
     /// Phase 6a-4: how Ask uses imported Limitless history, shown with the chats list.
-    public static let historyNote = "Ask also searches Limitless history you imported, on this iPhone only, and labels what it quotes. It leaves out Limitless history from days marked Private. Ask chats, including quotes from it, are kept in your iCloud device backup."
+    public static let historyNote = "Ask also searches Limitless history you imported, on this iPhone only, and labels what it quotes. It leaves out Limitless history from days marked Private and from pauses. Ask chats, including quotes from it, are kept in your iCloud device backup."
     public static let historyUnreadable = "Your Ask history couldn't be read just now."
     /// Retry couldn't read the stored question, so nothing was asked.
     public static let retryUnreadable = "Your Ask history couldn't be read just now, so this question wasn't asked again. Try again."

@@ -17,7 +17,7 @@ public struct PrivateSwitches: Sendable {
     public enum Subject: Sendable, Equatable {
         case day(String, shown: DateInterval, timeZone: String)
         case recording(RecordingRange)
-        case pause(PrivateStretch)
+        case pause
         case finishedPause(PrivateStretch)
 
         /// The switch's key, also used for its hold in `PendingPrivateMarks`.
@@ -38,7 +38,6 @@ public struct PrivateSwitches: Sendable {
     private struct Request: Sendable {
         var value: Bool
         var change: Int
-        var subject: Subject
     }
 
     private struct Problem: Sendable {
@@ -59,7 +58,7 @@ public struct PrivateSwitches: Sendable {
     /// The owner turned a switch. Returns the change's number.
     public mutating func request(_ value: Bool, _ subject: Subject) -> Int {
         changesMade += 1
-        requested[subject.key] = Request(value: value, change: changesMade, subject: subject)
+        requested[subject.key] = Request(value: value, change: changesMade)
         return changesMade
     }
 
@@ -105,18 +104,8 @@ public struct PrivateSwitches: Sendable {
     /// hold for them (`PendingPrivateMarks.settle`).
     public var waiting: Set<String> { Set(requested.keys) }
 
-    /// The owner's last tap on Pause or Resume while no read has shown its write.
-    var askedPause: (on: Bool, stretch: PrivateStretch)? {
-        for request in requested.values {
-            if case let .pause(stretch) = request.subject { return (request.value, stretch) }
-        }
-        return nil
-    }
-
-    /// Whether nothing was asked of this switch after a change.
-    func isLatest(_ change: Int, _ subject: Subject) -> Bool {
-        requested[subject.key].map { $0.change <= change } ?? true
-    }
+    /// What the owner last asked of this switch, while no read has shown its write.
+    func asked(_ subject: Subject) -> Bool? { requested[subject.key]?.value }
 
     /// Whether the switch shows on, given the marks file as last read.
     public func isOn(_ subject: Subject, marks: PrivateMarkSet, same: SameAudio = SameAudio()) -> Bool {

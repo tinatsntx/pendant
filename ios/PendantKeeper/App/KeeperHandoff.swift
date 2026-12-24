@@ -210,8 +210,6 @@ final class KeeperAIState {
     private var switches = PrivateSwitches()
     /// Drops the second tap of a double tap on Pause or Resume.
     private var pauseTaps = PauseTaps()
-    /// Whether the last Resume found the iPhone's clock moved back, until the next Pause.
-    private(set) var pauseClockMoved = false
     /// Why the last AI-note deletion failed.
     private(set) var noteChangeProblem: String?
     private(set) var revision = 0
@@ -378,11 +376,14 @@ final class KeeperAIState {
 
     // MARK: Pause (PrivatePause.swift)
 
-    /// The pause to show as running, one whose write failed included (`pauseProblem` says so).
+    /// The pause to show as running, one whose write failed or whose end isn't saved yet included.
     var runningPause: PrivateStretch? {
         guard let services else { return nil }
         return switches.runningPause(marks: marks, pending: services.pendingMarks)
     }
+
+    /// Whether Resume was tapped and its write is under way.
+    var pauseEnding: Bool { switches.isEndingPause }
 
     /// Finished pauses, newest first.
     var finishedPauses: [PrivateStretch] { switches.finishedPauses(marks: marks) }
@@ -397,10 +398,8 @@ final class KeeperAIState {
 
     /// Pauses that keep something in `span` Private, whatever its own switch shows.
     func pauses(covering span: DateInterval?) -> [PrivateStretch] {
-        guard let span, privacyReadable else { return [] }
-        var all = marks
-        if let services { all.formUnion(services.pendingMarks.snapshot) }
-        return all.pauses(covering: span)
+        guard let span, let services, privacyReadable else { return [] }
+        return services.pendingMarks.effective(marks).pauses(covering: span)
     }
 
     /// Marks time as Private from now until `resume`. It counts from this tap, before it is written. Nothing happens
@@ -409,8 +408,13 @@ final class KeeperAIState {
         let now = PauseReading.now()
         guard let services, privacyReadable, pauseTaps.accept(at: now),
               let change = switches.pause(at: now, marks: marks, pending: services.pendingMarks) else { return }
-        pauseClockMoved = false
         changePause(change)
+    }
+
+    /// The iPhone's clock changed what the running pause covers (`KeeperPrivacy.readClock`).
+    func pauseClockChanged() {
+        privacyRevision += 1
+        reload()
     }
 
     /// Ends the running pause. It stays on until the finished one is saved.
@@ -418,7 +422,6 @@ final class KeeperAIState {
         let now = PauseReading.now()
         guard let services, privacyReadable, pauseTaps.accept(at: now),
               let change = switches.resume(at: now, marks: marks, pending: services.pendingMarks) else { return }
-        pauseClockMoved = change.clockMovedBack
         changePause(change)
     }
 
@@ -435,7 +438,7 @@ final class KeeperAIState {
     }
 
     private func changePause(_ change: PauseChange) {
-        changeMark(change.subject, value: change.starts, hold: nil, pause: change) { library in try change.write(to: library) }
+        changeMark(.pause, value: change.starts, hold: nil, pause: change) { library in try change.write(to: library) }
     }
 
     func deleteNote(_ id: String) {
@@ -464,14 +467,15 @@ final class KeeperAIState {
     /// full disk cannot fail a second time. Turning a switch off drops its holds at once. Turning one on
     /// then removes the conversation cards, the undecided to-do suggestions and the recap and scheduled-prompt
     /// text it makes Private (the hold counts even if the write failed). A pause was asked for and held already
-    /// (`PauseChange`), and Resume lets go of it only once its end is saved.
+    /// (`PauseChange`), and Resume lets go of it only once its end is saved. After a change of the clock Resume removes
+    /// that text too, since the pause covers more than it did at the tap on Pause.
     private func changeMark(_ subject: PrivateSwitches.Subject, value: Bool, hold: PrivateMarkSet?, pause: PauseChange? = nil,
                             _ edit: @escaping @Sendable (AssistantLibrary) throws -> Void) {
         guard let services else { return }
         let library = services.library
         let number = pause?.number ?? switches.request(value, subject)
         if pause != nil {
-            // Held by `PrivateSwitches.pause` and `resume`.
+            // Held by `PrivateSwitches.pause`.
         } else if let hold {
             services.pendingMarks.hold(hold, key: subject.key)
         } else {
@@ -485,11 +489,12 @@ final class KeeperAIState {
             switches.written(number, value, subject, failure: failure)
             if let pause { switches.finish(pause, failure: failure, pending: services.pendingMarks) }
             reload()
-            if value { KeeperAutomation.removeConversationCardsNowPrivate() }
+            let covers = value || pause?.stretch.clockChanged == true
+            if covers { KeeperAutomation.removeConversationCardsNowPrivate() }
             // Phase 4a-1: and the undecided to-do suggestions it makes Private.
-            if value { KeeperTodos.removeSuggestionsNowPrivate() }
+            if covers { KeeperTodos.removeSuggestionsNowPrivate() }
             // Phase 4b-1: and the recap and scheduled-prompt text drawn from it.
-            if value { KeeperRecaps.removeTextNowPrivate() }
+            if covers { KeeperRecaps.removeTextNowPrivate() }
         }
     }
 

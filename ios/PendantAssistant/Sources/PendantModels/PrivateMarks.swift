@@ -323,8 +323,8 @@ public struct PrivateMarkSet: Sendable, Equatable {
     /// Whether anything is marked by time: a day or a pause. Judging those needs each transcript's times.
     public var marksTime: Bool { !dayMarks.isEmpty || !stretches.isEmpty }
 
-    /// The pause still running, the earliest if a held one joins the file's.
-    public var runningPause: PrivateStretch? { stretches.filter(\.isRunning).min { $0.start < $1.start } }
+    /// The pause still running.
+    public var runningPause: PrivateStretch? { stretches.first(where: \.isRunning) }
 
     /// Starts a pause, unless one is running: that one already covers it.
     mutating func startPause(_ stretch: PrivateStretch) {
@@ -335,9 +335,9 @@ public struct PrivateMarkSet: Sendable, Equatable {
     /// running here, since the write that started it may have failed.
     mutating func endPause(as finished: PrivateStretch) {
         guard let end = finished.end else { return }
-        let start = min(finished.start, runningPause?.start ?? finished.start)
+        let whole = runningPause.map { $0.joined(with: finished) } ?? finished
         stretches = stretches.filter { !$0.isRunning }
-        stretches.insert(PrivateStretch(start: start, end: end))
+        stretches.insert(PrivateStretch(start: whole.start, end: end, laterStart: whole.laterStart))
     }
 
     /// Removes exactly this finished pause. Every other mark stays, one over the same time included.
@@ -350,15 +350,18 @@ public struct PrivateMarkSet: Sendable, Equatable {
         stretches.filter { StoredPrivacyMarks.overlaps(span, $0.covered) }.sorted { $0.start < $1.start }
     }
 
-    /// Widens a running pause if the iPhone's clock was moved back since it began (`PrivateStretch.widened`).
-    mutating func widenRunningPauses(at reading: PauseReading) {
-        guard stretches.contains(where: \.isRunning) else { return }
-        stretches = Set(stretches.map { $0.widened(at: reading) })
+    /// Follows the running pause through these readings of the iPhone's clocks (`PrivateStretch.seen`).
+    mutating func follow(_ readings: [PauseReading]) {
+        guard let running = runningPause else { return }
+        stretches.remove(running)
+        stretches.insert(readings.reduce(running) { $0.seen(at: $1) })
     }
 
-    /// Adds every mark of `other`.
+    /// Adds every mark of `other`. The file's running pause and the held one are the same pause, so there is one after.
     public mutating func formUnion(_ other: PrivateMarkSet) {
-        stretches.formUnion(other.stretches)
+        let running = [runningPause, other.runningPause].compactMap { $0 }
+        stretches = stretches.union(other.stretches).filter { !$0.isRunning }
+        if let first = running.first { stretches.insert(running.dropFirst().reduce(first) { $0.joined(with: $1) }) }
         dayMarks.formUnion(other.dayMarks)
         recordingRanges = RecordingRange.merged(recordingRanges.union(other.recordingRanges))
     }
@@ -932,7 +935,7 @@ public struct StoredPrivacyMarks: PrivacyMarks {
     public let pending: PendingPrivateMarks
     /// The epoch hand-offs and Shortcuts results are checked against at the last moment (`PrivacyEpoch`).
     public let epoch: PrivacyEpoch
-    /// The iPhone's clocks, read at each check while a pause is running (`PrivateStretch.widened`).
+    /// The iPhone's clocks, read at each check, so a running pause follows them (`PendingPrivateMarks.note`).
     private let clock: @Sendable () -> PauseReading
 
     /// The refusal while the archive index is not current and a day or a pause is marked.
@@ -951,14 +954,11 @@ public struct StoredPrivacyMarks: PrivacyMarks {
         self.epoch = epoch ?? library.privacyEpoch
     }
 
-    /// Every mark as it stands now: held and saved. The holds are read first, since one is dropped only once the
-    /// file has its mark. Throws when the file can't be read, which callers treat as everything being Private.
+    /// Every mark as it stands now: held and saved, a running pause by every clock reading so far. Throws when the file
+    /// can't be read, which callers treat as everything being Private.
     private func currentMarks() throws -> PrivateMarkSet {
-        let held = pending.snapshot
-        var marks = try library.loadPrivateMarks()
-        marks.formUnion(held)
-        marks.widenRunningPauses(at: clock())
-        return marks
+        if pending.note(clock()) { _ = try? library.savePauseClock(pending.readings) }
+        return try pending.effective(library.loadPrivateMarks())
     }
 
     /// The check with each transcript's source looked up by its ID, for the outbound gate.
@@ -976,13 +976,26 @@ public struct StoredPrivacyMarks: PrivacyMarks {
     private func judge(_ ids: Set<String>,
                        sources: (Set<String>) async -> [String: TranscriptSource]) async -> Set<String> {
         let invalid = ids.filter { !PrivateMarkSet.isRecordingID($0) }
-        guard let marks = try? currentMarks() else { return ids }
         let valid = ids.subtracting(invalid)
-        guard !valid.isEmpty else { return invalid }
-        let read = await sources(valid)
+        let read = valid.isEmpty ? [:] : await sources(valid)
+        // The marks are read after the sources, which can take a while, so a tap meanwhile counts. If a mark changes
+        // during the check itself, it is made again. Only marks are watched, not the whole privacy epoch: a sync or a
+        // transcription moves that all the time, and the archive's clock is read here, after the wait, too.
+        for _ in 0..<3 {
+            let revision = handoffRevision()
+            let result = judge(valid, sources: read)
+            if handoffRevision() == revision { return result.map { $0.union(invalid) } ?? ids }
+        }
+        return ids
+    }
+
+    /// One pass on what was read. Nil when the marks can't be read, which makes everything Private.
+    private func judge(_ valid: Set<String>, sources read: [String: TranscriptSource]) -> Set<String>? {
+        guard let marks = try? currentMarks() else { return nil }
+        guard !valid.isEmpty else { return [] }
         let clock = archive.current
         if archive.requiresTrustedDates {
-            guard let clock else { return ids }
+            guard let clock else { return valid }
             // Without complete current coverage, a stale transcript could
             // span a quarantined page that the latest scan could not read.
             let unplaced = valid.filter { id in
@@ -990,9 +1003,9 @@ public struct StoredPrivacyMarks: PrivacyMarks {
                 return clock.touchesUnreadable(source.range) || clock.span(of: source.range) == nil
             }
             return Self.privateRecordings(among: valid, marks: marks, sources: read, clock: clock)
-                .union(unplaced).union(invalid)
+                .union(unplaced)
         }
-        return Self.privateRecordings(among: valid, marks: marks, sources: read, clock: clock).union(invalid)
+        return Self.privateRecordings(among: valid, marks: marks, sources: read, clock: clock)
     }
 
     /// The archive index's generation (`ArchivePageIndex.generation`), which a hand-off records when it
@@ -1095,10 +1108,14 @@ public struct StoredPrivacyMarks: PrivacyMarks {
 /// switch off (`release`, `releaseDay`, `subtract`). A failed write keeps its hold for the rest of the
 /// process, so the recording stays Private while the owner is told the mark was not saved. Holds are
 /// never written anywhere: they end with the process. Only marking is held.
+///
+/// It also keeps the readings of the iPhone's clocks a running pause is judged by, for as long as the process, so a
+/// change of the clock counts even when the file can't be written (`note`).
 public final class PendingPrivateMarks: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String: PrivateMarkSet] = [:]
     private var counter: UInt64 = 0
+    private var clocks: [PauseReading] = []
     /// Advanced at every hold added or removed (`PrivacyEpoch`).
     public let epoch: PrivacyEpoch
 
@@ -1113,6 +1130,45 @@ public final class PendingPrivateMarks: @unchecked Sendable {
             counter &+= 1
         }
         epoch.advance()
+    }
+
+    /// Holds a pause from its tap on. Readings from before the tap say nothing about it.
+    func hold(_ marks: PrivateMarkSet, key: String, from tap: PauseReading) {
+        lock.withLock { clocks = [tap] }
+        hold(marks, key: key)
+    }
+
+    /// Takes a reading of the iPhone's clocks. It is kept, and changes what a running pause covers, only when the clock was
+    /// changed since the last one kept. Returns whether it was. Never waits for a file.
+    @discardableResult public func note(_ reading: PauseReading) -> Bool {
+        let changed = lock.withLock { () -> Bool in
+            guard let last = clocks.last else {
+                clocks = [reading]
+                return false
+            }
+            // Taken before the last one, on another thread.
+            guard reading.uptime >= last.uptime else { return false }
+            let moved = reading.date.timeIntervalSince(last.date) - (reading.uptime - last.uptime)
+            guard abs(moved) > PrivateStretch.clockTolerance else { return false }
+            clocks.append(reading)
+            counter &+= 1
+            return true
+        }
+        if changed { epoch.advance() }
+        return changed
+    }
+
+    /// The readings kept: the first since Keeper opened or since the last tap on Pause, and one for each change of the clock.
+    public var readings: [PauseReading] { lock.withLock { clocks } }
+
+    /// The file's marks with every held one, and a running pause by every clock reading: the one answer for every check and
+    /// screen. The holds are read before the file, since one is dropped only once the file has its mark.
+    public func effective(_ stored: @autoclosure () throws -> PrivateMarkSet) rethrows -> PrivateMarkSet {
+        let held = snapshot
+        var marks = try stored()
+        marks.formUnion(held)
+        marks.follow(readings)
+        return marks
     }
 
     /// Drops the hold under a key: the owner turned that switch off.

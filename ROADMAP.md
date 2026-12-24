@@ -6,7 +6,6 @@ What is planned, what might come later, and what we decided against. The [README
 
 **Safety**
 
-- Set the Pendant's clock on connecting. Show recordings with an impossible date as "Date unknown" and treat them as Private.
 - Make freeing Pendant space wait until a checked copy is 24 hours old, and warn when the Pendant is above about 80% full.
 - Say clearly when the Pendant has forgotten this iPhone, and what to do about it.
 - Check that a new iPhone doesn't store the same recordings twice.

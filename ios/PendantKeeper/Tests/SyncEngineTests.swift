@@ -578,6 +578,9 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
     func testClockAfterValidOffBeforeStartOncePerLinkAndFailureIsNonfatal() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        // Called once before each clock write, so a running pause sees the time audio is about to carry.
+        var readings: [Int] = []
+        h.engine.willSetPendantClock = { readings.append(h.radio.clocks.count) }
         h.engine.launch()
         for turn in 0...3 {
             h.radio.failClock = turn == 3
@@ -585,6 +588,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
             h.radio.replyToClock = turn == 0
             startSync(h, oldest: 1, newest: 3, timeOutClock: turn == 2)
             XCTAssertEqual(h.radio.clocks.map(\.position), Array([1, 5, 9].prefix(turn + 1)))
+            XCTAssertEqual(readings, Array(0...turn))
             if turn == 0 {
                 let expected = try CommandPolicy.setTime(milliseconds: UInt64(h.clock.date.timeIntervalSince1970 * 1000))
                     .encode(messageIndex: .max, requestID: UInt64(UInt32.max))
