@@ -15625,6 +15625,7 @@ final class SetAsideDownloadTests: XCTestCase, @unchecked Sendable {
         syncChoosing(newID, h)
         var journal = h.engine.journal
         var other = record
+        other.id = UUID()
         other.peripheral = otherID
         journal.setAside = [record, other]
         journal.active = SyncRecord(id: UUID(), peripheral: newID, window: record.window, started: h.clock.date, batchMayBeActive: true)
@@ -15646,6 +15647,9 @@ final class SetAsideDownloadTests: XCTestCase, @unchecked Sendable {
             ("unreadable ID", true, { $0["id"] = "x"; return $0 }),
             ("lost start time", true, { $0["started"] = nil; return $0 }),
             ("window of the wrong type", true, { $0["window"] = 7; return $0 }),
+            ("null window", true, { $0["window"] = NSNull(); return $0 }),
+            ("lost window of a started batch", true, { $0["window"] = nil; $0["startConfirmed"] = true; return $0 }),
+            ("lost window of a verified batch", true, { $0["window"] = nil; $0["verified"] = true; return $0 }),
             ("reversed window", true, { $0["window"] = ($0["window"] as? [String: Any] ?? [:]).merging(reversed) { $1 }; return $0 }),
             ("not active", true, { $0["batchMayBeActive"] = false; return $0 }),
             ("damaged window key", true, { $0["windw"] = $0.removeValue(forKey: "window"); return $0 }),
@@ -15733,16 +15737,39 @@ final class SetAsideDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(h.engine.journal.storageLockIsPending)
     }
 
-    /// Two entries that share a sync's ID, which only damage can cause, are still two blocked Pendants.
+    /// Two records that share a sync's ID, which only damage can cause, are still two blocked Pendants, and neither's
+    /// result can be recorded for the other.
     func testChoosingOneIDNeverUnblocksAnother() async throws {
         let base = try Harness()
         defer { try? FileManager.default.removeItem(at: base.root) }
         var journal = try crowdedJournal(base)
-        XCTAssertEqual(Set(try XCTUnwrap(journal.setAside).map(\.id)).count, 1, "one sync ID for both")
+        let first = try XCTUnwrap(journal.setAside?[0].id)
+        journal.setAside?[1].id = first
+        for shared in [try XCTUnwrap(journal.active).id, try XCTUnwrap(journal.history.last).id] {
+            var damaged = journal
+            damaged.setAside?[0].id = shared
+            try JSONEncoder.keeper.encode(damaged).write(to: journalFile(base.root))
+            let h = try Harness(root: base.root)
+            defer { h.close() }
+            let loaded = h.engine.journal
+            XCTAssertEqual(loaded.setAside?.map(\.peripheral), [device, otherID])
+            XCTAssertEqual(loaded.setAside?.map(\.window), journal.setAside?.map(\.window))
+            XCTAssertFalse(loaded.isSetAside(newID))
+            XCTAssertNotEqual(loaded.setAside?[0].id, shared)
+            XCTAssertEqual(loaded.active?.id, journal.active?.id)
+            XCTAssertEqual(loaded.history, journal.history)
+            XCTAssertTrue(loaded.storageLockIsPending)
+        }
         journal.active = nil
         try JSONEncoder.keeper.encode(journal).write(to: journalFile(base.root))
         let h = try Harness(root: base.root)
         defer { h.close() }
+        XCTAssertEqual(Set(try XCTUnwrap(h.engine.journal.setAside).map(\.id)).count, 2)
+        XCTAssertTrue(h.engine.journal.storageLockIsPending)
+        let kept = try keptCopies(base.root).count, repaired = h.engine.journal.setAside
+        h.engine.reloadJournal()
+        XCTAssertEqual(try keptCopies(base.root).count, kept, "repaired once")
+        XCTAssertEqual(h.engine.journal.setAside, repaired)
         try h.store.takeUpSetAside(.init(id: device, name: "Test Pendant"))
         XCTAssertEqual(h.store.journal.active?.peripheral, device)
         XCTAssertTrue(h.store.journal.isSetAside(otherID))
@@ -15756,6 +15783,7 @@ final class SetAsideDownloadTests: XCTestCase, @unchecked Sendable {
         let journal = try crowdedJournal(base)
         let saved = try XCTUnwrap(journal.setAside), active = try XCTUnwrap(journal.active)
         var both = saved[0]
+        both.id = UUID()
         both.peripheral = newID
         let vague = SyncRecord(id: UUID(), peripheral: device, window: nil, started: base.clock.date, batchMayBeActive: true)
         let cases: [(name: String, edit: (inout SyncJournal) -> Void, setAside: [SyncRecord], active: UUID?, chosen: UUID?)] = [

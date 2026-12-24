@@ -119,7 +119,7 @@ enum SyncOrigin: String, Codable { case manual, automatic }
 
 /// Written durably before the batch request and cleared only by a correlated OFF reply.
 struct SyncRecord: Codable, Equatable {
-    let id: UUID
+    var id: UUID
     /// Nil only when an unreadable journal was replaced. Cleanup then needs a chosen Pendant.
     var peripheral: UUID?
     var window: SyncWindow?
@@ -242,8 +242,9 @@ struct SyncJournal: Codable, Equatable {
 
     /// Settles contradictions so that every ID stays blocked exactly once, and reports whether there were any. A possibly
     /// active batch already blocks its ID, and takes the pages from that ID's entry if its own are unknown. Of two
-    /// entries for one ID, the first that names its pages stays. A set-aside ID is not the current Pendant, so it has to
-    /// be chosen, which starts its recovery.
+    /// entries for one ID, the first that names its pages stays. An entry that shares its sync's ID with another record
+    /// gets a new one, because history is matched by it. A set-aside ID is not the current Pendant, so it has to be
+    /// chosen, which starts its recovery.
     mutating func resolveSetAside() -> Bool {
         guard let saved = setAside else { return false }
         let current = active?.batchMayBeActive == true ? active?.peripheral : nil
@@ -256,10 +257,15 @@ struct SyncJournal: Codable, Equatable {
         if let current, active?.window == nil {
             active?.window = saved.first { $0.peripheral == current && $0.window != nil }?.window
         }
+        var used = Set(history.map(\.id) + [active].compactMap { $0?.id }), shared = false
+        for i in kept.indices where !used.insert(kept[i].id).inserted {
+            kept[i].id = UUID()
+            shared = true
+        }
         setAside = kept.isEmpty ? nil : kept
         let chosen = isSetAside(pendant?.id)
         if chosen { pendant = nil }
-        return chosen || kept.count != saved.count
+        return chosen || shared || kept.count != saved.count
     }
 
     var hasValidWindows: Bool {
@@ -423,6 +429,7 @@ final class SyncJournalStore {
 
     /// Reads the set-aside entries one by one, apart from the rest of the journal, so damage in one never costs another
     /// record. A damaged entry whose ID is readable still blocks that ID, as a possibly active batch with unknown pages.
+    /// Only such a repaired entry has no window key, and it never has a start or verified flag.
     static func readSetAside(_ bytes: Data, now: Date) -> (rest: Data, records: [SyncRecord], damaged: Bool) {
         guard var top = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
               let saved = top.removeValue(forKey: "setAside"),
@@ -433,7 +440,9 @@ final class SyncJournalStore {
             let fields = entry as? [String: Any] ?? [:]
             let record = (try? JSONSerialization.data(withJSONObject: fields)).flatMap { try? JSONDecoder.keeper.decode(SyncRecord.self, from: $0) }
             if fields.keys.contains(where: { !SyncRecord.fieldKeys.contains($0) }) { damaged = true }
-            if let record, record.peripheral != nil, record.batchMayBeActive, record.window.map({ $0.oldest <= $0.newest }) != false {
+            let pagesAreValid = record?.window.map { $0.oldest <= $0.newest }
+                ?? (fields["window"] == nil && record?.startConfirmed == nil && record?.verified == nil)
+            if let record, record.peripheral != nil, record.batchMayBeActive, pagesAreValid {
                 records.append(record)
             } else {
                 damaged = true
