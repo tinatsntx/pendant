@@ -646,6 +646,17 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
     #expect(!TodoWriterKey.isReusable("apple/system#todos-0", by: model, hasModel: true))
 }
 
+/// Characterization, not a goal: the same audio saved under two Bluetooth IDs, as on a new iPhone, is two recordings
+/// to the to-do list. Only an equally worded item is recognised across them.
+@Test func characterizationARewordedItemRepeatsForTheSameAudioUnderANewBluetoothID() {
+    let old = todoPassage(4, "x", recording: "old-phone-id:1:e1:10:0").source(quote: "x")
+    let new = todoPassage(4, "x", recording: "new-phone-id:1:e1:10:0").source(quote: "x")
+    let first = TodoDedupe.key("Pack an umbrella"), reworded = TodoDedupe.key("Pack the green umbrella")
+    #expect(TodoDedupe.sameItem(key: first, sources: [old], as: reworded, sources: [old]))
+    #expect(!TodoDedupe.sameItem(key: first, sources: [old], as: reworded, sources: [new]))
+    #expect(TodoDedupe.sameItem(key: first, sources: [old], as: first, sources: [new]))
+}
+
 // MARK: The model: on this iPhone only
 
 /// To-dos' route lists a cloud model and a Mac before the phone, and every switch is open, background too.

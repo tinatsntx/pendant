@@ -276,6 +276,23 @@ private func oneScanWorld(_ items: [String: DateInterval]) -> (FixedTranscriptSo
         #expect(await marks.privateRecordings(among: all).isEmpty)
     }
 
+    /// Characterization, not a goal: what a mark covers today when a new iPhone gives the same Pendant another
+    /// Bluetooth ID and the same pages are saved again under it. The second copy is not Private.
+    @Test func characterizationARecordingMarkMissesTheSameAudioUnderANewBluetoothID() async throws {
+        let (library, support) = library()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let old = "old-phone-id:1:e1:0:0", new = "new-phone-id:1:e1:0:0"
+        let hour = span("2026-12-01T15:00:00Z", "2026-12-01T16:00:00Z")
+        let marks = checking(library, oneScanWorld([old: hour, new: hour]))
+        try library.setPrivate(true, recording: old, lastPage: 0)
+        #expect(await marks.privateRecordings(among: [old, new]) == [old])
+        let items = [old, new].map { SourcedItem(sources: [$0], value: $0) }
+        #expect(await SourceCheck.filter(items, marks: marks).allowedSources == [new])
+        // A day mark goes by time, so it covers both copies.
+        try library.setPrivate(true, day: "2026-12-01", timeZone: chicago)
+        #expect(await marks.privateRecordings(among: [old, new]) == [old, new])
+    }
+
     /// Review item 2: one passage from 23:59:55 to 00:00:10 makes its recording Private when the
     /// second day is marked, though it starts on the first.
     @Test func aPassageAcrossMidnightIsPrivateThroughEitherDay() async throws {
