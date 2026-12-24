@@ -277,6 +277,34 @@ final class SpeakerLabelTests: XCTestCase {
         }
     }
 
+    func testAnExactHalfIsNotMoreThanHalfAfterRounding() throws {
+        var (book, ann, bo) = try pair()
+        try book.label(said(0, 2.448, "first"), as: ann)
+        try book.label(said(0.595, 0.642, "a"), as: bo)
+        try book.label(said(0.936, 2.113, "b"), as: bo)
+        XCTAssertGreaterThan((0.642 - 0.595) + (2.113 - 0.936), 2.448 / 2, "1.224 s each, but not in floating point")
+        XCTAssertNil(book.person(at: said(0, 2.448, "first")))
+        XCTAssertNil(book.person(at: said(0, 2.448, "new")))
+    }
+
+    /// The passage's own label is newer than what it replaced, even if its time can't be read any more.
+    func testADamagedTimeNeverBringsAnOlderNameToItsExactPassage() throws {
+        let file = SpeakerFile(file: try folder().appendingPathComponent("speakers.json"))
+        for removed in [true, false] {
+            for end in [2, 0.1] {
+                var (book, ann, bo) = try pair()
+                try book.label(said(0, 4, "first"), as: ann)
+                try book.label(said(0, 4, "second"), as: removed ? nil : bo)
+                let other = try book.save("Third", isMe: false)
+                if end < 2 { try book.label(said(end, 2, "c"), as: other) }
+                try book.label(said(0, end, "d"), as: ann)
+                try file.write(book)
+                try damageTimes(in: file, to: "?") { $0 == 1 }
+                XCTAssertNil(try file.read().person(at: said(0, 4, "second")), "removed \(removed), \(end) s")
+            }
+        }
+    }
+
     func testNewerLabelsOfTheSamePersonDoNotCountAgainstAnOlderOne() throws {
         var (book, ann, bo) = try pair()
         try book.label(said(0, 4, "old"), as: ann)
@@ -302,7 +330,8 @@ final class SpeakerLabelTests: XCTestCase {
             var people = try ["Ann", "Bo", "Cy"].map { try book.save($0, isMe: false) }
             var timeline = [UUID?](repeating: nil, count: length)
             var labelled: [(from: Int, to: Int, words: String)] = []
-            func passage(_ from: Int, _ to: Int, _ words: String) -> SpeakerPassage { said(Double(from), Double(to), words) }
+            // A fraction, so that sums round.
+            func passage(_ from: Int, _ to: Int, _ words: String) -> SpeakerPassage { said(Double(from) * 0.102, Double(to) * 0.102, words) }
             func majority(_ from: Int, _ to: Int) -> UUID? {
                 Set(timeline[from..<to]).first { id in id != nil && timeline[from..<to].filter { $0 == id }.count * 2 > to - from } ?? nil
             }
@@ -409,6 +438,28 @@ final class SpeakerLabelTests: XCTestCase {
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(book), as: UTF8.self).contains(bo.uuidString))
     }
 
+    /// The older label's transcript was gone before its time could be found, or its time was damaged.
+    func testForgettingKeepsANameReplacedWhoseTimeIsNeverFound() throws {
+        let file = SpeakerFile(file: try folder().appendingPathComponent("speakers.json"))
+        for damaged in [false, true] {
+            var (book, ann, bo) = try pair()
+            try book.label(said(0, 4, "old"), as: ann)
+            if damaged {
+                try file.write(book)
+                try damageTimes(in: file, to: "?") { _ in true }
+                book = try file.read()
+            } else {
+                book = try withoutTimes(book)
+            }
+            book.place(SpeakerTimes())
+            XCTAssertTrue(book.unplaced.isEmpty)
+            try book.label(said(0, 2, "newer"), as: bo)
+            XCTAssertNil(book.person(at: said(0, 4, "old")))
+            book.forget(bo)
+            XCTAssertNil(book.person(at: said(0, 4, "old")), "damaged \(damaged)")
+        }
+    }
+
     func testACancelledLookupStopsAtTheNextTranscript() async throws {
         let dir = try folder()
         let file = SpeakerFile(file: dir.appendingPathComponent("speakers.json"))
@@ -430,7 +481,8 @@ final class SpeakerLabelTests: XCTestCase {
     func testACancelledCallerStopsItsLookupAndGoesNoFurther() async throws {
         let lookups = SpeakerLookups()
         let (started, start) = AsyncStream<Void>.makeStream()
-        let part = SpeakerTimes(times: ["a": try XCTUnwrap(said(0, 1).time)], complete: false)
+        // It finished reading, but its caller had already given up.
+        let part = SpeakerTimes(times: ["a": try XCTUnwrap(said(0, 1).time)])
         var saved: [SpeakerTimes] = []
         let caller = Task { @MainActor in
             try await lookups.run(find: {
@@ -443,7 +495,7 @@ final class SpeakerLabelTests: XCTestCase {
         caller.cancel()
         let result = await caller.result
         XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
-        XCTAssertEqual(saved, [part], "what it found is kept")
+        XCTAssertEqual(saved, [SpeakerTimes(times: part.times, complete: false)], "what it found is kept, and it looks again")
         // Cancelled before it began: it doesn't look at all.
         let late = Task { @MainActor in
             withUnsafeCurrentTask { $0?.cancel() }

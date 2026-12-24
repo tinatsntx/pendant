@@ -95,6 +95,9 @@ struct SpeakerBook: Codable, Equatable {
         placed = saved?.contains(where: \.damaged) == false && (try? values.decode(Bool.self, forKey: .placed)) == true
     }
 
+    /// Sums of times are off by far less than this many seconds, so an exact half stays a half.
+    private static let rounding = 1e-6
+
     func person(at passage: SpeakerPassage) -> Person? {
         var id = labels[passage.id]
         if let time = passage.time {
@@ -103,10 +106,11 @@ struct SpeakerBook: Codable, Equatable {
             // A label or removal for exactly these words holds until newer ones give half the time to anyone else.
             // Then it no longer has more than half, and these words are like any others.
             let known = own != nil || id != nil
-            let newer = spans[(own.map { $0 + 1 } ?? 0)...]
-            let others = known ? shares(of: time, in: newer).filter { $0.key != id }.values.reduce(0, +) : half
-            if others >= half {
-                id = shares(of: time, in: spans[...]).first { $0.key != nil && $0.value > half }?.key
+            // Anything older than the passage's own label can't count, even if that label's time was damaged.
+            let newer = shares(of: time, in: spans[(own.map { $0 + 1 } ?? 0)...])
+            let others = known ? newer.filter { $0.key != id }.values.reduce(0, +) : half
+            if others >= half - Self.rounding {
+                id = newer.first { $0.key != nil && $0.value > half + Self.rounding }?.key
             }
         }
         return people.first { $0.id == id }
@@ -170,8 +174,9 @@ struct SpeakerBook: Codable, Equatable {
         let forgotten = Set(labels.filter { $0.value == id }.keys)
         labels = labels.filter { $0.value != id }
         // Where a forgotten name had replaced someone else's, its time stays without a name instead of going back
-        // to the old one. While older labels wait for their time, any of them might be that one.
-        let waiting = !unplaced.isEmpty
+        // to the old one. While another label has no time, it might be that one, also if its time is never found.
+        let timed = Set(spans.compactMap { $0.time == nil ? nil : $0.key })
+        let waiting = labels.keys.contains { !timed.contains($0) }
         spans = spans.indices.compactMap { index in
             let span = spans[index]
             guard forgotten.contains(span.key), !waiting, let time = span.time else { return span }
@@ -272,7 +277,11 @@ final class SpeakerLookups {
         running[id] = lookup
         let found = await withTaskCancellationHandler { await lookup.value } onCancel: { lookup.cancel() }
         // `stop` took it out: the iPhone locked, and nothing may be written after that.
-        if running.removeValue(forKey: id) != nil, let found { try? save(found) }
+        if running.removeValue(forKey: id) != nil, var found {
+            // It may have been stopped after its last check.
+            if Task.isCancelled { found.complete = false }
+            try? save(found)
+        }
         try Task.checkCancellation()
     }
 
@@ -320,6 +329,7 @@ final class KeeperSpeakers {
     /// names can't be read, so this returns at once and the replacement goes ahead. Throws if the caller was
     /// cancelled.
     func placeOlderLabels() async throws {
+        try Task.checkCancellation()
         guard let file = try? library(),
               let folder = KeeperTranscripts.directory?.appending(path: "recordings", directoryHint: .isDirectory) else { return }
         try await lookups.run(find: { try file.findTimes(in: folder) }, save: { found in try update { $0.place(found) } })
