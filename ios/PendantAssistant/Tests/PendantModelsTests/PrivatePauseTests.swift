@@ -240,7 +240,7 @@ private final class Phone {
         phone.clock.now = later
         phone.recorder.sync(1, 39 * 86_400, 39 * 86_400 + 60)
         #expect(await phone.isPrivate(1))
-        #expect(phone.running?.duration(at: later) == 40 * 86_400)
+        #expect(phone.running?.duration(at: later) == TimeInterval(40 * 86_400))
         phone.resume(later)
         try phone.save()
         #expect(phone.marks.stretches == [finished(0, 40 * 86_400)])
