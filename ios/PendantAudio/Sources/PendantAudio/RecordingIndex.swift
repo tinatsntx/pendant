@@ -70,6 +70,29 @@ public struct RecordingIndex: Sendable {
         try refresh(reporting: nil, progress: progress)
     }
 
+    /// Check just the pages backing a saved transcript while the complete index
+    /// is still opening. These spans are for a local preview, never a recording
+    /// list, a transcription input, an export or a complete privacy clock.
+    public func previewSpans(scope: PageScope, pages range: ClosedRange<UInt32>) throws -> [RecordingPageSpan] {
+        guard UInt64(range.upperBound) - UInt64(range.lowerBound) < 4096,
+              try RecordingTime.backfillComplete(in: source.root) else { throw CoreError.storageFailure }
+        let cursor = pages.makeCursor()
+        var group = RecordingGroups(root: source.root, maximumGap: maximumGap)
+        for index in range {
+            try Task.checkCancellation()
+            guard let entry = try source.archive.committedEntry(scope: scope, index: index),
+                  entry.verified, entry.scope == scope, entry.index == index else { throw CoreError.corruptLedger }
+            // Use the same digest, packet and date checks as a cache miss. No cloud fetch.
+            let (result, _, _) = evaluatePage(entry, saved: [:], legacyPages: nil, cursor: cursor, hasOffloadDir: false)
+            guard case .audio = result else { throw CoreError.storageFailure }
+            group.add(entry, result: result)
+        }
+        let snapshot = group.finish()
+        guard snapshot.issues.isEmpty, !snapshot.recordings.isEmpty,
+              snapshot.recordings.allSatisfy(\.hasTrustedDate) else { throw CoreError.storageFailure }
+        return snapshot.recordings.flatMap(\.pageSpans)
+    }
+
     package func refresh(reporting: @escaping (IndexProgress) -> Void) throws -> Snapshot {
         try refresh(reporting: reporting, progress: nil)
     }

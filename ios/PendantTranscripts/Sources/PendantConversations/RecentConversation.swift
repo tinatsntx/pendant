@@ -52,6 +52,17 @@ public struct RecentConversation: Identifiable, Sendable {
 }
 
 extension ConversationCardReader {
+    /// A bounded first paint, never written to the card cache or summarized by a model.
+    /// Its transcript versions and privacy checks are the same as the full day's.
+    public func preview(_ snapshot: TranscriptDaySnapshot) async throws -> [RecentConversation] {
+        let read = await ConversationDay.read(snapshot, marks: marks, rules: rules)
+        try Task.checkCancellation()
+        let result = read.spans.reversed().map { RecentConversation($0, cached: nil) }
+        guard await store.versions(of: read.recordingIDs) == read.versions,
+              await read.privacyStillHolds(marks) == .unchanged else { throw ConversationCacheError.privacyChanged }
+        return result
+    }
+
     /// No summary prerequisite and no writes. A freshly saved transcript is immediately useful.
     public func recent(on day: String) async throws -> [RecentConversation] {
         let read = try await ConversationDay.read(day, store: store, marks: marks, rules: rules)

@@ -78,6 +78,62 @@ func temporaryDirectory() throws -> URL {
     #expect(try await store.transcript(for: "withheld") != nil)
 }
 
+@Test func timelineListsSavedClipsBeforeSummariesAndPreviewsOnlyTheLatestDatedRecordings() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt,
+                                    hasCalendarDate: { $0.recordingID != "withheld" })
+    let start = Date(timeIntervalSince1970: 1_700_000_000)
+    // Catch-up can recognize yesterday after today's newest clip.
+    for (id, delta) in [("second", 60), ("last", 120), ("other", -86_400), ("first", 0), ("withheld", 180)] {
+        let date = start.addingTimeInterval(Double(delta))
+        try await store.save(words(id, "Synthetic \(id)", at: date),
+                             sourceRevision: RecordingRevision(start: date, duration: 5, revision: "1:2:2"), wallClockAt: nil)
+    }
+    #expect(try await store.daysWithSummaries().isEmpty)
+    #expect(try await store.conversationDays() == [
+        TranscriptCalendarDay(day: "2023-11-14", recordings: 3),
+        TranscriptCalendarDay(day: "2023-11-13", recordings: 1)
+    ])
+    let preview = try await store.latestSnapshot(on: "2023-11-14", limit: 2)
+    #expect(preview.day.passages.map(\.recordingID) == ["second", "last"])
+    #expect(Set(preview.transcripts.keys) == ["second", "last"])
+    #expect(preview.day.summary == nil)
+    #expect(try await store.latestSnapshot(on: "2023-11-14", limit: -1).transcripts.isEmpty)
+    #expect(try await store.latestSnapshot(on: "2023-11-12", limit: 3).day.passages.isEmpty)
+    #expect(try await store.daySnapshot("2023-11-14").day.passages.count == 3)
+    #expect(try await store.transcript(for: "withheld") != nil)
+    #expect(try await store.daysWithSummaries().isEmpty)
+    await #expect(throws: (any Error).self) {
+        _ = try await store.latestSnapshot(on: "../", limit: 3)
+    }
+}
+
+@Test func timelineContentAndProgressHaveIndependentRefreshes() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    var all = await store.updates().makeAsyncIterator()
+    var content = await store.updates(includeStatus: false).makeAsyncIterator()
+    #expect(await all.next() != nil)
+    #expect(await content.next() != nil)
+    var status = try await store.autoTranscriptionStatus()
+    status.queuedCount = 10
+    try await store.saveStatus(status)
+    #expect(await all.next() != nil)
+    // A cancelled consumer drains a buffered signal before it ends; there
+    // must be no content signal buffered solely because of the count.
+    let quiet = Task { () -> Bool in
+        withUnsafeCurrentTask { $0?.cancel() }
+        return await content.next() == nil
+    }
+    #expect(await quiet.value)
+    var speech = await store.updates(includeStatus: false).makeAsyncIterator()
+    #expect(await speech.next() != nil)
+    try await store.save(words("new", "Just saved", at: Date(timeIntervalSince1970: 1_700_000_000)))
+    #expect(await speech.next() != nil)
+}
+
 @Test func backfillRebuildsLegacyDayAndPassageProjectionsOnRelaunch() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }

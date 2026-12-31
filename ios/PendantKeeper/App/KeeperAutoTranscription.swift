@@ -19,8 +19,9 @@ final class RecentSpeechObserver {
         guard engine.protectedDataAvailable, available, engine.archiveReady, engine.recordingDatesComplete,
               !engine.archiveOpening, !engine.exporting, !engine.diskFull, !engine.ioFaulted,
               engine.journalProblem == nil else { return .blocked }
-        // A live batch sets recoveryNeeded until STOP is verified. It must
-        // still block the next clip, even while the previous WAV finishes.
+        // A clean replay can read already committed audio without using the
+        // link. A real recovery, a new capture, STOP or storage work cannot.
+        if engine.localSpeechDuringReplay { return .ready }
         if !engine.linkReadsAllowed { return .betweenClips }
         return engine.recoveryNeeded ? .blocked : .ready
     }
@@ -239,7 +240,7 @@ final class KeeperChargingStart {
 }
 
 /// Scheduling and the speech writer use the same automatic scan when they overlap.
-/// Never reuse a completed read or borrow a snapshot from a view or the privacy index.
+/// Never reuse a completed read between jobs or borrow a snapshot from a view or the privacy index.
 @MainActor
 final class AutomaticSpeechRead<Value: Sendable> {
     @MainActor private final class Flight {
@@ -255,6 +256,14 @@ final class AutomaticSpeechRead<Value: Sendable> {
     }
 
     private var current: Flight?
+
+    /// A privacy reader may wait for an automatic scan already publishing a
+    /// clock. It never lends a view snapshot to the automatic writer.
+    func joinIfRunning(generation: UInt64) async -> Bool {
+        guard let flight = current, flight.generation == generation, !flight.task.isCancelled else { return false }
+        _ = await flight.task.result
+        return true
+    }
 
     func read(generation: UInt64, operation: @escaping @MainActor () async throws -> Value) async throws -> Value {
         try Task.checkCancellation()
@@ -349,6 +358,29 @@ enum KeeperTranscriptionScan {
     }
 }
 
+/// Lives only inside one continuous speech job. Reuse the writer’s own
+/// immutable input while draining more clips from the same archive. A commit,
+/// move, lock/unlock, explicit refresh or a new job requires a fresh scan.
+@MainActor
+final class SpeechJobInput<Value: Sendable> {
+    private var saved: (generation: UInt64, readAt: ContinuousClock.Instant, value: Value)?
+
+    func invalidate() { saved = nil }
+
+    func read(generation: () -> UInt64, usable: () -> Bool, now: ContinuousClock.Instant = .now,
+              scan: () async throws -> Value) async throws -> Value {
+        try Task.checkCancellation()
+        let start = generation()
+        if let saved, saved.generation == start, usable(), now >= saved.readAt,
+           now - saved.readAt < .seconds(15 * 60) { return saved.value }
+        saved = nil
+        let value = try await scan()
+        try Task.checkCancellation()
+        if start == generation(), usable() { saved = (start, now, value) }
+        return value
+    }
+}
+
 #if !SWIFT_PACKAGE
 import PendantAudio
 import PendantTranscripts
@@ -357,8 +389,8 @@ import UIKit
 /// Own one instance alongside the shared KeeperMedia for the current archive.
 @MainActor
 final class KeeperAutoTranscription {
+    typealias Input = SpeechJobInput<RecordingIndex.Snapshot>
     private let media: KeeperMedia
-    private let scans = AutomaticSpeechRead<RecordingIndex.Snapshot>()
     private let store: TranscriptStore
     private let queue: AutoTranscriptionQueue
     private let requestCharging: @MainActor (_ earliest: Date?) throws -> Void
@@ -392,7 +424,7 @@ final class KeeperAutoTranscription {
     }
 
     /// The live pass and iOS background deliveries share one writer with the charging pass.
-    func runRecent(deadline: Date, expiration: ChargingExpiration?, extended: Bool,
+    func runRecent(deadline: Date, expiration: ChargingExpiration?, extended: Bool, input: Input?,
                    mayStartClip: @escaping @MainActor @Sendable () -> Bool,
                    statusChanged: @escaping @MainActor @Sendable (String) -> Void,
                    didSaveClip: @escaping @MainActor @Sendable (Int) -> Void) async throws -> RecentSpeechPass {
@@ -415,7 +447,7 @@ final class KeeperAutoTranscription {
         let failedBefore = await queue.failedClips
         var expired = false
         do {
-            try await process(deadline: deadline, expiration: expiration, recentSince: since,
+            try await process(deadline: deadline, expiration: expiration, recentSince: since, input: input,
                               olderLimit: extended ? 200 : 24, mayStartClip: mayStartClip,
                               statusChanged: statusChanged, didSaveClip: didSaveClip)
         } catch TranscriptionWorkError.deadlineReached {
@@ -456,10 +488,17 @@ final class KeeperAutoTranscription {
     }
 
     private func process(deadline: Date, expiration: ChargingExpiration?, recentSince: Date? = nil,
-                         olderLimit: Int = 24, mayStartClip: @escaping @MainActor @Sendable () -> Bool = { true },
+                         input: Input? = nil, olderLimit: Int = 24, mayStartClip: @escaping @MainActor @Sendable () -> Bool = { true },
                          statusChanged: @escaping @MainActor @Sendable (String) -> Void = { _ in },
                          didSaveClip: @escaping @MainActor @Sendable (Int) -> Void = { _ in }) async throws {
-        let snapshot = try await refresh()
+        let snapshot: RecordingIndex.Snapshot
+        if let input {
+            snapshot = try await input.read(generation: { KeeperArchive.privacyGeneration },
+                usable: { mayStartClip() && KeeperMedia.isUnlocked && media.privacyIndex.current != nil },
+                scan: { try await refresh() })
+        } else {
+            snapshot = try await refresh()
+        }
         // All later input is a local file read. Neither recognition nor summaries
         // enter the archive or an NSFileCoordinator accessor.
         expiration?.finishedReadingArchive()
@@ -496,7 +535,7 @@ final class KeeperAutoTranscription {
         try await KeeperSpeakers.shared.placeOlderLabels()
         // A commit, move, lock or unlock separates readers, even within one sync.
         let generation = KeeperArchive.privacyGeneration
-        return try await scans.read(generation: generation) { try await self.scanArchive() }
+        return try await media.automaticScans.read(generation: generation) { try await self.scanArchive() }
     }
 
     private func scanArchive() async throws -> RecordingIndex.Snapshot {
@@ -511,19 +550,22 @@ final class KeeperAutoTranscription {
                 media.speechPagesChecked = nil
             }
         }
-        let snapshot = try await KeeperTranscriptionScan.scan(
+        let scan = try await KeeperTranscriptionScan.scan(
             read: {
                 try await Self.background {
-                    try index.refresh(progress: { count in
+                    let snapshot = try index.refresh(progress: { count in
                         Task { @MainActor in
                             guard media.speechScanID == scanID else { return }
                             media.speechPagesChecked = max(media.speechPagesChecked ?? 0, count)
                         }
                     })
+                    try Task.checkCancellation()
+                    return KeeperMedia.AudioScan(snapshot)
                 }
             }, finish: media.beginScan(),
             locked: { !UIApplication.shared.isProtectedDataAvailable },
-            unreadablePage: { $0.issues.contains { $0.reason == .unreadablePage } })
+            unreadablePage: { $0.snapshot.issues.contains { $0.reason == .unreadablePage } })
+        let snapshot = scan.snapshot
         media.update(snapshot)
         return snapshot
     }

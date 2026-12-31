@@ -2863,6 +2863,38 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(reads, 3)
     }
 
+    func testSpeechUsesCommittedPagesDuringLongReplayButNeverOpensTheRadioGate() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...33).map { ($0, realPage($0, session: 3)) })
+        h.engine.setStorageForeground(true)
+        try h.store.remember(.init(id: device, name: "Test Pendant"))
+        let library = try XCTUnwrap(h.engine.library)
+        for i in UInt32(1)...32 { _ = try library.ingest(try XCTUnwrap(frames[i]), device: device) }
+        h.engine.reloadJournal()
+        h.engine.refreshSummary()
+        h.engine.setAutoFreeAfterSync(true)
+        XCTAssertTrue(h.engine.autoFreeAfterSync)
+        startSync(h, oldest: 1, newest: 95_232, total: 95_232)
+        func access() -> RecentSpeechObserver.Work.Access {
+            RecentSpeechObserver.access(engine: h.engine, available: true)
+        }
+        XCTAssertEqual(access(), .betweenClips)
+        deliver(h, Array(1...31), override: frames)
+        XCTAssertEqual(access(), .betweenClips)
+        deliver(h, [32], override: frames)
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(access(), .ready)
+        XCTAssertFalse(h.engine.linkReadsAllowed)
+        XCTAssertEqual(RecentSpeechObserver.access(engine: h.engine, available: false), .blocked)
+        deliver(h, [33], override: frames)
+        XCTAssertEqual(access(), .betweenClips, "An actual archive mutation closes the replay exception")
+        h.engine.setProtectedDataAvailable(false)
+        XCTAssertEqual(access(), .blocked)
+        XCTAssertFalse(h.engine.linkReadsAllowed)
+    }
+
     func testSpeechRearmsAfterSyncAndUnlockWithoutAView() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -3190,7 +3222,13 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data([1]).write(to: folder.appending(path: "example"))
         h.engine.refreshSummary()
-        XCTAssertTrue(h.engine.autoFreeEvidenceNotice?.contains("1 pending archive file needs verification") == true)
+        XCTAssertTrue(h.engine.autoFreeEvidenceNotice?.contains("One interrupted file still needs verification") == true)
+        XCTAssertEqual(h.engine.interruptedCopies?.copies, [.unmatched])
+        let commands = h.radio.commands
+        h.engine.inspectInterruptedCopies()
+        XCTAssertEqual(h.engine.interruptedCopies?.matched, 0)
+        XCTAssertNotNil(h.engine.lastCopyInspection)
+        XCTAssertEqual(h.radio.commands, commands, "A local inspection must never start a sync or reclaim storage")
         XCTAssertTrue(h.engine.autoFreeAfterSync)
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appending(path: "example").path))
         h.engine.setAutoFreeAfterSync(false)
@@ -14490,6 +14528,45 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testPendingMismatchDoesNotReplayTheSameFullRangeAfterRelaunch() async throws {
+        try await runAutoFree(.automatic, interrupted: .different)
+    }
+
+    @MainActor
+    func testMismatchHoldRequiresACompleteExactWindowAndAStillUnmatchedCopy() async throws {
+        let services = AutomationSpy()
+        let scheduler = AutoSyncScheduler(services: services)
+        let day = Date(timeIntervalSince1970: 1_800_000_000)
+        let full = SyncWindow(oldest: 10, newest: 95241, session: 12, freePages: 0, totalPages: 95232)
+        var prior = SyncOutcome(id: UUID(), peripheral: device, window: full, started: day - 1800,
+                                finished: day, result: .complete, received: 95232)
+        var review = InterruptedCopyReview(recorder: device, copies: [.page, .unmatched])
+        func deferred(_ elapsed: Double = 3600, window: SyncWindow? = nil) -> Bool {
+            scheduler.deferUnchangedReplay(window ?? full, recorder: device, prior: prior,
+                                            review: review, now: day + elapsed)
+        }
+        XCTAssertFalse(deferred())
+        scheduler.noteInterruptedMismatch(after: prior.id)
+        XCTAssertTrue(deferred())
+        XCTAssertFalse(deferred(-1))
+        XCTAssertFalse(deferred(86400))
+        XCTAssertFalse(deferred(window: SyncWindow(oldest: 10, newest: 95241, session: 12,
+                                                    freePages: 1, totalPages: 95232)))
+        XCTAssertFalse(deferred(window: SyncWindow(oldest: 10, newest: 95241, session: 13,
+                                                    freePages: 0, totalPages: 95232)))
+        prior.received -= 1
+        XCTAssertFalse(deferred())
+        prior.received += 1
+        prior.conflicts = 1
+        XCTAssertFalse(deferred())
+        prior.conflicts = 0
+        for copies: [Archive.PendingCopy] in [[.page, .route], [.inaccessible, .unmatched], []] {
+            review = InterruptedCopyReview(recorder: device, copies: copies)
+            XCTAssertFalse(deferred())
+        }
+    }
+
+    @MainActor
     func testAutoFreeStatusWithoutPendingStillRequiresCurrentBatch() async throws {
         try await runAutoFree(.relaunch, interrupted: .statusOnly)
         try await runAutoFree(.manualFree, interrupted: .statusOnly)
@@ -14664,7 +14741,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
             return
         }
-        let freshNewest = grew ? simNewest + 2 : (scenario == .unlocked ? simNewest : simNewest + 1)
+        let unchanged = scenario == .unlocked || (scenario == .automatic && interrupted == .different)
+        let freshNewest = grew ? simNewest + 2 : (unchanged ? simNewest : simNewest + 1)
         if scenario != .unlocked {
             XCTAssertTrue(acks.isEmpty)
             XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
@@ -14763,6 +14841,31 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(h.engine.phase, .idle)
             XCTAssertTrue(acks.isEmpty, "Unmatched bytes or a stale retry alone must never authorize a write")
             XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Auto-free paused") == true)
+            if scenario == .automatic, interrupted == .different {
+                let outcome = try XCTUnwrap(h.engine.lastOutcome)
+                XCTAssertEqual(services.state.interruptedMismatch, outcome.id)
+                h.close()
+                services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self,
+                    from: JSONEncoder().encode(services.state))
+                h = try Harness(root: root, services: services)
+                h.clock.date = finished + 8 * 3600
+                h.engine.launch()
+                if h.engine.phase == .idle { h.engine.wakeAutomatic(.foreground) }
+                h.radio.send(.found(device, "Synthetic"))
+                h.radio.ready()
+                h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
+                XCTAssertEqual(h.radio.commands, [.status])
+                XCTAssertEqual(h.engine.phase, .idle)
+                XCTAssertEqual(h.engine.journal.history.last?.id, outcome.id)
+                XCTAssertEqual(h.engine.interruptedCopies?.matched, 1)
+                XCTAssertTrue(acks.isEmpty)
+                // A manual repair remains available without changing the switch.
+                h.engine.syncNow()
+                h.radio.send(.found(device, "Synthetic"))
+                h.radio.ready()
+                h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
+                XCTAssertEqual(h.engine.phase, .receiving)
+            }
             return
         }
 
@@ -14803,6 +14906,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(simOldest, 1036)
         if interrupted == .duplicates {
             XCTAssertEqual(h.engine.summary.recoveredPendingFiles, 2)
+            XCTAssertEqual(h.engine.interruptedCopies?.matched, 2)
             XCTAssertNil(h.engine.autoFreeEvidenceNotice)
         }
         if let backgroundAtCommit {

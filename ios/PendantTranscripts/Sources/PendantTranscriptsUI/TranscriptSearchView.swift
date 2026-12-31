@@ -84,7 +84,7 @@ public struct TranscriptSearchView<ResultsAccessory: View>: View {
         state = .searching
         do {
             try await Task.sleep(for: .milliseconds(200))
-            for await _ in await store.updates() {
+            for await _ in await store.updates(includeStatus: false) {
                 try Task.checkCancellation()
                 let results = try await store.search(phrase)
                 try Task.checkCancellation()

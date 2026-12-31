@@ -17,6 +17,7 @@ import UIKit
 final class KeeperMedia: ArchiveConsumer {
     let index: RecordingIndex
     let recordingLibrary = RecordingLibraryLoad()
+    let automaticScans = AutomaticSpeechRead<RecordingIndex.Snapshot>()
     private let transcriptDirectory: URL
     private(set) var transcripts: TranscriptStore?
     private(set) var refreshID = 0
@@ -26,6 +27,7 @@ final class KeeperMedia: ArchiveConsumer {
     private(set) var audioByDay: [String: RecordingDayCoverage] = [:]
     private(set) var latestRecordingStart: Date?
     private var recordings: [String: Recording] = [:]
+    private(set) var undated: [Recording] = []
     /// The privacy index (`KeeperPrivacy.archiveIndex`). Scans tell it how they ended so it can judge
     /// Private days; it never changes which recordings a list, Transcribe or scheduling sees: each of
     /// them uses its own scan, as on `main` (review of 808ec7d, Codex finding 1).
@@ -78,6 +80,7 @@ final class KeeperMedia: ArchiveConsumer {
 
     func update(_ snapshot: RecordingIndex.Snapshot) {
         recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
+        undated = snapshot.recordings.filter { !$0.hasTrustedDate }.sorted { $0.id < $1.id }
         audioByDay = snapshot.audioByDay
         latestRecordingStart = snapshot.recordings.first?.calendarStart
         hasIndexed = true
@@ -106,6 +109,17 @@ final class KeeperMedia: ArchiveConsumer {
         active?.recordingLibrary.invalidate()
     }
 
+    /// Build the page clock beside the background scan. Constructing and
+    /// sorting hundreds of thousands of page spans cannot occupy the UI thread.
+    struct AudioScan: Sendable {
+        let snapshot: RecordingIndex.Snapshot
+        let clock: ArchivePageClock
+        nonisolated init(_ snapshot: RecordingIndex.Snapshot) {
+            self.snapshot = snapshot
+            clock = KeeperMedia.pageClock(snapshot)
+        }
+    }
+
     /// Call before a scan of the archive starts, for the privacy index only. Returns what to call when it
     /// ends, with its snapshot or with nil when it failed; that says how the index took it
     /// (`ArchivePageIndex.finish`). A cancelled scan is abandoned instead: the caller does not call it.
@@ -114,14 +128,14 @@ final class KeeperMedia: ArchiveConsumer {
     /// ran. Pages it could not read do not reject it: the privacy index records them, and only
     /// transcripts that touch them are refused. The outcome only says whether the scan was published to
     /// the privacy index: the caller always goes on with its own snapshot, as on `main`.
-    func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> ArchivePageIndex.ScanOutcome {
+    func beginScan() -> @MainActor (AudioScan?) -> ArchivePageIndex.ScanOutcome {
         let startedUnlocked = Self.isUnlocked
         let changesAtStart = Self.protectedDataChanges
         let index = privacyIndex
         let scan = index.beginScan()
-        return { snapshot in
+        return { result in
             let unlockedThroughout = startedUnlocked && Self.isUnlocked && Self.protectedDataChanges == changesAtStart
-            return index.finish(scan, clock: snapshot.map(Self.pageClock), unlockedThroughout: unlockedThroughout)
+            return index.finish(scan, clock: result?.clock, unlockedThroughout: unlockedThroughout)
         }
     }
 
@@ -182,9 +196,11 @@ final class KeeperMedia: ArchiveConsumer {
 
     private static func scanForPrivacy() async {
         guard let media = active else { return }
+        _ = await media.automaticScans.joinIfRunning(generation: KeeperArchive.privacyGeneration)
+        guard !Task.isCancelled, media.privacyIndex.current == nil else { return }
         let finish = media.beginScan()
         let index = media.index
-        let worker = Task.detached(priority: .userInitiated) { try index.refresh() }
+        let worker = Task.detached(priority: .userInitiated) { try AudioScan(index.refresh()) }
         do {
             let snapshot = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
             _ = finish(snapshot)
@@ -197,10 +213,6 @@ final class KeeperMedia: ArchiveConsumer {
 
     func includesCalendarStart(_ date: Date) -> Bool {
         recordings.values.contains { $0.calendarStart == date }
-    }
-
-    var undated: [Recording] {
-        recordings.values.filter { !$0.hasTrustedDate }.sorted { $0.id < $1.id }
     }
 
     func recording(id: String) -> Recording? { recordings[id] }
@@ -230,20 +242,23 @@ struct KeeperLibraryTab: View {
     @State private var handoff: HandoffRequest?
     /// What Today says about its last pull (`TodayPullTracker`).
     @State private var pull = TodayPullTracker()
+    @State private var savedStore: TranscriptStore?
 
     init(section: Section) { self.section = section }
 
     var body: some View {
         NavigationStack(path: $path) {
-            if let media = automation.media {
-                root(media)
+            let media = automation.media
+            let libraryStore = media?.transcripts ?? savedStore
+            if media != nil || (section == .today && libraryStore != nil && automation.problem == nil) {
+                root(media, store: libraryStore)
                     .navigationDestination(for: Destination.self) { destination in
                         switch destination {
                         case let .search(query):
-                            if let store = media.transcripts {
+                            if let store = libraryStore {
                                 TranscriptSearchView(store: store, query: query, onSelect: { id, offset in
                                     path.append(Destination.searchHit(id, offset))
-                                }, recordingDate: { media.recording(id: $0)?.calendarStart }) { query, _ in
+                                }, recordingDate: { media?.recording(id: $0)?.calendarStart }) { query, _ in
                                     if KeeperFeatures.transcriptExport {
                                         AskAppsMenu(selection: .search(query: query))
                                     }
@@ -255,7 +270,7 @@ struct KeeperLibraryTab: View {
                         case let .passage(id, offset):
                             KeeperPassageDestination(recordingID: id, offset: offset)
                         case let .searchHit(id, offset):
-                            if !media.hasIndexed, let store = media.transcripts {
+                            if media?.hasIndexed != true, let store = libraryStore {
                                 SavedSearchPassage(store: store, id: id, offset: offset)
                             } else {
                                 KeeperPassageDestination(recordingID: id, offset: offset)
@@ -273,7 +288,7 @@ struct KeeperLibraryTab: View {
                         case let .passage(id, offset):
                             KeeperPassageDestination(recordingID: id, offset: offset)
                         case let .search(words):
-                            if let store = media.transcripts {
+                            if let store = libraryStore {
                                 TranscriptSearchView(store: store, query: words, onSelect: openPassage)
                                     .navigationTitle("Search Transcripts")
                             } else {
@@ -289,6 +304,17 @@ struct KeeperLibraryTab: View {
                 KeeperLibraryUnavailable()
                     .pauseBar(shown: section == .today)
             }
+        }
+        // Open the existing transcript library independently of the raw page
+        // scan. Never create a second store, or read through a failed recovery.
+        .task(id: scenePhase) {
+            guard section == .today, scenePhase == .active, automation.media == nil,
+                  KeeperMedia.isUnlocked, automation.problem == nil else { return }
+            let existing = await Task.detached(priority: .userInitiated) {
+                try? KeeperTranscripts.existingStore()
+            }.value
+            guard !Task.isCancelled, KeeperMedia.isUnlocked, automation.media == nil else { return }
+            savedStore = existing
         }
         .onChange(of: scenePhase) { _, phase in
             // A Shortcut may have saved an AI note while Keeper was in the background. Both library tabs
@@ -323,10 +349,10 @@ struct KeeperLibraryTab: View {
         return { [binding = $handoff] request in binding.wrappedValue = request }
     }
 
-    @ViewBuilder private func root(_ media: KeeperMedia) -> some View {
+    @ViewBuilder private func root(_ media: KeeperMedia?, store: TranscriptStore?) -> some View {
         switch section {
         case .today:
-            if let store = media.transcripts {
+            if let store {
                 // Extra days: those with AI notes, and those with imported Limitless history in Today's own zone
                 // (phase 6a-2), including days with no Keeper recordings. A search lists the days whose notes or
                 // history hold the phrase; each index is searched apart.
@@ -340,11 +366,11 @@ struct KeeperLibraryTab: View {
                                             privacyRevision: aiState.privacyRevision, privacyReadable: aiState.privacyReadable),
                           searchTranscripts: { path.append(Destination.search($0)) },
                           recent: { AnyView(Group {
-                              RecentConversations(store: store, refresh: media.refreshID)
+                              RecentConversations(store: store, refresh: media?.refreshID ?? -1)
                               TodayAskEntry(privacyRevision: aiState.privacyRevision, openStarred: { path.append(Destination.starred) },
                                             openHistory: { path.appendLimitlessHistory() },
                                             openRecaps: { path.append(RecapRoute.history) })
-                              if !media.undated.isEmpty {
+                              if let media, !media.undated.isEmpty {
                                   SwiftUI.Section(Recording.unknownDateLabel) {
                                       NavigationLink {
                                           List(media.undated) { recording in
@@ -361,6 +387,9 @@ struct KeeperLibraryTab: View {
                                   }
                               }
                           }) },
+                          savedDay: { day in
+                              AnyView(RecentConversations(store: store, refresh: media?.refreshID ?? -1, earlierDay: day))
+                          },
                           listedDayAccessory: { listed in
                     KeeperDayAccessory(listed: listed)
                     HistoryDaySection(day: listed.day)
@@ -374,7 +403,7 @@ struct KeeperLibraryTab: View {
                     MeetingDetail(store: store, route: route, play: openPassage)
                 }
                 .navigationDestination(for: ConversationDayRoute.self) { date in
-                    List { RecentConversations(store: store, refresh: media.refreshID, earlierDay: date.day) }
+                    List { RecentConversations(store: store, refresh: media?.refreshID ?? -1, earlierDay: date.day) }
                         .navigationTitle("Conversations")
                 }
                 // A running privacy interval always has a visible way to resume.
@@ -392,16 +421,18 @@ struct KeeperLibraryTab: View {
                     .pauseBar(shown: true)
             }
         case .recordings:
-            RecordingsView(index: media.index, refreshID: media.refreshID, load: media.recordingLibrary,
-                           onRefresh: media.update) { recording, index in
-                KeeperRecordingDetail(recording: recording, index: index, transcripts: media.transcripts)
-            }
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    NavigationLink(value: Destination.search("")) {
-                        Label("Search", systemImage: "magnifyingglass")
+            if let media {
+                RecordingsView(index: media.index, refreshID: media.refreshID, load: media.recordingLibrary,
+                               onRefresh: media.update) { recording, index in
+                    KeeperRecordingDetail(recording: recording, index: index, transcripts: media.transcripts)
+                }
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        NavigationLink(value: Destination.search("")) {
+                            Label("Search", systemImage: "magnifyingglass")
+                        }
+                        .disabled(media.transcripts == nil)
                     }
-                    .disabled(media.transcripts == nil)
                 }
             }
         }
@@ -426,8 +457,9 @@ struct KeeperLibraryTab: View {
         }
     }
 
-    /// The running sync's status while one runs, else the last pull's note (`TodayPullTracker.status`).
+    /// Only a deliberate pull needs a progress strip. Routine sync belongs in Pendant (`TodayPullTracker.status`).
     private var todaySyncStatus: String? {
+        guard pull.awaitingOutcome || pull.note != nil else { return nil }
         if let status = engine.todayTransferStatus { return status }
         return pull.status(idle: engine.phase == .idle, choosing: engine.phase == .choosing, canSync: engine.canSync,
                            exportWaiting: engine.syncWaitsForExport, engineStatus: engine.syncStatusMessage)

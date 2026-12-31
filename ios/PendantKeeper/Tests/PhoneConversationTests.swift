@@ -8,9 +8,47 @@ final class PhoneConversationTests: XCTestCase {
         return try String(contentsOf: root.appendingPathComponent("App/" + file), encoding: .utf8)
     }
 
+    @MainActor
+    func testContinuousSpeechReusesOnlyItsOwnStableScan() async throws {
+        let input = SpeechJobInput<Int>()
+        var generation: UInt64 = 7
+        var unlocked = true
+        var reads = 0
+        let start = ContinuousClock.now
+        func pass(_ elapsed: Int, changeDuringRead: Bool = false) async throws -> Int {
+            try await input.read(generation: { generation }, usable: { unlocked },
+                                 now: start.advanced(by: .seconds(elapsed))) {
+                reads += 1
+                if changeDuringRead { generation += 1 }
+                return reads
+            }
+        }
+        let first = try await pass(0)
+        let next = try await pass(60)
+        XCTAssertEqual([first, next], [1, 1])
+        let expired = try await pass(900)
+        XCTAssertEqual(expired, 2)
+        generation += 1
+        let interrupted = try await pass(910, changeDuringRead: true)
+        let afterChange = try await pass(911)
+        XCTAssertEqual([interrupted, afterChange], [3, 4])
+        unlocked = false
+        let locked = try await pass(912)
+        unlocked = true
+        let afterLock = try await pass(913)
+        XCTAssertEqual([locked, afterLock], [5, 6])
+        input.invalidate()
+        let fresh = try await pass(914)
+        XCTAssertEqual(fresh, 7)
+        let other = SpeechJobInput<Int>()
+        let secondJob = try await other.read(generation: { generation }, usable: { true }) { 8 }
+        XCTAssertEqual(secondJob, 8)
+    }
+
     func testMeetingSetupHasWorkingDestinationsAndSeparateTVControls() throws {
         let today = try app("RecentConversations.swift")
-        XCTAssertTrue(today.contains("MeetingSetupRows"))
+        XCTAssertFalse(today.contains("MeetingSetupRows"))
+        XCTAssertTrue(try app("KeeperViews.swift").contains("MeetingSetupRows"))
         XCTAssertTrue(today.contains("ChatGPTAccountGuide()"))
         XCTAssertFalse(today.contains("ChatGPT & TV mode"))
         XCTAssertFalse(today.contains("Settings → Apple Intelligence & Siri → ChatGPT"))
@@ -59,7 +97,14 @@ final class PhoneConversationTests: XCTestCase {
     func testLatestConversationSkipsEmptySummaryDaysWithThePrivacyCheckedReader() throws {
         let screen = try app("RecentConversations.swift")
         let fallback = try XCTUnwrap(screen.components(separatedBy: "for day in olderDays {").dropFirst().first)
-        let loop = try XCTUnwrap(fallback.components(separatedBy: "fallback = day").first)
+        let loop = try XCTUnwrap(fallback.components(separatedBy: "result.append(group)").first)
+        XCTAssertTrue(screen.contains("let saved = try await store.conversationDays()"))
+        XCTAssertTrue(screen.contains("store.updates(includeStatus: false)"))
+        XCTAssertFalse(screen.contains("store.daysWithSummaries()"))
+        XCTAssertTrue(screen.contains("allowsUnmarkedPreview()"))
+        XCTAssertTrue(screen.contains("privacy.marks.handoffRevision() == revision"))
+        XCTAssertTrue(screen.contains("partial.current != nil"))
+        XCTAssertTrue(screen.contains("KeeperMedia.protectedDataChanges == changes"))
         XCTAssertTrue(loop.contains("guard !Task.isCancelled, read == key else { return }"))
         XCTAssertTrue(loop.contains("try await reader.recent(on: day)"))
         XCTAssertTrue(loop.contains("guard !conversations.isEmpty else { continue }"))

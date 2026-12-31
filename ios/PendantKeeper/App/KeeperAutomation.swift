@@ -104,7 +104,7 @@ final class KeeperAutomation {
         else if access == .betweenClips { waitForSync(engine) }
     }
 
-    /// No clip can start while a sync or storage check uses the archive. Pausing the longer run doesn't cancel
+    /// No clip can start while the archive is changing. Pausing the longer run doesn't cancel
     /// the writer. A clip it is still recognizing gets UIKit's short grace period, as on any app switch.
     private func waitForSync(_ engine: SyncEngine) {
         catchUp.waitForSync { [weak self] in
@@ -209,9 +209,10 @@ final class KeeperAutomation {
             guard !Task.isCancelled else { return }
             do {
                 var retried = false
+                let input = KeeperAutoTranscription.Input()
                 while canReadRecent(engine) {
                     try Task.checkCancellation()
-                    let pass = try await processRecent(auto, engine: engine, deadline: .now + 4 * 60, expiration: nil)
+                    let pass = try await processRecent(auto, engine: engine, deadline: .now + 4 * 60, expiration: nil, input: input)
                     try Task.checkCancellation()
                     succeeded = true
                     let active = UIApplication.shared.applicationState == .active
@@ -223,6 +224,7 @@ final class KeeperAutomation {
                                                   outOfSpace: pass.outOfSpace, saved: catchUp.savedCount))
                         break
                     }
+                    if recentRequested || pass.failed || pass.outOfSpace { input.invalidate() }
                     recentRequested = false
                     retried = !pass.progressed
                     await Task.yield()
@@ -292,7 +294,7 @@ final class KeeperAutomation {
         RecentWake.decision(fault: engine.diskFull || engine.journalProblem != nil ||
                                 (engine.recoveryNeeded && !engine.isBusy),
                             unlocked: KeeperMedia.isUnlocked,
-                            busy: occupied || !engine.linkReadsAllowed || engine.exporting)
+                            busy: occupied || (!engine.linkReadsAllowed && !engine.localSpeechDuringReplay) || engine.exporting)
     }
 
     func retryBlockedWake(_ engine: SyncEngine) {
@@ -338,13 +340,13 @@ final class KeeperAutomation {
     }
 
     private func processRecent(_ auto: KeeperAutoTranscription, engine: SyncEngine, deadline: Date,
-                               expiration: ChargingExpiration?) async throws -> RecentSpeechPass {
+                               expiration: ChargingExpiration?, input: KeeperAutoTranscription.Input? = nil) async throws -> RecentSpeechPass {
         recentRunning = true
         recentStatus = Self.checkingRecordings
         let generation = recentGeneration
         let speechDeadline = deadline.addingTimeInterval(-45)
         let pass = try await auto.runRecent(deadline: speechDeadline, expiration: expiration,
-            extended: catchUp.running, mayStartClip: { self.canReadRecent(engine) },
+            extended: catchUp.running, input: input, mayStartClip: { self.canReadRecent(engine) },
             statusChanged: { status in
                 guard !Task.isCancelled, generation == self.recentGeneration else { return }
                 self.recentStatus = status
@@ -364,7 +366,7 @@ final class KeeperAutomation {
         }
         recentStatus = pass.message
         guard let store = media?.transcripts, let privacy = KeeperPrivacy.shared,
-              canReadRecent(engine), Date() < deadline else { return pass }
+              canReadRecent(engine), engine.linkReadsAllowed, Date() < deadline else { return pass }
         let days = Set(Meetings.days(await store.timeZone))
         let support = try SyncJournalStore.defaultDirectory()
         let cards = ConversationGenerator(store: store, cache: ConversationCache(support: support),
