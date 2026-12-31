@@ -125,16 +125,21 @@ public enum MeetingSignal {
     /// commitment. Check the sentence, so a separate reply can still count.
     private static func hostAnnouncement(_ line: String) -> Bool {
         guard line.contains(" we ll ") || line.contains(" we will "), !line.contains(" i ") else { return false }
-        if line.contains(" coming up next ") || line.contains(" stay tuned ") { return true }
-        // A break or a guest can also be part of an ordinary shared plan.
+        let handoff = line.contains(" coming up next ") || line.contains(" stay tuned ")
+        guard handoff || line.contains(" after the break ") else { return false }
+        // Require a handoff and presenter language in the same sentence.
+        // A guest, a break or a forecast can also belong to a work meeting.
         if line.contains(" our next guest ") {
             return ["talk to", "talk with", "speak to", "welcome", "introduce", "meet", "be joined by"].contains { verb in
                 line.contains(" we ll " + verb + " ") || line.contains(" we will " + verb + " ")
             }
         }
-        return line.contains(" after the break ") &&
-            [" the highlights ", " the forecast ", " the headlines ", " our coverage ", " more on this story "]
-                .contains(where: line.contains)
+        let addressingAudience = [" we ll show you ", " we will show you ", " we ll bring you ", " we will bring you "]
+            .contains(where: line.contains)
+        let broadcastTopic = [" the highlights ", " the forecast ", " the headlines ", " our coverage ",
+                              " more on this story ", " the latest ", " live footage ", " the news "]
+            .contains(where: line.contains)
+        return addressingAudience && broadcastTopic
     }
 
     /// Reject dangling auxiliaries, predictions and missing objects, including when the model rewrites them.

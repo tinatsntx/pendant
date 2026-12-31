@@ -242,6 +242,25 @@ func concreteActionsRemainAvailable(_ line: String) {
     }
 }
 
+@Test(arguments: ["After the break we will finalize the forecast.",
+                  "After the break we'll go over the headlines.",
+                  "We’ll review the highlights after the break.",
+                  "We'll meet our next guest at noon.",
+                  "Stay tuned, we'll send the address tonight."])
+func workPlansStayPersonalEvenWithBackgroundSound(_ plan: String) {
+    var tv = MeetingSignal.SoundEvidence()
+    var music = MeetingSignal.SoundEvidence()
+    for second in 0...1 {
+        tv.observe("television", confidence: 0.97, second: second)
+        music.observe("music", confidence: 0.97, second: second)
+    }
+    #expect(MeetingSignal.commitment(plan))
+    #expect(MeetingSignal.isPersonalReply(plan))
+    #expect(!tv.supportsPlayback(plan))
+    #expect(!music.supportsPlayback(plan))
+    #expect(TodoExtraction.extractive(sentence: plan, passage: todoPassage(0, plan), timeZone: todoZone) != nil)
+}
+
 @Test func personalPromisesAfterEverydayThanksReachCommitmentSearch() async throws {
     let world = AskWorld()
     world.index.add(askID(10), day: world.today, ["Thanks for watching the kids. I will pay you on Friday."])
