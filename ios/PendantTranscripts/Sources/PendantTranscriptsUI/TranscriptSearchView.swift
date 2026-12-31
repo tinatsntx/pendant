@@ -11,14 +11,17 @@ public struct TranscriptSearchView<ResultsAccessory: View>: View {
 
     private let store: TranscriptStore
     private let onSelect: (String, TimeInterval) -> Void
+    private let recordingDate: (String) -> Date?
     private let resultsAccessory: (String, [TranscriptSearchHit]) -> ResultsAccessory
     @State private var query = ""
     @State private var state = SearchState.idle
 
     public init(store: TranscriptStore, query: String = "", onSelect: @escaping (String, TimeInterval) -> Void,
+                recordingDate: @escaping (String) -> Date? = { _ in nil },
                 @ViewBuilder resultsAccessory: @escaping (String, [TranscriptSearchHit]) -> ResultsAccessory) {
         self.store = store
         self.onSelect = onSelect
+        self.recordingDate = recordingDate
         self.resultsAccessory = resultsAccessory
         _query = State(initialValue: query)
     }
@@ -33,12 +36,32 @@ public struct TranscriptSearchView<ResultsAccessory: View>: View {
             case .results(let hits) where hits.isEmpty:
                 ContentUnavailableView.search(text: query)
             case .results(let hits):
-                List(hits.indices, id: \.self) { index in
-                    let hit = hits[index]
-                    Button { onSelect(hit.recordingID, hit.offsetSeconds) } label: {
-                        TranscriptRow(offset: hit.offsetSeconds, text: hit.snippet)
+                // Keep the search index's relevance order. A recording can
+                // have several matches, including more than one per passage.
+                let groups = Dictionary(grouping: hits, by: \.recordingID)
+                let order = hits.map(\.recordingID).reduce(into: [String]()) { ids, id in
+                    if !ids.contains(id) { ids.append(id) }
+                }
+                List {
+                    ForEach(order.indices, id: \.self) { position in
+                        let id = order[position]
+                        let matches = groups[id] ?? []
+                        Section {
+                            ForEach(matches.indices, id: \.self) { index in
+                                let hit = matches[index]
+                                Button { onSelect(hit.recordingID, hit.offsetSeconds) } label: {
+                                    TranscriptRow(offset: hit.offsetSeconds, text: hit.snippet)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        } header: {
+                            if let date = recordingDate(id) {
+                                Text(date.formatted(date: .abbreviated, time: .shortened))
+                            } else {
+                                Text("Recording \(position + 1)")
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
             case .failed(let detail):
                 ContentUnavailableView("Search Unavailable", systemImage: "exclamationmark.circle", description: Text(detail))
@@ -61,9 +84,12 @@ public struct TranscriptSearchView<ResultsAccessory: View>: View {
         state = .searching
         do {
             try await Task.sleep(for: .milliseconds(200))
-            let results = try await store.search(phrase)
-            try Task.checkCancellation()
-            state = .results(results)
+            for await _ in await store.updates() {
+                try Task.checkCancellation()
+                let results = try await store.search(phrase)
+                try Task.checkCancellation()
+                state = .results(results)
+            }
         } catch is CancellationError {
             return
         } catch {

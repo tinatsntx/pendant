@@ -87,6 +87,7 @@ final class KeeperAutomation {
         if recentJob == nil { retryRecent() }
     }
 
+    static let checkingRecordings = "Checking saved recordings…"
     private(set) var recentStatus: String?
     private(set) var recentRetry = 0
     private(set) var recentRunning = false
@@ -339,11 +340,18 @@ final class KeeperAutomation {
     private func processRecent(_ auto: KeeperAutoTranscription, engine: SyncEngine, deadline: Date,
                                expiration: ChargingExpiration?) async throws -> RecentSpeechPass {
         recentRunning = true
-        recentStatus = "Transcribing on this iPhone…"
+        recentStatus = Self.checkingRecordings
+        let generation = recentGeneration
         let speechDeadline = deadline.addingTimeInterval(-45)
         let pass = try await auto.runRecent(deadline: speechDeadline, expiration: expiration,
             extended: catchUp.running, mayStartClip: { self.canReadRecent(engine) },
+            statusChanged: { status in
+                guard !Task.isCancelled, generation == self.recentGeneration else { return }
+                self.recentStatus = status
+            },
             didSaveClip: { remaining in
+                guard !Task.isCancelled, generation == self.recentGeneration else { return }
+                self.recentStatus = "Transcript saved · \(remaining.formatted()) waiting"
                 if UIApplication.shared.applicationState == .background { self.lastBackgroundSave = Date() }
                 self.catchUp.saved(remaining: remaining)
                 self.finishSpeechRefresh()

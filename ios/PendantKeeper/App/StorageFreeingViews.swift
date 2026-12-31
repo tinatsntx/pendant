@@ -11,6 +11,7 @@ struct StorageFreeingSettings: View {
     let ownerWantsAutomatic: Bool
     let canStartTrial: Bool
     let canFreeBacklog: Bool
+    let manualFreeBlock: String?
     let isFreeingBacklog: Bool
     let backlogFreed: Int?
     let backlogTarget: Int?
@@ -51,6 +52,9 @@ struct StorageFreeingSettings: View {
                         .foregroundStyle(.secondary)
                 }
                 Button("Stop freeing", role: .destructive, action: stopBacklogFree)
+            } else if let manualFreeBlock {
+                Label(manualFreeBlock, systemImage: "exclamationmark.triangle").font(.footnote)
+                Text("Use Sync on the Pendant tab to check for new recordings.").font(.footnote)
             } else {
                 Button("Free space on Pendant") { confirmingBacklog = true }
                     .buttonStyle(.borderedProminent)

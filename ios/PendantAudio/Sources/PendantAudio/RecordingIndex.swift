@@ -32,7 +32,9 @@ public struct RecordingIndex: Sendable {
     private let derivedRoot: URL
     private let maximumGap: TimeInterval
     private let bluetoothIDs: BluetoothIDOrder
-    private let cacheMemo = CacheMemo()
+    // UI, speech and privacy readers need independent snapshots. Keep only one
+    // set of scan buffers active per open index, including copies of this value.
+    private let scanLock = NSLock()
 
     /// Uses the caller's open archive. The derived directory is created on demand.
     /// The maximum gap is measured between consecutive page timestamps in seconds.
@@ -73,13 +75,19 @@ public struct RecordingIndex: Sendable {
     }
 
     private func refresh(reporting: ((IndexProgress) -> Void)?, progress: ((Int) -> Void)?) throws -> Snapshot {
+        try Task.checkCancellation()
+        scanLock.lock()
+        defer { scanLock.unlock() }
+        try Task.checkCancellation()
         guard try RecordingTime.backfillComplete(in: source.root) else { throw CoreError.storageFailure }
         reporting?(.readingLedger(entries: 0))
         let directory = try workingDirectory()
         let cacheDirectory = directory.appending(path: "page-index", directoryHint: .isDirectory)
         guard try resolvedDestination(cacheDirectory).path == cacheDirectory.path else { throw AudioError.unsafeLocation }
         let legacyURL = directory.appending(path: "index.json")
-        let legacy = readCache(at: legacyURL)
+        // A large monolithic derived cache costs more to decode than to rebuild.
+        // The original pages and the current per-batch checkpoints are unaffected.
+        let legacy = readCache(at: legacyURL, maximumSize: 4 * 1024 * 1024)
         var entries: [LedgerEntry] = []
         try source.forEachEntry {
             try Task.checkCancellation()
@@ -132,7 +140,7 @@ public struct RecordingIndex: Sendable {
             // reuses one DirectoryCursor across many batches (fewer barrier syncs and directory opens)
             // while keeping checkpoints deterministic and cancellation responsive between waves.
             let workerCount = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount))
-            let batchesPerWave = workerCount * 32
+            let batchesPerWave = workerCount * 4
             var waveStart = 0
             var completed = 0
             let allEntries = entries
@@ -153,27 +161,31 @@ public struct RecordingIndex: Sendable {
                         if worker == 0 && Task.isCancelled { cancelFlag.set() }
                         if cancelFlag.isSet { return }
                         let range = waveSlice[slot]
-                        let cacheURL = cacheDirectory.appending(path: range.batch.filename)
-                        let saved = self.readCache(at: cacheURL)?.pages ?? [:]
-                        var verified: [String: CachedPage] = [:]
-                        var outcomes: [ScannedPage] = []
-                        outcomes.reserveCapacity(range.end - range.start)
-                        for offset in range.start..<range.end {
-                            if worker == 0 && (offset - range.start) & 31 == 0 && Task.isCancelled { cancelFlag.set() }
-                            if cancelFlag.isSet { return }
-                            let entry = allEntries[offset]
-                            let (outcome, inCloud, cached) = self.evaluatePage(
-                                entry, saved: saved, legacyPages: legacyPages,
-                                cursor: dirCursor, hasOffloadDir: hasOffloadDir
-                            )
-                            if let cached { verified[entry.rawPath] = cached }
-                            outcomes.append((outcome, inCloud, cached?.packetlessLayout))
-                        }
-                        if cancelFlag.isSet { return }
-                        let changes = verified.filter { saved[$0.key] != $0.value }
                         do {
-                            try self.saveCheckpoint(changes, at: cacheURL)
-                            results.store(slot, outcomes: outcomes)
+                            // GCD workers and the caller can live for the full scan. Release
+                            // Foundation's temporary file objects after each 128-page batch.
+                            try autoreleasepool {
+                                let cacheURL = cacheDirectory.appending(path: range.batch.filename)
+                                let saved = self.readCache(at: cacheURL)?.pages ?? [:]
+                                var changes: [String: CachedPage] = [:]
+                                var outcomes: [ScannedPage] = []
+                                outcomes.reserveCapacity(range.end - range.start)
+                                for offset in range.start..<range.end {
+                                    if worker == 0 && (offset - range.start) & 31 == 0 && Task.isCancelled { cancelFlag.set() }
+                                    if cancelFlag.isSet { return }
+                                    let entry = allEntries[offset]
+                                    let (outcome, inCloud, cached) = self.evaluatePage(
+                                        entry, saved: saved, legacyPages: legacyPages,
+                                        cursor: dirCursor, hasOffloadDir: hasOffloadDir
+                                    )
+                                    if let cached, saved[entry.rawPath] != cached { changes[entry.rawPath] = cached }
+                                    let date = RecordingGroups.trustedDate(entry, result: outcome, root: self.pages.root)
+                                    outcomes.append((outcome, inCloud, cached?.packetlessLayout, date))
+                                }
+                                if cancelFlag.isSet { return }
+                                try self.saveCheckpoint(changes, at: cacheURL)
+                                results.store(slot, outcomes: outcomes)
+                            }
                         } catch {
                             results.storeError(slot, error: error)
                             cancelFlag.set()
@@ -182,13 +194,15 @@ public struct RecordingIndex: Sendable {
                     }
                 }
                 try Task.checkCancellation()
+                if let error = results.firstError { throw error }
                 for slot in 0..<waveSlice.count {
-                    if let error = results.error(at: slot) { throw error }
                     guard let outcomes = results.outcomes(at: slot) else { throw CancellationError() }
                     let range = waveSlice[slot]
-                    for (i, offset) in (range.start..<range.end).enumerated() {
-                        let (outcome, inCloud, layout) = outcomes[i]
-                        grouping.add(allEntries[offset], result: outcome, inCloud: inCloud, layout: layout)
+                    autoreleasepool {
+                        for (i, offset) in (range.start..<range.end).enumerated() {
+                            let (outcome, inCloud, layout, date) = outcomes[i]
+                            grouping.add(allEntries[offset], result: outcome, inCloud: inCloud, layout: layout, pageDate: date)
+                        }
                     }
                     completed += range.end - range.start
                 }
@@ -259,27 +273,18 @@ public struct RecordingIndex: Sendable {
             let cache = Cache(version: Cache.current, interpretation: FlashPage.interpretationRevision, pages: merged)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(cache).write(to: url, options: .atomic)
-            cacheMemo.invalidate(url.path)
         }
     }
 
-    private func readCache(at url: URL) -> Cache? {
+    // Each sorted scan consumes a checkpoint once. Retaining all decoded
+    // dictionaries here kept an extra copy of the whole archive between scans.
+    private func readCache(at url: URL, maximumSize: Int = 4 * 1024 * 1024) -> Cache? {
         var info = stat()
         guard lstat(url.path, &info) == 0,
-              let stamp = try? ArchivePages.FileStamp(stat: info, maximumSize: 128 * 1024 * 1024) else {
-            cacheMemo.invalidate(url.path)
-            return nil
-        }
-        if let cached = cacheMemo.lookup(url.path, stamp: stamp) {
-            return cached
-        }
-        guard let data = try? Data(contentsOf: url),
+              (try? ArchivePages.FileStamp(stat: info, maximumSize: maximumSize)) != nil,
+              let data = try? Data(contentsOf: url),
               let cache = try? JSONDecoder().decode(Cache.self, from: data), cache.version == Cache.current,
-              cache.interpretation == FlashPage.interpretationRevision else {
-            cacheMemo.invalidate(url.path)
-            return nil
-        }
-        cacheMemo.store(url.path, stamp: stamp, cache: cache)
+              cache.interpretation == FlashPage.interpretationRevision else { return nil }
         return cache
     }
 
@@ -442,27 +447,6 @@ private struct CachedPage: Codable, Equatable, Sendable {
     }
 }
 
-/// Thread-safe in-memory memo of decoded checkpoint JSON files, validated by on-disk `FileStamp`.
-private final class CacheMemo: @unchecked Sendable {
-    private let lock = NSLock()
-    private var entries: [String: (stamp: ArchivePages.FileStamp, cache: Cache)] = [:]
-
-    func lookup(_ path: String, stamp: ArchivePages.FileStamp) -> Cache? {
-        lock.withLock {
-            guard let hit = entries[path], hit.stamp == stamp else { return nil }
-            return hit.cache
-        }
-    }
-
-    func store(_ path: String, stamp: ArchivePages.FileStamp, cache: Cache) {
-        lock.withLock { entries[path] = (stamp, cache) }
-    }
-
-    func invalidate(_ path: String) {
-        lock.withLock { _ = entries.removeValue(forKey: path) }
-    }
-}
-
 private final class AtomicFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
@@ -470,7 +454,7 @@ private final class AtomicFlag: @unchecked Sendable {
     func set() { lock.withLock { value = true } }
 }
 
-private typealias ScannedPage = (PageOutcome, Bool, FlashPage.PacketlessLayout?)
+private typealias ScannedPage = (PageOutcome, Bool, FlashPage.PacketlessLayout?, Date?)
 
 private final class WaveResults: @unchecked Sendable {
     private let lock = NSLock()
@@ -494,7 +478,7 @@ private final class WaveResults: @unchecked Sendable {
         lock.withLock { outcomeSlots[index] }
     }
 
-    func error(at index: Int) -> Error? {
-        lock.withLock { errorSlots[index] }
+    var firstError: Error? {
+        lock.withLock { errorSlots.compactMap { $0 }.first }
     }
 }

@@ -18,7 +18,7 @@ extension View {
     }
 }
 
-/// Pause, or the running pause with Resume, at the top of Today.
+/// Keep Resume and privacy problems visible. Starting a private interval lives in Archive.
 struct PauseBar: View {
     /// Opens the list of pauses. Nil where there is no page to open it on.
     var openPauses: (() -> Void)?
@@ -27,10 +27,12 @@ struct PauseBar: View {
 
     var body: some View {
         // At accessibility sizes the bar scrolls inside a fixed height, button first, so it never pushes Today away.
-        if textSize.isAccessibilitySize {
-            ScrollView { content }.frame(height: 200).background(.bar)
-        } else {
-            content.background(.bar)
+        if state.runningPause != nil || state.marksProblem != nil || state.pauseProblem != nil {
+            if textSize.isAccessibilitySize {
+                ScrollView { content }.frame(height: 200).background(.bar)
+            } else {
+                content.background(.bar)
+            }
         }
     }
 

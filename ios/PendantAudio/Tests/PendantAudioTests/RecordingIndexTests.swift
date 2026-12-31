@@ -404,6 +404,29 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertEqual(drive.requests, 0)
     }
 
+    func testParallelIndexRechecksDatesAndPreservesPlaybackAcrossCheckpoints() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        for page in UInt32(1)...513 { try rig.capture(page, offset: UInt64(page) * 20) }
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let first = try index.refresh()
+        XCTAssertEqual(first.recordings.map(\.pageCount), [513])
+        XCTAssertEqual(try checkpointFiles(index).count, 5)
+        let cached = try index.refresh()
+        XCTAssertEqual(cached.recordings.map(\.playbackRevision), first.recordings.map(\.playbackRevision))
+        // The page checkpoint is intact, but a missing date receipt must split
+        // the trusted run and keep just that page off the calendar.
+        let receipts = rig.archive.root.appending(path: "clock-holds")
+        let folder = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: receipts, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent.hasPrefix("d") })
+        try FileManager.default.removeItem(at: folder.appending(path: "256"))
+        let changed = try index.refresh()
+        XCTAssertEqual(changed.recordings.filter(\.hasTrustedDate).map(\.pageCount), [257, 255])
+        XCTAssertEqual(changed.recordings.filter { !$0.hasTrustedDate }.map(\.firstIndex), [256])
+        XCTAssertEqual(changed.audioByDay[Recording.unknownDateLabel]?.audio, 1)
+        XCTAssertTrue(changed.issues.isEmpty)
+    }
+
     func testDeviceOnlyDayBecomesPlayableWhenAudioArrivesInSameSession() throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }

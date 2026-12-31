@@ -139,12 +139,16 @@ struct SyncTab: View {
                         Button {
                             engine.syncNow()
                         } label: {
-                            Label("Sync now", systemImage: "arrow.down.circle.fill")
+                            Label(engine.syncToVerifyCopies ? "Sync and verify for Auto-free" : "Sync now",
+                                  systemImage: "arrow.down.circle.fill")
                                 .font(.headline)
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(!engine.canSync)
-                        if engine.summary.pages > 64 {
+                        if let reason = engine.manualFreeBlock {
+                            Label(reason, systemImage: "exclamationmark.triangle")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        } else if engine.summary.pages > 64 {
                             Button {
                                 confirmingBacklogFree = true
                             } label: {
@@ -232,7 +236,7 @@ struct SyncTab: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
-                        if let notice = engine.autoFreeEvidenceNotice {
+                        if let notice = engine.autoFreeEvidenceNotice, engine.phase != .idle {
                             Label(notice, systemImage: "exclamationmark.triangle")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
@@ -401,6 +405,7 @@ struct ArchiveTab: View {
                                        ownerWantsAutomatic: engine.ownerWantsStorageFreeing,
                                        canStartTrial: engine.canStartStorageTrial,
                                        canFreeBacklog: engine.canFreeArchivedBacklog,
+                                       manualFreeBlock: engine.manualFreeBlock,
                                        isFreeingBacklog: engine.isFreeingBacklog,
                                        backlogFreed: engine.backlogFreeingProgress?.freed,
                                        backlogTarget: engine.backlogFreeingProgress?.target,
@@ -429,6 +434,14 @@ struct ArchiveTab: View {
                         Text("Skipped files")
                     } footer: {
                         Text("Unreadable or extra packets saved during earlier syncs. Your saved recordings are unaffected.")
+                    }
+                }
+
+                Section("Privacy") {
+                    NavigationLink {
+                        PausesView()
+                    } label: {
+                        Label("Private time", systemImage: "lock")
                     }
                 }
 
@@ -592,7 +605,11 @@ private struct EvidenceReviewView: View {
                         .foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("Clearing these files is safe — your verified recordings stay untouched.")
+                if engine.summary.recoveredPendingFiles > 0 {
+                    Text("Clearing skipped files does not remove or verify interrupted writes. Keep them on this iPhone.")
+                } else {
+                    Text("Clearing skipped files leaves verified recordings untouched.")
+                }
             }
 
             Section("Counts") {
