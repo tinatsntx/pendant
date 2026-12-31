@@ -145,7 +145,9 @@ struct SyncTab: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(!engine.canSync)
-                        if let reason = engine.manualFreeBlock {
+                        if engine.summary.recoveredPendingFiles > 0 {
+                            InterruptedCopiesLink()
+                        } else if let reason = engine.manualFreeBlock {
                             Label(reason, systemImage: "exclamationmark.triangle")
                                 .font(.footnote).foregroundStyle(.secondary)
                         } else if engine.summary.pages > 64 {
@@ -236,7 +238,9 @@ struct SyncTab: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
-                        if let notice = engine.autoFreeEvidenceNotice, engine.phase != .idle {
+                        if engine.summary.recoveredPendingFiles > 0 {
+                            InterruptedCopiesLink()
+                        } else if let notice = engine.autoFreeEvidenceNotice, engine.phase != .idle {
                             Label(notice, systemImage: "exclamationmark.triangle")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
@@ -260,6 +264,93 @@ struct SyncTab: View {
             }
             .navigationTitle(KeeperAppName.display)
         }
+    }
+}
+
+private struct InterruptedCopiesLink: View {
+    @Environment(SyncEngine.self) private var engine
+
+    var body: some View {
+        NavigationLink {
+            InterruptedCopiesView()
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Check saved copies", systemImage: "checkmark.shield")
+                Text(engine.interruptedCopies?.title ?? "Keeper checks interrupted files on this iPhone.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityIdentifier("keeper.checkSavedCopies")
+    }
+}
+
+private struct InterruptedCopiesView: View {
+    @Environment(SyncEngine.self) private var engine
+
+    var body: some View {
+        List {
+            Section {
+                if engine.summary.recoveredPendingFiles == 0 {
+                    Label("No interrupted files", systemImage: "checkmark.circle")
+                } else if !engine.protectedDataAvailable {
+                    Label("Unlock this iPhone to check the files.", systemImage: "lock")
+                } else if let review = engine.interruptedCopies {
+                    Text(review.title).font(.headline)
+                    ForEach(review.copies.indices, id: \.self) { index in
+                        let copy = review.copies[index]
+                        LabeledContent("File \(index + 1)") {
+                            switch copy {
+                            case .page: Text("Recording page matched")
+                            case .route: Text("File location matched")
+                            case .lookup: Text("Index entry matched")
+                            case .unmatched: Text("No exact match")
+                            case .inaccessible: Text("Couldn’t check safely")
+                            }
+                        }
+                    }
+                    Text(review.explanation).font(.callout)
+                } else if !engine.inspectingCopies {
+                    Text("Keeper couldn’t check all the files. Make sure the archive is open and the original Pendant is selected.")
+                }
+                if engine.inspectingCopies {
+                    ProgressView("Checking saved copies")
+                } else if engine.summary.recoveredPendingFiles > 0 {
+                    Button("Check again on this iPhone") { engine.inspectInterruptedCopies() }
+                        .disabled(!engine.archiveReady || !engine.protectedDataAvailable || engine.pendant == nil)
+                }
+                if let date = engine.lastCopyInspection, engine.interruptedCopies != nil {
+                    LabeledContent("Last checked", value: date.formatted(date: .abbreviated, time: .standard))
+                }
+            } header: {
+                Text("Interrupted saves")
+            } footer: {
+                Text("This check runs automatically. It keeps every file and doesn’t contact the Pendant. Clearing skipped files won’t resolve an interrupted save.")
+            }
+            Section("Auto-free") {
+                if engine.summary.hasNonPendingEvidence {
+                    NavigationLink("Review skipped files") { EvidenceReviewView() }
+                } else if !engine.autoFreeAfterSync {
+                    Text("Auto-free is off. You can turn it on under Automatic sync.")
+                } else if engine.autoFreeWaitingForUnlock {
+                    Text("Keeper will recheck storage after unlock with your Pendant nearby.")
+                } else if engine.isFreeingBacklog {
+                    Text(engine.message)
+                } else if engine.phase == .receiving {
+                    Text("A download is running. Keeper will check the saved pages again when it finishes.")
+                } else if engine.syncToVerifyCopies && engine.canSync {
+                    Button("Sync and verify for Auto-free") {
+                        guard engine.syncToVerifyCopies, engine.canSync else { return }
+                        engine.syncNow()
+                    }
+                } else if let reason = engine.manualFreeBlock {
+                    Text(reason)
+                }
+                if let notice = engine.storageFreeingNotice { Text(notice).font(.callout) }
+            }
+        }
+        .navigationTitle("Saved copies")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { engine.inspectInterruptedCopies() }
     }
 }
 
@@ -399,6 +490,9 @@ struct ArchiveTab: View {
                     }
                 }
 
+                if engine.summary.recoveredPendingFiles > 0 {
+                    Section("Interrupted saves") { InterruptedCopiesLink() }
+                }
                 StorageFreeingSettings(autoFreeAfterSync: engine.autoFreeAfterSync,
                                        canToggleAutoFree: engine.canToggleAutoFreeAfterSync,
                                        hasPassedTrial: engine.storageTrialPassed, pending: engine.storagePending,
@@ -444,6 +538,12 @@ struct ArchiveTab: View {
                         Label("Private time", systemImage: "lock")
                     }
                 }
+
+                #if KEEPER_AI_NETWORK
+                if #available(iOS 26.0, *) {
+                    MeetingSetupRows { KeeperAIState.shared.reload() }
+                }
+                #endif
 
                 Section("Transcription") {
                     if let store = automation.media?.transcripts {

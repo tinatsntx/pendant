@@ -43,6 +43,9 @@ final class AutoSyncScheduler {
         var lastVerified: Date?
         var verifiedRecorder: UUID?
         var verifiedSnapshot: TrialStorageSnapshot?
+        /// An unsuccessful comparison after a real completed batch. This can only
+        /// suppress a duplicate download. It never supplies evidence for freeing.
+        var interruptedMismatch: UUID?
         var storageFraction: Double?
         /// When `storageFraction` was last read from a correlated status reply. Nil for a value migrated from an
         /// older build's sync history.
@@ -263,6 +266,25 @@ final class AutoSyncScheduler {
         } else {
             state.alerts.remove(alert)
         }
+    }
+
+    func noteInterruptedMismatch(after sync: UUID) {
+        state.interruptedMismatch = sync
+    }
+
+    /// When a completed batch could not resolve the same interrupted files, repeating
+    /// it every five minutes prevents speech from catching up on a full Pendant. A
+    /// changed status, a repaired file or a new journal outcome ends the hold. Check
+    /// status on every wake, and never extend the deadline with a status-only check.
+    func deferUnchangedReplay(_ window: SyncWindow, recorder: UUID, prior: SyncOutcome?,
+                              review: InterruptedCopyReview?, now: Date) -> Bool {
+        guard let prior, prior.id == state.interruptedMismatch, prior.peripheral == recorder,
+              prior.isClean, prior.window == window, window.agreesWithOccupiedSlots, window.count > 64,
+              prior.received == window.count, prior.needsCoverageReconciliation != true,
+              state.failures == 0, (0..<(24 * 3600)).contains(now.timeIntervalSince(prior.finished)),
+              let review, review.recorder == recorder, review.copies.contains(.unmatched),
+              !review.copies.contains(.inaccessible) else { return false }
+        return true
     }
 
     /// Even on an early wake, check the new correlated status before skipping a batch.

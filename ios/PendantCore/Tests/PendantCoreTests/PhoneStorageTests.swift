@@ -1098,6 +1098,15 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertThrowsError(try submit(plan([1000: raw + Wire.integer(7, 0)])))
         XCTAssertThrowsError(try archive.prepareBacklogFreeing(device: "other", epoch: "keeper", sessionLimit: 3,
                                                                 range: 1000...1000, completedSyncStatusCopies: [1000: raw]))
+        // A phone-only inspection can explain an interrupted sync, but cannot
+        // provide the batch evidence or change what a manual plan is allowed to do.
+        let local = try archive.inspectPendingCopies(device: scope.device, epoch: scope.epoch)
+        XCTAssertEqual(local.count, 3)
+        XCTAssertTrue(local.contains(.page) && local.contains(.lookup) && local.contains(.route))
+        XCTAssertEqual(try archive.inspectPendingCopies(device: "other", epoch: scope.epoch),
+                       [.unmatched, .unmatched, .unmatched])
+        XCTAssertThrowsError(try plan(nil))
+        XCTAssertEqual(writes, 0)
         let verified = try plan([1000: raw])
         XCTAssertEqual(verified.verifiedPendingCount, 3)
         try submit(verified)
@@ -1119,6 +1128,8 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         for data in [Data(), raw.dropLast(), different, raw + Data([1]), Data("raw/../../bad/1.page".utf8),
                      wrongRoute, noncanonical, Data(repeating: 0, count: 4_194_305)] {
             try data.write(to: item)
+            let inspected = try archive.inspectPendingCopies(device: scope.device, epoch: scope.epoch)
+            XCTAssertEqual(inspected.filter { $0 == .unmatched || $0 == .inaccessible }.count, 1)
             XCTAssertThrowsError(try plan([1000: raw]))
             expectEvidence()
             XCTAssertEqual(try Data(contentsOf: item), data)
@@ -1129,6 +1140,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         expectEvidence()
         try manager.removeItem(at: item)
         try manager.createSymbolicLink(at: item, withDestinationURL: primary)
+        XCTAssertTrue(try archive.inspectPendingCopies(device: scope.device, epoch: scope.epoch).contains(.inaccessible))
         XCTAssertThrowsError(try plan([1000: raw]))
         XCTAssertThrowsError(try submit(verified)) { error in
             XCTAssertEqual(error as? CoreError, .unsafePath)
