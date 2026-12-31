@@ -23,9 +23,9 @@ extension RecentConversation {
         let signals = passages.map { times.detectedPlayback(at: $0.start) || MeetingSignal.likelyPlayback($0.text) }
         let model = notes?.title.hasPrefix("Likely playback · ") == true
         guard model || signals.contains(true) else { return false }
-        let reply = zip(passages, signals).contains { passage, likely in
-            !likely && MeetingSignal.isPersonalReply(passage.text)
-        }
+        // Recognition can join a TV host and an answer from the room into
+        // one segment. A personal reply still counts inside a marked segment.
+        let reply = passages.contains { MeetingSignal.isPersonalReply($0.text) }
         return MeetingSignal.foldPlayback(signals, modelSuggestsPlayback: model, includesPersonalReply: reply)
     }
 }
@@ -52,17 +52,23 @@ enum Meetings {
     /// Resolve just the newest saved clips for the on-screen preview. This index
     /// is private to a single read. It is never installed in KeeperPrivacy or
     /// passed to summaries, actions, Shortcuts, or sharing.
-    @MainActor static func preview(store: TranscriptStore, day: String, index: RecordingIndex) async throws -> [RecentConversation] {
-        guard let privacy = KeeperPrivacy.shared, KeeperMedia.isUnlocked,
-              privacy.archiveIndex.current == nil else { return [] }
+    @MainActor static func preview(store: TranscriptStore, day: String, index: RecordingIndex?) async throws -> [RecentConversation] {
+        guard let privacy = KeeperPrivacy.shared else { return [] }
+        return try await preview(store: store, day: day, index: index, privacy: privacy.marks,
+                                 support: SyncJournalStore.defaultDirectory())
+    }
+
+    @MainActor static func preview(store: TranscriptStore, day: String, index: RecordingIndex?,
+                                   privacy: StoredPrivacyMarks, support: URL) async throws -> [RecentConversation] {
+        guard KeeperMedia.isUnlocked, privacy.archive.current == nil else { return [] }
         let changes = KeeperMedia.protectedDataChanges
-        let revision = privacy.marks.handoffRevision()
-        let partial = ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration }, requiresTrustedDates: true)
+        let revision = privacy.handoffRevision()
+        let partial = ArchivePageIndex(archiveGeneration: privacy.archiveGeneration, requiresTrustedDates: true)
         let scan = partial.beginScan()
         let snapshot = try await store.latestSnapshot(on: day, limit: 3)
         guard !snapshot.transcripts.isEmpty else { return [] }
         let work = Task.detached(priority: .userInitiated) { () throws -> ArchivePageClock in
-            guard privacy.marks.allowsUnmarkedPreview() else { throw HandoffRefusal.stale }
+            guard privacy.allowsUnmarkedPreview() else { throw HandoffRefusal.stale }
             var pages: [ArchivePageClock.Page] = []
             for (id, read) in snapshot.transcripts {
                 try Task.checkCancellation()
@@ -72,7 +78,13 @@ enum Meetings {
                     untrusted: t.recordingID != id), source.endKnown, !source.untrusted else { throw HandoffRefusal.stale }
                 let range = source.range
                 let scope = try PageScope(device: range.device, session: range.session, epoch: range.epoch)
-                let spans = try index.previewSpans(scope: scope, pages: range.firstPage...range.lastPage)
+                let spans: [RecordingPageSpan]
+                if let index {
+                    spans = try index.previewSpans(scope: scope, pages: range.firstPage...range.lastPage)
+                } else {
+                    let root = support.resolvingSymlinksInPath().appending(path: "Archive")
+                    spans = try RecordingIndex.previewSpans(in: root, scope: scope, pages: range.firstPage...range.lastPage)
+                }
                 pages += spans.map { ArchivePageClock.Page(device: range.device, session: range.session,
                                                             epoch: range.epoch, page: $0.page, span: $0.span) }
             }
@@ -82,13 +94,13 @@ enum Meetings {
         try Task.checkCancellation()
         guard partial.finish(scan, clock: clock, unlockedThroughout:
             KeeperMedia.isUnlocked && KeeperMedia.protectedDataChanges == changes) == .accepted else { return [] }
-        let marks = StoredPrivacyMarks(library: privacy.library, transcripts: privacy.marks.transcripts,
-                                       archive: partial, pending: privacy.pendingMarks)
-        let cache = ConversationCache(support: try SyncJournalStore.defaultDirectory())
+        let marks = StoredPrivacyMarks(library: privacy.library, transcripts: privacy.transcripts,
+                                       archive: partial, pending: privacy.pending)
+        let cache = ConversationCache(support: support)
         let rows = try await ConversationCardReader(store: store, cache: cache, marks: marks).preview(snapshot)
         guard !Task.isCancelled, KeeperMedia.isUnlocked, KeeperMedia.protectedDataChanges == changes,
-              partial.current != nil, privacy.marks.allowsUnmarkedPreview(),
-              privacy.marks.handoffRevision() == revision else { return [] }
+              partial.current != nil, privacy.allowsUnmarkedPreview(),
+              privacy.handoffRevision() == revision else { return [] }
         return rows
     }
 
@@ -321,14 +333,22 @@ struct RecentConversations: View {
                     unavailable = false
                     continue
                 }
-                guard let media = automation.media else { continue }
-                if groups.isEmpty, let first = try? await Meetings.preview(store: store, day: day, index: media.index),
+                let index = automation.media?.index
+                if (groups.isEmpty || index == nil), let first = try? await Meetings.preview(store: store, day: day, index: index),
                    !first.isEmpty {
                     let group = await TimelineDay.group(first, on: day, zone: zone)
                     guard !Task.isCancelled, read == key else { return }
                     groups = [group]
                     preview = key
+                    unavailable = false
+                } else if index == nil {
+                    guard !Task.isCancelled, read == key else { return }
+                    groups = []
+                    preview = nil
                 }
+                // A successful cold excerpt stays read-only until the live
+                // archive opens. Its publication changes the observation key.
+                guard index != nil else { continue }
                 let reader = try await Meetings.reader(store)
                 guard !Task.isCancelled, read == key else { return }
                 var result: [TimelineDay] = []
@@ -649,7 +669,7 @@ struct MeetingDetail: View {
             } else if let meeting, loaded == key {
                 MeetingPage(store: store, item: meeting, play: play)
                     .id(meeting.fingerprint)
-            } else if let excerpt, loaded == key {
+            } else if let excerpt, loaded?.revision == key.revision {
                 // Read-only during the first, bounded check. The full day's
                 // privacy decision is required for all follow-up actions.
                 List {
@@ -672,17 +692,22 @@ struct MeetingDetail: View {
         .navigationBarTitleDisplayMode(.inline)
         .task(id: key) {
             meeting = nil
-            excerpt = nil
+            if !key.active || loaded?.revision != key.revision { excerpt = nil }
             failed = false
             guard key.active else { return }
             for await _ in await store.updates(includeStatus: false) {
                 do {
-                    if meeting == nil, let index = automation.media?.index,
-                       let visible = try? await Meetings.preview(store: store, day: route.day, index: index) {
+                    let index = automation.media?.index
+                    if meeting == nil, let visible = try? await Meetings.preview(store: store, day: route.day, index: index) {
                         guard !Task.isCancelled, read == key else { return }
                         excerpt = visible.first { $0.notes != nil && $0.passages.contains { $0.anchor == route.anchor } }
                         loaded = key
+                        failed = false
+                    } else if index == nil {
+                        guard !Task.isCancelled, read == key else { return }
+                        excerpt = nil
                     }
+                    guard index != nil else { failed = excerpt == nil; continue }
                     let reader = try await Meetings.reader(store)
                     guard !Task.isCancelled, read == key else { return }
                     // Newest-first recognition can prepend clips to this meeting, changing its ID.

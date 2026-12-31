@@ -248,18 +248,40 @@ final class Ledger {
     }
 
     private func record(at location: Location) throws -> LedgerEntry {
+        try decode(Self.recordBytes(at: location, directory: directory))
+    }
+
+    /// Read one already-published pointer without constructing another ledger
+    /// writer. The caller must also check route, page bytes and receipt.
+    static func previewEntry(_ pointer: Data, root: URL, scope: PageScope, index: UInt32) throws -> LedgerEntry {
+        let decoder = JSONDecoder()
+        let location = try decoder.decode(Location.self, from: pointer)
+        let bytes = try recordBytes(at: location, directory: root.appendingPathComponent("ledger"), preview: true)
+        guard bytes.last == 10 else { throw CoreError.corruptLedger }
+        let entry = try decoder.decode(LedgerEntry.self, from: bytes)
+        guard entry.verified, entry.scope == scope, entry.index == index,
+              entry.classification == .audio else { throw CoreError.corruptLedger }
+        return entry
+    }
+
+    private static func recordBytes(at location: Location, directory: URL, preview: Bool = false) throws -> Data {
         let name = location.segment
         guard name == "ledger.jsonl" || (name.hasSuffix(".jsonl") && UUID(uuidString: String(name.dropLast(6))) != nil),
               location.offset <= UInt64(Int64.max) - UInt64(Self.maximumRecordSize),
               (1...Self.maximumRecordSize).contains(location.length) else { throw CoreError.corruptLedger }
         let log = directory.appendingPathComponent(name)
         try LocalFiles.checkPath(log)
+        if preview {
+            let attributes = try FileManager.default.attributesOfItem(atPath: log.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  (attributes[.referenceCount] as? NSNumber)?.intValue == 1 else { throw CoreError.unsafePath }
+        }
         let reader = try FileHandle(forReadingFrom: log)
         defer { try? reader.close() }
         try reader.seek(toOffset: location.offset)
         guard let bytes = try reader.read(upToCount: location.length), bytes.count == location.length,
               SHA256.hex(bytes) == location.digest else { throw CoreError.corruptLedger }
-        return try decode(bytes)
+        return bytes
     }
 
     private func decode(_ bytes: Data) throws -> LedgerEntry {

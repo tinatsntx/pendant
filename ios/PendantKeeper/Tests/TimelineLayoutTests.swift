@@ -1,7 +1,9 @@
 #if canImport(UIKit) && !SWIFT_PACKAGE
 import AVFoundation
 import PendantAssistant
+import PendantAudio
 import PendantConversations
+import PendantCore
 import PendantModels
 import PendantTranscripts
 import SoundAnalysis
@@ -36,6 +38,51 @@ final class TimelineLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testColdConversationFromPublishedPageBeforeAnyScanHonorsHeldMarks() async throws {
+        let support = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let root = support.appending(path: "Archive")
+        let archive = try PendantCore.Archive(root: root, backupRoot: nil)
+        let scope = try PageScope(device: "synthdev", session: 7, epoch: "initial")
+        // A synthetic page containing a single 20 ms packet at 15:06:40 UTC.
+        let bytes = Data([16, 7, 40, 1, 50, 55, 8, 128, 184, 131, 161, 247, 50, 26, 46, 18, 44, 34, 40, 184])
+            + Data(repeating: 1, count: 39) + Data([88, 1])
+        let date = Date(timeIntervalSince1970: 1_750_000_000)
+        let entry = try archive.captureEntry(storageBuffer: bytes, scope: scope, index: 1, day: "2025-06-15",
+                                             receivedAt: date).entry
+        try archive.updateRecordingTimes()
+        archive.close()
+        let store = try TranscriptStore(directory: support.appending(path: "Transcript Library"), timeZone: .gmt)
+        let id = "synthdev:7:initial:1:0"
+        let text = "Check the sailboat."
+        let transcript = Transcript(recordingID: id, recordingStart: date,
+            segments: [.init(startOffset: 0, endOffset: 0.02, text: text)], engine: .speechAnalyzer, localeIdentifier: "en_US")
+        try await store.save(transcript, sourceRevision: .init(start: date, duration: 0.02, revision: "1:1:1"),
+                             wallClockAt: nil)
+        let index = ArchivePageIndex(requiresTrustedDates: true)
+        let marks = StoredPrivacyMarks(library: AssistantLibrary(support: support),
+                                       transcripts: FixedTranscriptSources([:]), archive: index)
+        func readExcerpt() async throws -> [RecentConversation] {
+            try await Meetings.preview(store: store, day: "2025-06-15", index: nil, privacy: marks, support: support)
+        }
+        let result = try await readExcerpt()
+        XCTAssertEqual(result.flatMap(\.passages).map(\.text), [text])
+        XCTAssertNil(index.current, "A preview must never publish a partial clock to the app.")
+        marks.pending.hold(.init(days: ["2025-06-15"]), key: "test")
+        let hidden = try? await readExcerpt()
+        XCTAssertTrue(hidden?.isEmpty ?? true)
+        marks.pending.release(key: "test")
+        let restored = try await readExcerpt()
+        XCTAssertEqual(restored.count, 1)
+        try Data([0]).write(to: root.appending(path: entry.rawPath))
+        let damaged = try? await readExcerpt()
+        XCTAssertTrue(damaged?.isEmpty ?? true)
+        XCTAssertNil(index.current)
+    }
+
+    @MainActor
     func testSavedConversationRowsOnTwoDaysBeforeSummarization() async throws {
         let support = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false)
@@ -49,7 +96,7 @@ final class TimelineLayoutTests: XCTestCase {
             (2, 50, "We agreed to meet by the pier and check the lanterns before sunset."),
             (4, 1200, "Private sample that must not appear."),
             (1, 0, "We need two volunteers for the harbor festival."),
-            (3, -86400, "The bicycle shop can replace the chain tomorrow.")
+            (3, -86400, "Welcome back to the show. Can you call the bicycle shop tomorrow?")
         ] {
             let date = base.addingTimeInterval(Double(offset))
             let transcript = Transcript(recordingID: "synthdev:1:epoch1:\(page):0", recordingStart: date,
@@ -73,6 +120,12 @@ final class TimelineLayoutTests: XCTestCase {
         XCTAssertEqual(newest.conversations.count, 2)
         let hidden = try XCTUnwrap(newest.conversations.first { $0.notes == nil })
         XCTAssertTrue(hidden.passages.isEmpty)
+        // A host and someone in the room can share one recognition segment.
+        let previous = try XCTUnwrap(days.last)
+        XCTAssertTrue(previous.playback.isEmpty)
+        let mixed = try XCTUnwrap(previous.conversations.first)
+        XCTAssertTrue(mixed.possiblePlayback)
+        XCTAssertFalse(mixed.foldAsPlayback(during: PlaybackTimes()))
         let visible = try XCTUnwrap(newest.conversations.first { $0.notes != nil })
         XCTAssertEqual(visible.passages.map(\.recordingID), ["synthdev:1:epoch1:1:0", "synthdev:1:epoch1:2:0"])
         let hits = try await store.search("episode")

@@ -1553,6 +1553,10 @@ public final class Archive {
     }
 
     private func rawURL(_ path: String, in root: URL, scopeDirectory: String, index: UInt32) throws -> URL {
+        try Self.checkedRawURL(path, in: root, scopeDirectory: scopeDirectory, index: index)
+    }
+
+    private static func checkedRawURL(_ path: String, in root: URL, scopeDirectory: String, index: UInt32) throws -> URL {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count == 4, parts[0] == "raw", Self.validDay(String(parts[1])),
               !scopeDirectory.isEmpty, scopeDirectory.utf8.allSatisfy({
@@ -1562,6 +1566,80 @@ public final class Archive {
         guard url.path.hasPrefix(root.path + "/") else { throw CoreError.unsafePath }
         try LocalFiles.checkPath(url)
         return url
+    }
+
+    /// Cold-launch read for a short, local transcript excerpt. No archive
+    /// writer, recovery, route repair, cloud access or raw audio is exposed.
+    /// Construct and use this reader on one worker only. Never use its result
+    /// to establish archive health, background work or storage eligibility.
+    public final class TranscriptPageReader {
+        private let root: URL
+        private let dates: RecordingTime.ReceiptReader
+        private var budget = 32 * 1024 * 1024
+
+        public init(in root: URL) throws {
+            try LocalFiles.checkPath(root)
+            guard try RecordingTime.backfillComplete(in: root),
+                  let dates = RecordingTime.ReceiptReader(in: root) else { throw CoreError.storageFailure }
+            self.root = root
+            self.dates = dates
+            try checkMarkers()
+        }
+
+        public func checkMarkers() throws {
+            guard try !LocalFiles.exists(root.appendingPathComponent(".fault")),
+                  try !LocalFiles.exists(root.appendingPathComponent(".writer-lock")),
+                  try RecordingTime.backfillComplete(in: root),
+                  try Self.read(root.appendingPathComponent("ledger/.raw-layout-v2"), maximum: 16) == Archive.rawLayoutVersion
+                  else { throw CoreError.storageFailure }
+            let quarantine = root.appendingPathComponent("quarantine")
+            if try LocalFiles.exists(quarantine) {
+                try LocalFiles.checkPath(quarantine)
+                guard try FileManager.default.contentsOfDirectory(atPath: quarantine.path).isEmpty else {
+                    throw CoreError.storageFailure
+                }
+            }
+        }
+
+        public func audio(scope: PageScope, index: UInt32) throws -> (entry: LedgerEntry, milliseconds: UInt64, packets: Int) {
+            try Task.checkCancellation()
+            let name = scope.directoryName
+            let lookup = try PageScope.checkedFile(in: root.appendingPathComponent("ledger/index"),
+                                                   scopeDirectory: name, name: "\(index).json")
+            let pointer = try Self.read(lookup, maximum: Ledger.maximumRecordSize)
+            let entry = try Ledger.previewEntry(pointer, root: root, scope: scope, index: index)
+            let route = try PageScope.checkedFile(in: root.appendingPathComponent("ledger/locations"),
+                                                  scopeDirectory: name, name: "\(index).path")
+            let raw = try Archive.checkedRawURL(entry.rawPath, in: root, scopeDirectory: name, index: index)
+            let routeBytes = Data(entry.rawPath.utf8)
+            guard try Self.read(route, maximum: 512) == routeBytes else { throw CoreError.corruptLedger }
+            let bytes = try Self.read(raw, maximum: min(budget, 4 * 1024 * 1024))
+            budget -= bytes.count
+            guard SHA256.hex(bytes) == entry.sha256 else { throw CoreError.corruptLedger }
+            let page = index == 0 ? FlashPage.trialPage(storageBuffer: bytes) : FlashPage(storageBuffer: bytes)
+            guard page.index == index, page.session == scope.session, page.classification == .audio,
+                  !page.frames.isEmpty, let stamp = page.timestampMilliseconds,
+                  dates.trustedDate(scope: scope, index: index) == Date(timeIntervalSince1970: Double(stamp) / 1000),
+                  try Self.read(lookup, maximum: Ledger.maximumRecordSize) == pointer,
+                  try Self.read(route, maximum: 512) == routeBytes else { throw CoreError.corruptLedger }
+            return (entry, stamp, page.frames.count)
+        }
+
+        private static func read(_ url: URL, maximum: Int) throws -> Data {
+            try LocalFiles.checkPath(url)
+            let fd = openat(AT_FDCWD, url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+            guard fd >= 0 else { throw CoreError.storageFailure }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? file.close() }
+            var info = stat()
+            var current = stat()
+            guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_nlink == 1,
+                  info.st_size > 0, info.st_size <= maximum,
+                  let bytes = try file.read(upToCount: Int(info.st_size) + 1), bytes.count == info.st_size,
+                  lstat(url.path, &current) == 0, current.st_dev == info.st_dev, current.st_ino == info.st_ino,
+                  current.st_size == info.st_size else { throw CoreError.storageFailure }
+            return bytes
+        }
     }
 }
 

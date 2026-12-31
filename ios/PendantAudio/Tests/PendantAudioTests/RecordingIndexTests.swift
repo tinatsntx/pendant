@@ -9,6 +9,13 @@ final class RecordingIndexTests: XCTestCase {
         defer { rig.close() }
         try saveAgain(1...20, as: rig.scope.device, in: rig)
         let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let root = rig.archive.root.resolvingSymlinksInPath()
+        let cold = try RecordingIndex.previewSpans(in: root, scope: rig.scope, pages: 18...20)
+        let open = try index.previewSpans(scope: rig.scope, pages: 18...20)
+        XCTAssertEqual(cold.map(\.page), open.map(\.page))
+        XCTAssertEqual(cold.map(\.span), open.map(\.span))
+        XCTAssertThrowsError(try RecordingIndex.previewSpans(in: root, scope: rig.scope, pages: 19...21))
+        XCTAssertThrowsError(try RecordingIndex.previewSpans(in: root, scope: rig.scope, pages: 0...UInt32.max))
         XCTAssertEqual(try index.previewSpans(scope: rig.scope, pages: 18...20).map(\.page), [18, 19, 20])
         XCTAssertThrowsError(try index.previewSpans(scope: rig.scope, pages: 19...21))
         XCTAssertThrowsError(try index.previewSpans(scope: rig.scope, pages: 0...UInt32.max))
@@ -16,6 +23,7 @@ final class RecordingIndexTests: XCTestCase {
         try Data([0]).write(to: rig.archive.root.appending(path: first.rawPath))
         XCTAssertEqual(try index.previewSpans(scope: rig.scope, pages: 20...20).map(\.page), [20])
         XCTAssertThrowsError(try index.previewSpans(scope: rig.scope, pages: 1...1))
+        XCTAssertThrowsError(try RecordingIndex.previewSpans(in: root, scope: rig.scope, pages: 1...1))
     }
 
     func testUntrustedClockJumpSplitsCalendarAudioAndKeepsOriginalBytes() throws {

@@ -4,8 +4,9 @@ See the [user guide](guide.md#today) for the controls. The feed follows saved sp
 
 ## Keeping reads independent
 
-- The existing transcript library opens after the one-time date migration. Day counts come from the local transcript index. An out-of-order save belongs to the day it was recorded.
-- The initial excerpt checks up to three recent transcripts against the original pages. It requires readable, settled, empty privacy marks and valid dates, source versions and page spans. Its temporary page index stays private to the preview. An excerpt cannot grant access to sharing, model calls, recording replacement or storage work.
+- After the one-time date migration, Today can open the existing transcript library while the archive writer is still starting. Day counts come from the local transcript index. An out-of-order save belongs to the day it was recorded.
+- The initial excerpt checks up to three recent transcripts against the original pages. It requires readable, settled, empty privacy marks and valid dates, source versions and page spans. Before the writer opens, a read-only check validates the archive markers, ledger pointers, routes, digests, audio and date receipts. It neither repairs files nor requests cloud downloads.
+- A cold read is limited to 4,096 pages and 32 MiB of raw data per transcript. Its temporary page index stays private to the preview. An excerpt cannot grant access to sharing, model calls, recording replacement or storage work.
 - A new full privacy index wakes the timeline and the open detail page, even without a transcript save. Queue counts update separately. A lock or change to Private marks hides old words. An unsuccessful recheck discards previous text.
 - The date reader holds read-only directory descriptors per worker. Each decision rereads the receipt and checks the lookup and directory identities. Moving or replacing a directory invalidates the old reader.
 - A confirmed run of already-saved pages allows the local speech worker to read committed audio. New or repaired pages, storage work, faults and lock changes close that permission. The worker never acquires the radio.
@@ -29,7 +30,7 @@ Automatic sync still asks for current status. After an entire clean window has f
 
 Keeper checks strong broadcast phrases in saved speech. For newly recognized clips it can use [Apple Sound Analysis](https://developer.apple.com/documentation/soundanalysis/) on up to three six-second excerpts from the same local recognition file. The set of [available labels](https://developer.apple.com/documentation/soundanalysis/snclassifysoundrequest/knownclassifications) varies. With no dedicated media label, an ambiguous host phrase also needs recurring production sounds. Music or applause alone does not suffice. Short inferred time windows are kept separately from a manual override. No audio, speaker name, transcript text or app history is saved in those hints.
 
-Clear personal replies keep a mixed conversation visible. The English cues can miss casual dialogue, dubbed shows or other languages. A collapsed conversation remains available under **Likely playback**. The system cannot determine with certainty whether a television is switched on.
+Clear personal replies keep a mixed conversation visible, including when a host and someone in the room share one recognition segment. The English cues can miss casual dialogue, dubbed shows or other languages. A collapsed conversation remains available under **Likely playback**. The system cannot determine with certainty whether a television is switched on.
 
 ## Reproduction with synthetic data
 
@@ -37,10 +38,12 @@ The optional stress runs below use temporary storage. The ordinary suite uses sm
 
 ```sh
 cd ios
+PENDANT_PREVIEW_PAGES=512 swift test --package-path PendantCore --filter testColdTranscriptReader
 PENDANT_RECEIPT_READS=95232 swift test --package-path PendantCore --filter testReceiptReader
 KEEPER_REPLAY_TEST_PAGES=95232 swift test --package-path PendantKeeper --filter testPendingMismatchDoesNotReplayTheSameFullRangeAfterRelaunch
+KEEPER_MATCHED_REPLAY_PAGES=95232 swift test --package-path PendantKeeper --filter testFullReplayWithTwoVerifiedCopiesRetainsTheTailAfterUnlock
 ```
 
-The replay fixture uses the in-process test radio. It checks a pre-saved window, a mismatched interrupted copy, a lock, an eight-hour clock jump and a relaunch. The next automatic exchange must be status only. A manual sync can start and no storage write is issued.
+Both replay fixtures use the in-process test radio. The first checks a pre-saved window, a mismatched interrupted copy, a lock, an eight-hour clock jump and a relaunch. The next automatic exchange must be status only. A manual sync can start and no storage write is issued. With two verified copies, the second test requires fresh status after each simulated write, preservation of both interrupted files and a retained tail of 64 pages.
 
 The app test target renders the real shortcut and conversation rows at narrow and accessibility widths, and exercises the system sound classifier with a synthetic silent buffer. These tests establish neither TV detection accuracy in a room nor timer delivery, physical transfer speed or space reclaimed on a real Pendant.

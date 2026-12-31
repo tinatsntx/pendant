@@ -70,6 +70,20 @@ public struct RecordingIndex: Sendable {
         try refresh(reporting: nil, progress: progress)
     }
 
+    /// Before the live archive opens, check only the published ledger rows,
+    /// local audio and date receipts. This path never constructs an Archive.
+    public static func previewSpans(in root: URL, scope: PageScope, pages range: ClosedRange<UInt32>) throws -> [RecordingPageSpan] {
+        guard UInt64(range.upperBound) - UInt64(range.lowerBound) < 4096 else { throw CoreError.storageFailure }
+        let reader = try Archive.TranscriptPageReader(in: root)
+        var group = RecordingGroups(root: root, maximumGap: 30)
+        for index in range {
+            let page = try reader.audio(scope: scope, index: index)
+            group.add(page.entry, result: .audio(timestamp: page.milliseconds, packets: page.packets))
+        }
+        try reader.checkMarkers()
+        return try checkedPreviewSpans(group.finish())
+    }
+
     /// Check just the pages backing a saved transcript while the complete index
     /// is still opening. These spans are for a local preview, never a recording
     /// list, a transcription input, an export or a complete privacy clock.
@@ -87,7 +101,10 @@ public struct RecordingIndex: Sendable {
             guard case .audio = result else { throw CoreError.storageFailure }
             group.add(entry, result: result)
         }
-        let snapshot = group.finish()
+        return try Self.checkedPreviewSpans(group.finish())
+    }
+
+    private static func checkedPreviewSpans(_ snapshot: Snapshot) throws -> [RecordingPageSpan] {
         guard snapshot.issues.isEmpty, !snapshot.recordings.isEmpty,
               snapshot.recordings.allSatisfy(\.hasTrustedDate) else { throw CoreError.storageFailure }
         return snapshot.recordings.flatMap(\.pageSpans)

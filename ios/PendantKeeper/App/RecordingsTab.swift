@@ -252,11 +252,17 @@ struct KeeperLibraryTab: View {
 
     init(section: Section) { self.section = section }
 
+    private var mayReadSavedLibrary: Bool {
+        section == .today && engine.protectedDataAvailable && engine.libraryProblem == nil &&
+        !engine.ioFaulted && !engine.diskFull && !engine.archiveStoppedForProtection &&
+        !engine.archivePausedUnlocked && !engine.recoveringArchive && !engine.showsRecordingUpdate
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             let media = automation.media
-            let libraryStore = media?.transcripts ?? savedStore
-            if media != nil || (section == .today && libraryStore != nil && automation.problem == nil) {
+            let libraryStore = media?.transcripts ?? (mayReadSavedLibrary ? savedStore : nil)
+            if media != nil || (section == .today && libraryStore != nil) {
                 root(media, store: libraryStore)
                     .navigationDestination(for: Destination.self) { destination in
                         switch destination {
@@ -313,13 +319,13 @@ struct KeeperLibraryTab: View {
         }
         // Open the existing transcript library independently of the raw page
         // scan. Never create a second store, or read through a failed recovery.
-        .task(id: scenePhase) {
-            guard section == .today, scenePhase == .active, automation.media == nil,
-                  KeeperMedia.isUnlocked, automation.problem == nil else { return }
+        .task(id: mayReadSavedLibrary && scenePhase == .active) {
+            guard mayReadSavedLibrary, scenePhase == .active, automation.media == nil,
+                  KeeperMedia.isUnlocked else { savedStore = nil; return }
             let existing = await Task.detached(priority: .userInitiated) {
-                try? KeeperTranscripts.existingStore()
+                try? KeeperTranscripts.existingTimelineStore()
             }.value
-            guard !Task.isCancelled, KeeperMedia.isUnlocked, automation.media == nil else { return }
+            guard !Task.isCancelled, mayReadSavedLibrary, KeeperMedia.isUnlocked, automation.media == nil else { return }
             savedStore = existing
         }
         .onChange(of: scenePhase) { _, phase in

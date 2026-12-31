@@ -9,6 +9,13 @@ final class HandoffSourceGuardTests: XCTestCase {
     func testArchiveUpdatePrecedesPrivacyTimeoutAndMediaPublicationWaitsForTranscription() throws {
         let app = try source("PendantKeeperApp.swift")
         XCTAssertTrue(app.contains("engine.archiveOpening && !engine.archiveReady"))
+        XCTAssertTrue(app.contains("tab != .today && engine.archiveOpening && !engine.archiveReady"))
+        let handoff = try source("KeeperHandoff.swift")
+        let preview = section(handoff, from: "static func existingTimelineStore()", to: "\n    }\n")
+        XCTAssertLessThan(offset(of: "Archive.TranscriptPageReader(in: previewRoot())", in: preview),
+                          offset(of: "try existingStore()", in: preview))
+        XCTAssertTrue(preview.contains("try reader.checkMarkers()"))
+        XCTAssertTrue(try source("RecordingsTab.swift").contains("try? KeeperTranscripts.existingTimelineStore()"))
         XCTAssertTrue(app.contains("ProgressView(\"Updating recordings\")"))
         XCTAssertTrue(app.contains("try await engine.waitForRecordingUpdate()"))
         let ensure = section(try source("RecordingsTab.swift"), from: "static func ensurePrivacyIndex()",

@@ -60,6 +60,19 @@ enum KeeperTranscripts {
         return try store(at: directory)
     }
 
+    static func previewRoot() throws -> URL {
+        try SyncJournalStore.defaultDirectory().resolvingSymlinksInPath().appending(path: "Archive")
+    }
+
+    /// A fast owner-only launch must never open through a known fault or an
+    /// incomplete archive migration. The store itself remains process-wide.
+    static func existingTimelineStore() throws -> TranscriptStore? {
+        let reader = try Archive.TranscriptPageReader(in: previewRoot())
+        let existing = try existingStore()
+        try reader.checkMarkers()
+        return existing
+    }
+
     /// The zone the store names days in: the open store's, or the iPhone's, which is the zone it opens
     /// in. Opens nothing.
     static func timeZone() async -> TimeZone {
