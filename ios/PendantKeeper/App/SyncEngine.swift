@@ -4239,12 +4239,14 @@ final class SyncEngine {
                 }
             }
         }
-        if !replayingSavedAudio, !archiveChanged, failure == nil, !malformed, invalidated == nil,
-           current.received >= 32, current.received < current.window.count, current.newPages == 0,
-           current.conflicts == 0, current.unverified == 0, current.outsideWindow == 0,
-           current.malformedNotifications == 0, !current.invalidatedPage {
-            replayingSavedAudio = true
-        }
+        // Even a saved duplicate can be outside this batch. A later bad
+        // notification must close the exception for the rest of the run.
+        // Publish only a transition, never an observation per page.
+        let cleanReplay = !archiveChanged && failure == nil && invalidated == nil &&
+            current.received >= 32 && current.received < current.window.count && current.newPages == 0 &&
+            current.conflicts == 0 && current.unverified == 0 && current.outsideWindow == 0 &&
+            current.malformedNotifications == 0 && !current.invalidatedPage
+        if replayingSavedAudio != cleanReplay { replayingSavedAudio = cleanReplay }
         if newAudioSeconds > 0 {
             if !requestedCharging { onNewAudioArchived?() }
             automation?.addedAudio(seconds: newAudioSeconds, now: time, firstInBatch: !requestedCharging)

@@ -478,7 +478,9 @@ final class ArchiveOffloadTests: XCTestCase {
         let lookup = ledger.appending(path: "index/\(f.scope.directoryName)/1.json")
         let hold = try RecordingTime.hold(in: root, scope: f.scope, index: 1)
         let raw = root.appending(path: f.entry.rawPath)
-        for url in [route, lookup, hold, raw] {
+        let location = try JSONDecoder().decode(Ledger.Location.self, from: Data(contentsOf: lookup))
+        let segment = ledger.appending(path: location.segment)
+        for url in [route, lookup, hold, raw, segment] {
             let original = try Data(contentsOf: url)
             try Data([0]).write(to: url)
             XCTAssertThrowsError(try pages.audio(scope: f.scope, index: 1))
@@ -489,10 +491,38 @@ final class ArchiveOffloadTests: XCTestCase {
             try fm.createSymbolicLink(at: url, withDestinationURL: copy)
             XCTAssertThrowsError(try pages.audio(scope: f.scope, index: 1))
             try fm.removeItem(at: url)
+            try fm.linkItem(at: copy, to: url)
+            XCTAssertThrowsError(try pages.audio(scope: f.scope, index: 1))
+            try fm.removeItem(at: url)
             try fm.removeItem(at: copy)
             try original.write(to: url)
             XCTAssertEqual(try pages.audio(scope: f.scope, index: 1).entry, f.entry)
         }
+        // Copies have identical names and bytes but no longer designate
+        // the folders the worker started with. A new reader can recheck.
+        for directory in [raw.deletingLastPathComponent(), root.appending(path: "raw"),
+                          route.deletingLastPathComponent(), lookup.deletingLastPathComponent(), ledger] {
+            let original = root.appending(path: "original")
+            try fm.moveItem(at: directory, to: original)
+            try fm.copyItem(at: original, to: directory)
+            XCTAssertThrowsError(try pages.audio(scope: f.scope, index: 1))
+            let fresh = try Archive.TranscriptPageReader(in: root)
+            XCTAssertEqual(try fresh.audio(scope: f.scope, index: 1).entry, f.entry)
+            try fm.removeItem(at: directory)
+            try fm.moveItem(at: original, to: directory)
+            XCTAssertEqual(try pages.audio(scope: f.scope, index: 1).entry, f.entry)
+        }
+        let invalid = try JSONDecoder().decode(PageScope.self, from: Data(#"{"device":"test","session":7,"epoch":"../outside"}"#.utf8))
+        XCTAssertThrowsError(try pages.audio(scope: invalid, index: 1))
+        let bytes = try Data(contentsOf: lookup)
+        for offset: UInt64 in [.max, UInt64(Int64.max) - UInt64(Ledger.maximumRecordSize), 1] {
+            let misplaced = Ledger.Location(segment: location.segment, offset: offset, length: location.length,
+                                            digest: location.digest)
+            try JSONEncoder().encode(misplaced).write(to: lookup)
+            XCTAssertThrowsError(try pages.audio(scope: f.scope, index: 1))
+        }
+        try bytes.write(to: lookup)
+        XCTAssertEqual(try pages.audio(scope: f.scope, index: 1).entry, f.entry)
         for name in [".fault", ".writer-lock", "quarantine/unresolved"] {
             let file = root.appending(path: name)
             try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)

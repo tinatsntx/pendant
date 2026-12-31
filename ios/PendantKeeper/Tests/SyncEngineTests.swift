@@ -2895,6 +2895,37 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(h.engine.linkReadsAllowed)
     }
 
+    func testSpeechYieldsIfALongReplayLaterLeavesTheWindowOrBecomesMalformed() async throws {
+        for malformed in [false, true] {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            h.engine.setStorageForeground(true)
+            try h.store.remember(.init(id: device, name: "Synthetic"))
+            let library = try XCTUnwrap(h.engine.library)
+            let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...35).map { ($0, realPage($0, session: 3)) })
+            for number in UInt32(1)...35 { _ = try library.ingest(try XCTUnwrap(frames[number]), device: device) }
+            h.engine.reloadJournal()
+            h.engine.refreshSummary()
+            h.engine.setAutoFreeAfterSync(true)
+            startSync(h, oldest: 2, newest: 50)
+            deliver(h, Array(2...33), override: frames)
+            XCTAssertTrue(h.engine.localSpeechDuringReplay)
+            if malformed {
+                h.radio.send(.payload(notification([try XCTUnwrap(frames[34])]) + Data([0x80])))
+                XCTAssertEqual(h.engine.progress?.malformedNotifications, 1)
+            } else {
+                // An out-of-range page may itself be a valid saved duplicate.
+                deliver(h, [1], override: frames)
+                XCTAssertEqual(h.engine.progress?.outsideWindow, 1)
+            }
+            XCTAssertFalse(h.engine.localSpeechDuringReplay)
+            deliver(h, [35], override: frames)
+            XCTAssertFalse(h.engine.localSpeechDuringReplay)
+            XCTAssertFalse(h.engine.linkReadsAllowed)
+        }
+    }
+
     func testSpeechRearmsAfterSyncAndUnlockWithoutAView() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -14918,7 +14949,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             var acknowledged = 0
             var stalled = 0
             var confirmed = 0
-            while h.engine.phase != .idle && stalled < 400 && confirmed < replayCount {
+            var reads = 0
+            while h.engine.phase != .idle && stalled < 400 && reads < replayCount {
                 if acks.count > acknowledged {
                     XCTAssertEqual(acks.count, acknowledged + 1)
                     let next = acks[acknowledged] + 1
@@ -14930,6 +14962,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                     h.radio.send(.storageFreeWritten)
                     stalled = 0
                 } else if h.radio.lastRequest != lastAnswered, h.radio.commands.last == .status {
+                    reads += 1
                     lastAnswered = h.radio.lastRequest
                     h.radio.send(.statusWritten(lastAnswered))
                     h.radio.send(.payload(openNewestStatus(requestID: lastAnswered)))
