@@ -168,6 +168,55 @@ func concreteActionsRemainAvailable(_ line: String) {
     #expect(!direct.supportsPlayback("Could you get the door please?"))
 }
 
+@Test func ordinaryThanksAndLunchPlansAreNotBroadcasts() {
+    let thanks = "Thanks for watching the kids. I will pay you on Friday."
+    let lunch = "We'll be right back after lunch."
+    for text in [thanks, lunch] {
+        #expect(!MeetingSignal.likelyPlayback(text))
+        #expect(!MeetingSignal.needsPlaybackEvidence(text))
+    }
+    #expect(MeetingSignal.hasActionDetail(thanks))
+    #expect(MeetingSignal.commitment(thanks))
+    #expect(MeetingSignal.needsPlaybackEvidence("Thanks for watching!"))
+    #expect(MeetingSignal.needsPlaybackEvidence("We'll be right back."))
+    #expect(MeetingSignal.likelyPlayback("We'll be right back after this commercial break."))
+}
+
+@Test func personalCommitmentsOutweighMusicOrTVInTheRoom() {
+    var music = MeetingSignal.SoundEvidence()
+    var tv = MeetingSignal.SoundEvidence()
+    for second in 0...1 {
+        music.observe("music", confidence: 0.97, second: second)
+        tv.observe("television", confidence: 0.97, second: second)
+    }
+    for text in ["Welcome back! I'll pick up the prescription tomorrow.",
+                 "I will call the office tomorrow.",
+                 "Thanks for watching the kids. I will pay you on Friday.",
+                 "We’ll bring the food tonight."] {
+        #expect(MeetingSignal.commitment(text))
+        #expect(MeetingSignal.isPersonalReply(text))
+        #expect(!MeetingSignal.needsPlaybackEvidence(text))
+        #expect(!music.supportsPlayback(text))
+        #expect(!tv.supportsPlayback(text))
+        #expect(!MeetingSignal.foldPlayback([true], modelSuggestsPlayback: true,
+                                            includesPersonalReply: MeetingSignal.isPersonalReply(text)))
+    }
+    #expect(music.supportsPlayback("Thanks for watching!"))
+    #expect(music.supportsPlayback("We’ll be right back."))
+    #expect(!music.supportsPlayback("Thanks for watching the kids."))
+    #expect(!music.supportsPlayback("We'll be right back after lunch."))
+    #expect(tv.supportsPlayback("Coming up next, an interview."))
+}
+
+@Test func personalPromisesAfterEverydayThanksReachCommitmentSearch() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: world.today, ["Thanks for watching the kids. I will pay you on Friday."])
+    let engine = try world.engine(apple: [.text(#"Pay on Friday [1 "pay you on Friday"]."#), .finish])
+    _ = await collect(engine.ask("What did I agree to this week?"))
+    let request = try #require(world.probes.apple.requests.first)
+    #expect(sentText(request).contains("pay you on Friday"))
+}
+
 @Test func ambiguousSpeechAndMixedConversationsStayVisible() {
     for line in ["I’ll cancel Netflix tomorrow", "Please turn off the TV", "The music was great",
                  "Can you bring that back to me?", "I saw the news on television."] {

@@ -108,7 +108,7 @@ struct TodoDay: Sendable {
 /// (`TodoDay`), splits all of them into chunks the on-device model can take (`TodoExtraction.chunks`; nothing is
 /// sampled, so an item in the day's last passage is found), and pulls each chunk that changed: with Apple's
 /// on-device model when one can answer (`OnDeviceTodoModel`), its every item checked by hand, else with the
-/// extractive engine the daily notes use for action items (`ExtractiveActionItems`). Each chunk's suggestions are
+/// daily note cues and first-person commitments. Each chunk's suggestions are
 /// stored in their own transaction, so a long day goes on across runs; once every chunk is pulled the day is
 /// marked with its fingerprint.
 ///
@@ -391,15 +391,16 @@ public struct TodoGenerator: Sendable {
         return .written
     }
 
-    /// The extractive engine's to-dos for a chunk: every action-item sentence of each entry
-    /// (`ExtractiveActionItems`), each citing the passage it is in.
+    /// Include first-person promises such as “I'll call” that lack a daily
+    /// note cue. Each suggestion still needs a checked passage and quote.
     static func extractive(_ chunk: TodoChunk, passages: [TodoPassage], timeZone: TimeZone) -> [TodoCandidate] {
         var found: [TodoCandidate] = []
         for entry in chunk.entries {
             // Each sentence's work is linear in its passage; a cancelled run stores nothing it pulled.
             if Task.isCancelled { break }
             let passage = passages[entry.passage]
-            for sentence in TodoExtraction.sentences(in: entry.text) where ExtractiveActionItems.isAction(sentence) {
+            for sentence in TodoExtraction.sentences(in: entry.text)
+                where ExtractiveActionItems.isAction(sentence) || MeetingSignal.commitment(sentence) {
                 if let candidate = TodoExtraction.extractive(sentence: sentence, passage: passage, timeZone: timeZone) {
                     found.append(candidate)
                 }

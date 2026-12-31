@@ -12,7 +12,7 @@ public enum MeetingSignal {
         "a netflix original", "subtitles by", "closed captioning", "like and subscribe", "after these messages",
         "this program contains", "viewer discretion is advised", "this program is brought to you by",
         "this episode is sponsored by", "this portion of our broadcast", "stay tuned for scenes",
-        "back after this commercial break", "we ll be right back after", "thanks for watching",
+        "back after this commercial break",
         "don t forget to subscribe", "hit the notification bell", "a message from our sponsors",
         "and now back to our regularly scheduled", "coverage continues after the break",
         "live from the newsroom", "welcome back to the show", "you re watching live coverage",
@@ -20,28 +20,34 @@ public enum MeetingSignal {
     ]
 
     public static func likelyPlayback(_ text: String) -> Bool {
-        let line = words(text)
-        return background.contains { line.contains(" " + $0 + " ") }
+        hasBackgroundCue(words(text))
+    }
+
+    private static func hasBackgroundCue(_ line: String) -> Bool {
+        background.contains { line.contains(" " + $0 + " ") }
     }
 
     /// These phrases are ambiguous on their own. Only use them together with
     /// independent acoustic evidence from the same few seconds of audio.
     public static func needsPlaybackEvidence(_ text: String) -> Bool {
         let line = words(text)
-        guard !personalSpeech(line) else { return false }
-        return ["stay tuned", "coming up next", "we ll be right back", "welcome back",
+        // A sign-off can be followed by an ordinary object or plan, as in
+        // “watching the kids” or “right back after lunch”.
+        let cue = line.hasSuffix(" thanks for watching ") || line.hasSuffix(" we ll be right back ") ||
+            ["stay tuned", "coming up next", "welcome back",
                 "thanks for joining us", "back to you", "back to the studio", "commercial break",
                 "after the break", "at halftime", "from the field", "live coverage",
                 "the final score", "in tonight s news", "breaking news", "our next guest",
                 "our studio audience", "the crowd goes wild", "this season", "our sponsor",
                 "visit our website", "offer ends", "terms and conditions apply", "streaming now"]
             .contains { line.contains(" " + $0 + " ") }
+        return cue && !personalSpeech(text, line: line)
     }
 
-    private static func personalSpeech(_ line: String) -> Bool {
+    private static func personalSpeech(_ text: String, line: String) -> Bool {
         [" remind me ", " can you ", " could you ", " did you ", " i promised ", " i need to ",
          " i ll call ", " i will send ", " we agreed ", " turn off the tv ", " turn the tv "]
-            .contains(where: line.contains)
+            .contains(where: line.contains) || commitment(text, line: line)
     }
 
     /// Count independent classification windows, not the number of labels
@@ -63,8 +69,8 @@ public enum MeetingSignal {
         }
 
         public func supportsPlayback(_ text: String) -> Bool {
-            guard !MeetingSignal.personalSpeech(MeetingSignal.words(text)) else { return false }
-            return media.count >= 2 || (production.count >= 2 && MeetingSignal.needsPlaybackEvidence(text))
+            if media.count >= 2 { return !MeetingSignal.isPersonalReply(text) }
+            return production.count >= 2 && MeetingSignal.needsPlaybackEvidence(text)
         }
     }
 
@@ -79,7 +85,7 @@ public enum MeetingSignal {
     }
 
     public static func isPersonalReply(_ text: String) -> Bool {
-        personalSpeech(words(text))
+        personalSpeech(text, line: words(text))
     }
 
     // QueryTerms splits contractions at either kind of apostrophe. Check the source too:
@@ -118,7 +124,7 @@ public enum MeetingSignal {
     /// Reject dangling auxiliaries, predictions and missing objects, including when the model rewrites them.
     public static func hasActionDetail(_ text: String) -> Bool {
         let line = words(text)
-        if negated(line) || background.contains(where: { line.contains(" " + $0 + " ") }) { return false }
+        if negated(line) || hasBackgroundCue(line) { return false }
         // Explanations of needs, predictions and stumbles are commonly misread as assignments.
         if [" need to be able to ", " need to know is ", " must be some ", " need to like "]
             .contains(where: line.contains) { return false }
@@ -154,8 +160,12 @@ public enum MeetingSignal {
     }
 
     /// 'Will' alone is a very common search hit. Require a speaker plus an actual undertaking.
-    static func commitment(_ text: String) -> Bool {
-        guard !likelyPlayback(text) else { return false }
+    public static func commitment(_ text: String) -> Bool {
+        commitment(text, line: words(text))
+    }
+
+    private static func commitment(_ text: String, line: String) -> Bool {
+        guard line.contains(" i ") || line.contains(" we "), !hasBackgroundCue(line) else { return false }
         return TodoExtraction.sentences(in: text).contains { sentence in
             guard hasActionDetail(sentence) else { return false }
             let line = words(sentence)

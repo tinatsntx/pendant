@@ -222,6 +222,39 @@ func drawn(from id: String, _ list: [Todo]) -> [Todo] { list.filter { $0.sources
 
 // MARK: Pulling
 
+@Test func ordinaryThanksPreservePromisedFollowUpsAndTheirSources() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    let id = cardsID(993)
+    try await world.store.save(cardsTranscript(id, start: cardsDate(cardsDay2, "14:00:00"), [
+        (0, 9, "Thanks for watching the kids. I will pay you on Friday."),
+        (10, 18, "Welcome back! I'll pick up the prescription tomorrow."),
+        (20, 30, "Previously on The Lighthouse, I will deliver the parcel."),
+        (31, 35, "We'll be right back after lunch.")
+    ]))
+    // This day was already processed by the older rules, which missed “I'll”.
+    // The next scheduled pass must check the stored day and its chunks again.
+    let day = try await TodoDay.read(cardsDay2, store: world.store, marks: TestMarks())
+    let previous = "extractive#todos-extractive-1"
+    let now = cardsDate(cardsDay2, "22:00:00")
+    for chunk in day.chunks {
+        let prior = TodoChunkSuggestions(day: cardsDay2, chunk: chunk.fingerprint, writer: previous,
+                                         modelID: nil, promptVersion: "todos-extractive-1", candidates: [], made: now)
+        try await world.todos.storeTodoChunk(prior, makeID: { UUID().uuidString }, stillCurrent: { true })
+    }
+    let fingerprint = TodoDay.fingerprint(day.chunks, timeZone: day.timeZone)
+    try await world.todos.finishTodoDay(TodoDayRecord(day: cardsDay2, fingerprint: fingerprint, writer: previous,
+                                                      updated: now), stillCurrent: { true })
+    #expect(try await world.generator().run(until: .distantFuture, onlyDays: [cardsDay2]) == .finished)
+    let suggestions = drawn(from: id, try await world.todos.todos())
+    #expect(suggestions.count == 2)
+    #expect(suggestions.contains { $0.text.contains("pay you on Friday") })
+    #expect(suggestions.contains { $0.text.contains("pick up the prescription") })
+    #expect(!suggestions.contains { $0.text.contains("parcel") })
+    #expect(try await world.generator().run(until: .distantFuture, onlyDays: [cardsDay2]) == .finished)
+    #expect(drawn(from: id, try await world.todos.todos()) == suggestions)
+}
+
 @Test func recentPassGroupsClipsAndPreparesSuggestionsBeforeDailyNotes() async throws {
     let world = try await makeTodoWorld()
     defer { try? FileManager.default.removeItem(at: world.cards.root) }

@@ -643,6 +643,8 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
     #expect(!TodoWriterKey.isReusable(TodoWriterKey.extractive, by: model, hasModel: true))
     #expect(TodoWriterKey.isReusable(model, by: TodoWriterKey.extractive, hasModel: false))
     #expect(TodoWriterKey.isReusable(TodoWriterKey.extractive, by: TodoWriterKey.extractive, hasModel: false))
+    #expect(!TodoWriterKey.isReusable("extractive#todos-extractive-1", by: TodoWriterKey.extractive, hasModel: false))
+    #expect(!TodoWriterKey.isReusable("extractive#todos-extractive-1", by: model, hasModel: true))
     #expect(!TodoWriterKey.isReusable("apple/system#todos-0", by: model, hasModel: true))
 }
 
