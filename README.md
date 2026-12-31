@@ -38,13 +38,13 @@ The code also has an option to move old recordings to iCloud Drive. It is not in
 
 ## Install and update
 
-GitHub builds Pendant Keeper as an unsigned IPA file. You sign and install it with [Signulous](https://www.signulous.com/), a service that signs apps for you. You need an iPhone on iOS 18 or later and a GitHub account, but no Mac.
+GitHub builds Pendant Keeper as an unsigned IPA file when the **Keeper IPA** workflow is run manually on `main`. You sign and install it with [Signulous](https://www.signulous.com/), a service that signs apps for you. You need an iPhone on iOS 18 or later and a GitHub account, but no Mac.
 
-1. In [**Actions → Keeper IPA**](https://github.com/tinatsntx/pendant/actions/workflows/keeper-ipa.yml?query=branch%3Amain+is%3Asuccess), open the latest successful run on `main`. Its title starts with **Install: Pendant Keeper build**.
+1. In [**Actions → Keeper IPA**](https://github.com/tinatsntx/pendant/actions/workflows/keeper-ipa.yml?query=branch%3Amain+is%3Asuccess), run the workflow on `main`, then open that successful run. Its title starts with **Install: Pendant Keeper build**.
 2. Download **Pendant-Keeper-unsigned-ipa** (GitHub keeps it for 30 days) and unzip it. The file inside is named `Pendant-Keeper-<version>-<build>-<commit>-unsigned.ipa`.
 3. Upload the `.ipa` to Signulous and install it.
 
-**Never install a file that starts with `TEST-`.** Those are test builds from pull requests or other branches. Their runs are titled "TEST build … do not install", and they show as **PK TEST** on the home screen.
+**Never install a file that starts with `TEST-`.** Those are test builds from manual runs on other branches. Their runs are titled "TEST build … do not install", and they show as **PK TEST** on the home screen.
 
 **To update,** do the same again. The new version installs over the old one and keeps your recordings, as long as Signulous signs it with the same account. **If iOS refuses an update, keep the app you have. Deleting it erases its recordings.** To see which build you have, open **Pendant → Archive → About**.
 
