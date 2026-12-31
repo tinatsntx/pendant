@@ -21,6 +21,9 @@ final class KeeperMedia: ArchiveConsumer {
     private let transcriptDirectory: URL
     private(set) var transcripts: TranscriptStore?
     private(set) var refreshID = 0
+    /// A privacy scan may finish without adding a transcript or changing the
+    /// recording library. Wake readers that could previously show only dates.
+    private(set) var privacyReadyRevision = 0
     private(set) var hasIndexed = false
     var speechScanID: UUID?
     var speechPagesChecked: Int?
@@ -133,9 +136,12 @@ final class KeeperMedia: ArchiveConsumer {
         let changesAtStart = Self.protectedDataChanges
         let index = privacyIndex
         let scan = index.beginScan()
-        return { result in
+        return { [weak self] result in
             let unlockedThroughout = startedUnlocked && Self.isUnlocked && Self.protectedDataChanges == changesAtStart
-            return index.finish(scan, clock: result?.clock, unlockedThroughout: unlockedThroughout)
+            let wasMissing = index.current == nil
+            let outcome = index.finish(scan, clock: result?.clock, unlockedThroughout: unlockedThroughout)
+            if wasMissing && outcome == .accepted { self?.privacyReadyRevision &+= 1 }
+            return outcome
         }
     }
 

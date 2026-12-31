@@ -145,7 +145,8 @@ public actor AutoTranscriptionQueue {
     /// Set when every servable recording waits on a temporarily unavailable recognizer: the earliest
     /// time the next charging run should start.
     private var temporaryRetryAt: Date?
-    /// Short passes yield a repeatedly interrupted revision to the longer charging run.
+    /// Short grants yield a repeatedly interrupted revision. An unlocked active
+    /// app can try it once after the ready queue drains, then only on charge.
     /// The charging cursor and its independent attempt limit are unchanged.
     public private(set) var hasReadySpeech = false
     public private(set) var hasDeferredSpeech = false
@@ -275,9 +276,11 @@ public actor AutoTranscriptionQueue {
     /// Counts, retry limits and the charging cursor still describe the full archive.
     public func run(_ recordings: [TranscriptionRecording], deadline: Date, recentSince: Date? = nil,
                     olderLimit: Int = 0, chargingPrioritySince: Date? = nil,
+                    recoverOneDeferred: Bool = false,
                     beforeChargingBacklog: @escaping @Sendable () async throws -> Void = {},
                     mayStartClip: @escaping @Sendable () async -> Bool = { true },
                     didSaveClip: @escaping @Sendable (Int) async -> Void = { _ in },
+                    afterCommit: @escaping @Sendable (Transcript, URL) async -> Void = { _, _ in },
                     exportWAV: @escaping @Sendable (String) async throws -> URL) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
         running = true
@@ -287,9 +290,9 @@ public actor AutoTranscriptionQueue {
         do {
             try await withTranscriptionDeadline(deadline) {
                 try await self.process(recordings, recentSince: recentSince, olderLimit: olderLimit,
-                                       chargingPrioritySince: chargingPrioritySince,
+                                       chargingPrioritySince: chargingPrioritySince, recoverOneDeferred: recoverOneDeferred,
                                        beforeChargingBacklog: beforeChargingBacklog,
-                                       mayStartClip: mayStartClip, didSaveClip: didSaveClip, exportWAV: exportWAV)
+                                       mayStartClip: mayStartClip, didSaveClip: didSaveClip, afterCommit: afterCommit, exportWAV: exportWAV)
             }
         } catch {
             running = false
@@ -318,9 +321,10 @@ public actor AutoTranscriptionQueue {
     }
 
     private func process(_ recordings: [TranscriptionRecording], recentSince: Date?, olderLimit: Int,
-                         chargingPrioritySince: Date?,
+                         chargingPrioritySince: Date?, recoverOneDeferred: Bool,
                          beforeChargingBacklog: @Sendable () async throws -> Void,
                          mayStartClip: @Sendable () async -> Bool, didSaveClip: @Sendable (Int) async -> Void,
+                         afterCommit: @Sendable (Transcript, URL) async -> Void,
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
         let work = try await pending(in: recordings)
         if let recentSince {
@@ -356,6 +360,7 @@ public actor AutoTranscriptionQueue {
         let selected: [TranscriptionRecording]
         var promoted = Set<String>()
         var deferred = 0
+        var recovering = false
         if let recentSince {
             var older = max(0, olderLimit)
             let newest = work.filter {
@@ -376,7 +381,24 @@ public actor AutoTranscriptionQueue {
                 let clip = eligible.remove(at: index)
                 eligible.append(clip)
             }
-            selected = eligible.isEmpty && olderLimit > 0 ? Array(newest.prefix(1)) : eligible
+            if recoverOneDeferred {
+                // A long foreground window never displaces ordinary speech. Persist
+                // the third start before export, so killing the app cannot loop it.
+                let candidates = work.filter {
+                    status.shortPassCount(for: $0) == Self.shortPassLimit && issues[$0.id] == nil
+                }
+                if !newest.contains(where: { issues[$0.id] == nil }),
+                   let latest = candidates.max(by: { ($0.source.start, $0.id) < ($1.source.start, $1.id) }) {
+                    recovering = true
+                    // Other eligible clips can get their turn after real progress.
+                    deferred -= candidates.count
+                    selected = [latest]
+                } else {
+                    selected = []
+                }
+            } else {
+                selected = eligible.isEmpty && olderLimit > 0 ? Array(newest.prefix(1)) : eligible
+            }
         } else if let chargingPrioritySince {
             // Charging used to spend its entire grant in an old backlog. Give
             // new speech one first try without moving the backlog cursor. If
@@ -430,6 +452,7 @@ public actor AutoTranscriptionQueue {
                 continue
             }
             let savedBefore = completedClips
+            var committed: (Transcript, URL)?
             let prior = status.attempts?[recording.id]
             let priorInterruption = status.recentInterruptions?[recording.id]
             let input = recording.source.recognitionInput
@@ -502,6 +525,7 @@ public actor AutoTranscriptionQueue {
                     let saved = try await store.saveAutomatically(transcript, recording: recording, replacing: previous)
                     status.attempts?[recording.id] = nil
                     if saved {
+                        committed = (transcript, url)
                         completedClips &+= 1
                         status.lastTranscribedAt = Date()
                         status.lastTranscribedRecordingStart = recording.source.start
@@ -519,12 +543,21 @@ public actor AutoTranscriptionQueue {
                 failedClips &+= 1
                 status.lastFailure = "\(recording.id): \(error.localizedDescription)"
             }
+            if recovering, committed == nil {
+                // An engine or file failure must not reset this revision to
+                // another pair of short attempts on every foreground wake.
+                status.recentInterruptions?[recording.id] = .init(revision: input, count: Self.shortPassLimit + 1)
+                deferred += 1
+            }
             // With only priority clips there was no older-work boundary.
             // A completed pass will run its normal post-transcription repair.
             if recentSince == nil, offset == selected.count - 1 { status.repairBeforePriority = nil }
             track()
             try await store.saveStatus(status)
             if completedClips != savedBefore { await didSaveClip(status.queuedCount) }
+            // Optional, local enrichment follows both durable writes. It cannot
+            // charge an attempt or undo, delay or suppress a transcript save.
+            if let committed, !Task.isCancelled { await afterCommit(committed.0, committed.1) }
             if status.engineUnavailableReason != nil { return }
         }
     }

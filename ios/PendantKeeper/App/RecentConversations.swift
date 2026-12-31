@@ -10,12 +10,23 @@ import SwiftUI
 import UIKit
 
 extension RecentConversation {
-    var possiblePlayback: Bool { isPlayback(during: .saved) }
-
-    func isPlayback(during times: PlaybackTimes) -> Bool {
+    var possiblePlayback: Bool {
         notes?.title.hasPrefix("Likely playback · ") == true ||
-        times.overlaps(from: start, through: end) ||
+        PlaybackTimes.saved.overlaps(from: start, through: end) ||
         passages.contains { MeetingSignal.likelyPlayback($0.text) }
+    }
+
+    /// Suggestions skip a possible broadcast. Folding the *whole* conversation
+    /// needs stronger evidence so a nearby personal reply stays visible.
+    func foldAsPlayback(during times: PlaybackTimes) -> Bool {
+        if times.ownerMarked(from: start, through: end) { return true }
+        let signals = passages.map { times.detectedPlayback(at: $0.start) || MeetingSignal.likelyPlayback($0.text) }
+        let model = notes?.title.hasPrefix("Likely playback · ") == true
+        guard model || signals.contains(true) else { return false }
+        let reply = zip(passages, signals).contains { passage, likely in
+            !likely && MeetingSignal.isPersonalReply(passage.text)
+        }
+        return MeetingSignal.foldPlayback(signals, modelSuggestsPlayback: model, includesPersonalReply: reply)
     }
 }
 
@@ -33,6 +44,7 @@ enum Meetings {
         guard let privacy = KeeperPrivacy.shared else { throw HandoffRefusal.stale }
         if await privacy.marks.unavailable() != nil { await KeeperAutomation.todayPrivacyRefresh.run() }
         try Task.checkCancellation()
+        guard await privacy.marks.unavailable() == nil else { throw HandoffRefusal.stale }
         let support = try SyncJournalStore.defaultDirectory()
         return ConversationCardReader(store: store, cache: ConversationCache(support: support), marks: privacy.marks)
     }
@@ -98,7 +110,7 @@ enum Meetings {
     }
 }
 
-private struct TimelineDay: Identifiable, Sendable {
+struct TimelineDay: Identifiable, Sendable {
     let id: String
     let title: String
     let conversations: [RecentConversation]
@@ -109,7 +121,7 @@ private struct TimelineDay: Identifiable, Sendable {
         var normal: [RecentConversation] = []
         var playback: [RecentConversation] = []
         for item in items {
-            if item.notes != nil && item.isPlayback(during: times) { playback.append(item) }
+            if item.notes != nil && item.foldAsPlayback(during: times) { playback.append(item) }
             else { normal.append(item) }
         }
         let names = Meetings.days(zone)
@@ -126,6 +138,7 @@ private struct MeetingRead: Equatable {
     let active: Bool
     let revision: Int
     let refresh: Int
+    let ready: Int
 }
 
 struct RecentConversations: View {
@@ -153,14 +166,15 @@ struct RecentConversations: View {
     @State private var setup = false
     #if KEEPER_AI_NETWORK
     @AppStorage("keeper.meetingAutomation.lastSave") private var lastSave: Double = 0
-    @State private var drafted: Set<String> = []
     #endif
+    @State private var drafted: Set<String> = []
     @AppStorage("keeper.transcription.minimumDurationSeconds") private var skipUnder: Double = 0
 
     private var read: MeetingRead {
         let state = KeeperAIState.shared
         return MeetingRead(active: phase == .active && state.privacyReadable && KeeperMedia.isUnlocked,
-                           revision: state.privacyRevision, refresh: refresh &+ dayChange &+ retry &+ automation.notesRevision)
+                           revision: state.privacyRevision, refresh: refresh &+ dayChange &+ retry &+ automation.notesRevision,
+                           ready: automation.media?.privacyReadyRevision ?? -1)
     }
 
     private var idle: Bool {
@@ -175,25 +189,13 @@ struct RecentConversations: View {
             if !key.active {
                 Label("Unlock Keeper to see conversations.", systemImage: "lock")
             } else if unavailable {
-                Label("Couldn’t check the saved conversations. Your recordings are still on this iPhone.",
-                      systemImage: "exclamationmark.circle")
+                if let date = dates.first { dateLink(date) }
+                Label("Keeper couldn’t check these conversations yet. It will try again when the recordings are ready.",
+                      systemImage: "lock")
                 Button("Check again") { retry &+= 1; automation.retryRecent() }
             } else if visible && !groups.isEmpty {
                 ForEach(groups) { group in
-                    ForEach(group.conversations) { row in
-                        conversation(row, heading: row.id == group.conversations.first?.id ? group.title : nil)
-                    }
-                    if !group.playback.isEmpty {
-                        DisclosureGroup {
-                            ForEach(group.playback) { row in conversation(row, heading: nil) }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                if group.conversations.isEmpty { dateHeading(group.title) }
-                                Label("Likely playback · \(group.playback.count)", systemImage: "tv")
-                                    .font(.subheadline).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
+                    TimelineDayRows(group: group, written: written, drafted: drafted)
                 }
             } else if hasDates && !dates.isEmpty && loaded == nil {
                 // Useful even before the page clock is ready. Day metadata
@@ -225,6 +227,7 @@ struct RecentConversations: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in dayChange &+= 1 }
+        .onReceive(NotificationCenter.default.publisher(for: .keeperPlaybackChanged)) { _ in retry &+= 1 }
         .task(id: key) { await followConversations(key) }
         .task(id: idle && !automation.recentRunning && loaded == key ? latest?.fingerprint : nil) {
             guard idle, !automation.recentRunning, loaded == key, let latest, latest.notes != nil, !latest.modelWritten else { return }
@@ -270,37 +273,12 @@ struct RecentConversations: View {
         }
     }
 
-    private func dateHeading(_ title: String) -> some View {
-        Text(verbatim: title).font(.title3.bold()).foregroundStyle(.primary)
-            .accessibilityAddTraits(.isHeader)
-    }
-
     @ViewBuilder private func dateLink(_ date: TranscriptCalendarDay) -> some View {
         let label = Label("\(date.day) · \(date.recordings) \(date.recordings == 1 ? "clip" : "clips")",
                           systemImage: "calendar")
         if earlierDay == nil {
             NavigationLink(value: ConversationDayRoute(day: date.day)) { label }
         } else { label }
-    }
-
-    @ViewBuilder private func conversation(_ row: RecentConversation, heading: String?) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let heading { dateHeading(heading) }
-            if row.notes == nil {
-                Label("Private · \(row.start.formatted(date: .omitted, time: .shortened))", systemImage: "lock")
-            } else if let anchor = row.passages.first?.anchor {
-                NavigationLink(value: MeetingRoute(day: row.day, anchor: anchor)) {
-                    VStack(alignment: .leading) {
-                        ConversationRow(item: written?.fingerprint == row.fingerprint ? written ?? row : row)
-                        #if KEEPER_AI_NETWORK
-                        if drafted.contains(row.fingerprint) {
-                            Label("Notes ready", systemImage: "doc.text").font(.caption).foregroundStyle(.tint)
-                        }
-                        #endif
-                    }
-                }
-            }
-        }
     }
 
     private func followStatus() async {
@@ -352,6 +330,7 @@ struct RecentConversations: View {
                     preview = key
                 }
                 let reader = try await Meetings.reader(store)
+                guard !Task.isCancelled, read == key else { return }
                 var result: [TimelineDay] = []
                 for day in olderDays {
                     guard !Task.isCancelled, read == key else { return }
@@ -378,7 +357,20 @@ struct RecentConversations: View {
                 written = nil
                 loaded = nil
                 preview = nil
-                unavailable = true
+                // A page arriving during a scan can invalidate the full
+                // index. Recheck these clips from scratch. No previous text,
+                // cards or actions are reused when the full check fails.
+                if let day = dates.first?.day, let index = automation.media?.index,
+                   let fresh = try? await Meetings.preview(store: store, day: day, index: index),
+                   !fresh.isEmpty {
+                    let group = await TimelineDay.group(fresh, on: day, zone: await store.timeZone)
+                    guard !Task.isCancelled, read == key else { return }
+                    groups = [group]
+                    preview = key
+                    unavailable = false
+                } else if !Task.isCancelled, read == key {
+                    unavailable = true
+                }
             }
         }
     }
@@ -546,6 +538,56 @@ private struct PendantUpdateStatus: View {
     }
 }
 
+/// Shared by Today and the full dated history. The heading travels with
+/// the first row so it is never stranded below the previous day.
+struct TimelineDayRows: View {
+    let group: TimelineDay
+    let written: RecentConversation?
+    let drafted: Set<String>
+
+    var body: some View {
+        ForEach(group.conversations) { row in
+            conversation(row, heading: row.id == group.conversations.first?.id ? group.title : nil)
+        }
+        if !group.playback.isEmpty {
+            DisclosureGroup {
+                ForEach(group.playback) { row in conversation(row, heading: nil) }
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    if group.conversations.isEmpty { dateHeading(group.title) }
+                    Label("Likely playback · \(group.playback.count)", systemImage: "tv")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func dateHeading(_ title: String) -> some View {
+        Text(verbatim: title).font(.title3.bold()).foregroundStyle(.primary)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder private func conversation(_ row: RecentConversation, heading: String?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let heading { dateHeading(heading) }
+            if row.notes == nil {
+                Label("Private · \(row.start.formatted(date: .omitted, time: .shortened))", systemImage: "lock")
+            } else if let anchor = row.passages.first?.anchor {
+                NavigationLink(value: MeetingRoute(day: row.day, anchor: anchor)) {
+                    VStack(alignment: .leading) {
+                        ConversationRow(item: written?.fingerprint == row.fingerprint ? written ?? row : row)
+                        #if KEEPER_AI_NETWORK
+                        if drafted.contains(row.fingerprint) {
+                            Label("Notes ready", systemImage: "doc.text").font(.caption).foregroundStyle(.tint)
+                        }
+                        #endif
+                    }
+                }
+            }
+        }
+    }
+}
+
 private struct ConversationRow: View {
     let item: RecentConversation
     @State private var cue: MeetingCue?
@@ -555,9 +597,6 @@ private struct ConversationRow: View {
             Text(item.start.formatted(date: .omitted, time: .shortened) + " – " + item.end.formatted(date: .omitted, time: .shortened))
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             Text(verbatim: item.notes?.title ?? "Conversation").font(.headline)
-            if item.possiblePlayback && item.notes?.title.hasPrefix("Likely playback · ") != true {
-                Label("Likely playback", systemImage: "tv").font(.caption).foregroundStyle(.secondary)
-            }
             Text(verbatim: item.notes?.summary ?? "").font(.subheadline).lineLimit(3).foregroundStyle(.secondary)
             if let cue {
                 Label(cue.text, systemImage: cue.action ? "checklist" : "flag")
@@ -585,19 +624,28 @@ struct MeetingDetail: View {
     @State private var excerpt: RecentConversation?
     @State private var loaded: MeetingRead?
     @State private var failed = false
+    @State private var retry = 0
 
     private var read: MeetingRead {
         let state = KeeperAIState.shared
         return MeetingRead(active: phase == .active && state.privacyReadable && KeeperMedia.isUnlocked,
-                           revision: state.privacyRevision, refresh: 0)
+                           revision: state.privacyRevision, refresh: retry,
+                           ready: automation.media?.privacyReadyRevision ?? -1)
     }
 
     var body: some View {
         let key = read
         Group {
-            if !key.active || failed {
-                ContentUnavailableView("Conversation unavailable", systemImage: "lock",
-                    description: Text("Return to Today to check the latest audio and Private marks."))
+            if !key.active {
+                ContentUnavailableView("Unlock Keeper", systemImage: "lock")
+            } else if failed {
+                ContentUnavailableView {
+                    Label("Conversation unavailable", systemImage: "lock")
+                } description: {
+                    Text("Keeper needs to check the recording and its Private marks before showing it.")
+                } actions: {
+                    Button("Check again") { retry &+= 1 }
+                }
             } else if let meeting, loaded == key {
                 MeetingPage(store: store, item: meeting, play: play)
                     .id(meeting.fingerprint)
@@ -636,6 +684,7 @@ struct MeetingDetail: View {
                         loaded = key
                     }
                     let reader = try await Meetings.reader(store)
+                    guard !Task.isCancelled, read == key else { return }
                     // Newest-first recognition can prepend clips to this meeting, changing its ID.
                     // Follow the passage that was tapped only while it is still readable.
                     let value = try await reader.recent(on: route.day).first { $0.notes != nil && $0.passages.contains { $0.anchor == route.anchor } }
@@ -645,10 +694,16 @@ struct MeetingDetail: View {
                     loaded = key
                     failed = value == nil
                 } catch {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, read == key else { return }
                     meeting = nil
                     excerpt = nil
-                    failed = true
+                    let fresh = if let index = automation.media?.index {
+                        try? await Meetings.preview(store: store, day: route.day, index: index)
+                    } else { [RecentConversation]?.none }
+                    guard !Task.isCancelled, read == key else { return }
+                    excerpt = fresh?.first { $0.notes != nil && $0.passages.contains { $0.anchor == route.anchor } }
+                    loaded = key
+                    failed = excerpt == nil
                 }
             }
         }

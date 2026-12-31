@@ -116,6 +116,14 @@ final class PhoneConversationTests: XCTestCase {
         XCTAssertTrue(screen.contains("$0.notes != nil && $0.passages.contains { $0.anchor == route.anchor }"))
     }
 
+    func testBothTimelineAndDetailWakeWhenThePrivacyCheckFinishesWithoutANewClip() throws {
+        let screen = try app("RecentConversations.swift")
+        XCTAssertEqual(screen.components(separatedBy: "ready: automation.media?.privacyReadyRevision ?? -1").count - 1, 2)
+        XCTAssertTrue(screen.contains("guard await privacy.marks.unavailable() == nil else { throw HandoffRefusal.stale }"))
+        XCTAssertTrue(screen.contains("excerpt = fresh?.first { $0.notes != nil"))
+        XCTAssertTrue(screen.contains("let fresh = try? await Meetings.preview(store: store, day: day, index: index)"))
+    }
+
     func testPhoneCanProcessNewSpeechWithoutAChargerOrAnOpenTab() throws {
         let app = try app("PendantKeeperApp.swift")
         let automation = try self.app("KeeperAutomation.swift")

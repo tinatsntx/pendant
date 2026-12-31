@@ -206,7 +206,9 @@ final class HandoffSourceGuardTests: XCTestCase {
         let media = try source("RecordingsTab.swift")
         // The privacy index hears how a scan ended, and nothing else does.
         let scan = section(media, from: "func beginScan() -> @MainActor (AudioScan?) -> ArchivePageIndex.ScanOutcome {", to: "\n    }\n")
-        XCTAssertTrue(scan.contains("return index.finish(scan, clock: result?.clock, unlockedThroughout: unlockedThroughout)"))
+        XCTAssertTrue(scan.contains("let outcome = index.finish(scan, clock: result?.clock, unlockedThroughout: unlockedThroughout)"))
+        XCTAssertTrue(scan.contains("if wasMissing && outcome == .accepted { self?.privacyReadyRevision &+= 1 }"))
+        XCTAssertTrue(scan.contains("return outcome"))
         XCTAssertTrue(scan.contains("startedUnlocked && Self.isUnlocked && Self.protectedDataChanges == changesAtStart"))
         // `main`'s list wiring: the list shows its own scan and hands it to `update`, exactly as on `main`.
         XCTAssertTrue(media.contains("RecordingsView(index: media.index, refreshID: media.refreshID, load: media.recordingLibrary,"))

@@ -9,12 +9,77 @@ public enum MeetingSignal {
     private static let background = [
         "doors will open", "doors open on the", "stand clear of the", "mind the gap", "next station is",
         "previously on", "on the next episode", "next time on", "skip intro", "end credits",
-        "a netflix original", "subtitles by", "closed captioning", "like and subscribe", "after these messages"
+        "a netflix original", "subtitles by", "closed captioning", "like and subscribe", "after these messages",
+        "this program contains", "viewer discretion is advised", "this program is brought to you by",
+        "this episode is sponsored by", "this portion of our broadcast", "stay tuned for scenes",
+        "back after this commercial break", "we ll be right back after", "thanks for watching",
+        "don t forget to subscribe", "hit the notification bell", "a message from our sponsors",
+        "and now back to our regularly scheduled", "coverage continues after the break",
+        "live from the newsroom", "welcome back to the show", "you re watching live coverage",
+        "call now to order", "for a limited time only", "individual results may vary"
     ]
 
     public static func likelyPlayback(_ text: String) -> Bool {
         let line = words(text)
         return background.contains { line.contains(" " + $0 + " ") }
+    }
+
+    /// These phrases are ambiguous on their own. Only use them together with
+    /// independent acoustic evidence from the same few seconds of audio.
+    public static func needsPlaybackEvidence(_ text: String) -> Bool {
+        let line = words(text)
+        guard !personalSpeech(line) else { return false }
+        return ["stay tuned", "coming up next", "we ll be right back", "welcome back",
+                "thanks for joining us", "back to you", "back to the studio", "commercial break",
+                "after the break", "at halftime", "from the field", "live coverage",
+                "the final score", "in tonight s news", "breaking news", "our next guest",
+                "our studio audience", "the crowd goes wild", "this season", "our sponsor",
+                "visit our website", "offer ends", "terms and conditions apply", "streaming now"]
+            .contains { line.contains(" " + $0 + " ") }
+    }
+
+    private static func personalSpeech(_ line: String) -> Bool {
+        [" remind me ", " can you ", " could you ", " did you ", " i promised ", " i need to ",
+         " i ll call ", " i will send ", " we agreed ", " turn off the tv ", " turn the tv "]
+            .contains(where: line.contains)
+    }
+
+    /// Count independent classification windows, not the number of labels
+    /// returned for one window. A song, crowd or laugh alone isn't a TV.
+    public struct SoundEvidence: Sendable {
+        private var media = Set<Int>()
+        private var production = Set<Int>()
+
+        public init() {}
+        public mutating func observe(_ label: String, confidence: Double, second: Int) {
+            guard (0...1).contains(confidence), second >= 0 else { return }
+            switch label {
+            case "television", "tv", "radio", "television_sound":
+                if confidence >= 0.85 { media.insert(second) }
+            case "music", "applause", "cheering", "crowd", "clapping":
+                if confidence >= 0.72 { production.insert(second) }
+            default: break
+            }
+        }
+
+        public func supportsPlayback(_ text: String) -> Bool {
+            guard !MeetingSignal.personalSpeech(MeetingSignal.words(text)) else { return false }
+            return media.count >= 2 || (production.count >= 2 && MeetingSignal.needsPlaybackEvidence(text))
+        }
+    }
+
+    /// Keep a mixed conversation on the main timeline. A line from a
+    /// broadcast is never enough to bury a personal reply beside it.
+    public static func foldPlayback(_ signals: [Bool], modelSuggestsPlayback: Bool,
+                                    includesPersonalReply: Bool) -> Bool {
+        guard !signals.isEmpty, !includesPersonalReply else { return false }
+        if modelSuggestsPlayback { return true }
+        let count = signals.count(where: { $0 })
+        return count == signals.count || (count >= 2 && count * 3 >= signals.count * 2)
+    }
+
+    public static func isPersonalReply(_ text: String) -> Bool {
+        personalSpeech(words(text))
     }
 
     // QueryTerms splits contractions at either kind of apostrophe. Check the source too:
@@ -31,7 +96,7 @@ public enum MeetingSignal {
     // Short commands can be reworded summaries of real requests, or snippets of narration.
     // For an ambiguous fragment, require evidence of intent in the recorded words.
     static func supportedSuggestion(_ label: String, quotes: [String]) -> Bool {
-        guard hasActionDetail(label), !quotes.contains(where: { negated(words($0)) }) else { return false }
+        guard hasActionDetail(label), !quotes.contains(where: { negated(words($0)) || likelyPlayback($0) }) else { return false }
         let line = words(label)
         let parts = line.split(separator: " ")
         // The clause splitter leaves the join on the first action of a compound sentence.
@@ -90,7 +155,8 @@ public enum MeetingSignal {
 
     /// 'Will' alone is a very common search hit. Require a speaker plus an actual undertaking.
     static func commitment(_ text: String) -> Bool {
-        TodoExtraction.sentences(in: text).contains { sentence in
+        guard !likelyPlayback(text) else { return false }
+        return TodoExtraction.sentences(in: text).contains { sentence in
             guard hasActionDetail(sentence) else { return false }
             let line = words(sentence)
             for subject in ["i", "we"] {

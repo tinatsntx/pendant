@@ -105,10 +105,10 @@ struct MeetingSetupRows: View {
             }
             Button { destination = .tv } label: {
                 HStack {
-                    Label("TV mode", systemImage: "tv")
+                    Label("TV & playback filtering", systemImage: "tv")
                     Spacer()
                     TimelineView(.periodic(from: .now, by: 60)) { context in
-                        Text(PlaybackTimes.saved.watching(at: context.date) ? "On" : "Off")
+                        Text(PlaybackTimes.saved.watching(at: context.date) ? "Manual" : "Automatic")
                             .foregroundStyle(.secondary)
                     }
                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
@@ -411,11 +411,17 @@ private struct TVModeSetup: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
+                Section("Automatic filtering") {
+                    Text("Keeper looks for signs of a broadcast in saved speech. It can also check short parts of the saved audio on this iPhone. Likely playback is grouped separately in Conversations and left out of automatic suggestions. Recordings and search still include it.")
+                    Text("TV dialogue can sound like a conversation. Open Likely playback under a date to review anything Keeper grouped there.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Optional override") {
                     Toggle("Watching TV", isOn: Binding(
                         get: { watching },
                         set: { next in
                             PlaybackTimes.saved.setWatching(next, at: Date())
+                            NotificationCenter.default.post(name: .keeperPlaybackChanged, object: nil)
                             watching = next
                         }
                     ))
@@ -423,7 +429,7 @@ private struct TVModeSetup: View {
                     Text("Use this while watching on any screen. Keeper skips this time for reminder suggestions, weekly commitments and automatic meeting notes. Real conversations can be missed. Audio and transcripts stay available. TV mode ends after four hours.")
                 }
                 Section("Watching on this iPhone?") {
-                    DisclosureGroup("Turn on TV mode automatically") {
+                    DisclosureGroup("Use an app shortcut instead") {
                         GuideRow("1.circle", "When Netflix opens",
                                  "In Shortcuts, tap Automation → + → App. Choose Netflix or another video app, Is Opened and Run Immediately.")
                         GuideRow("tv", "Set Keeper TV Mode",
@@ -440,7 +446,7 @@ private struct TVModeSetup: View {
                     try? await Task.sleep(for: .seconds(60))
                 }
             }
-            .navigationTitle("TV mode")
+            .navigationTitle("Playback filtering")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
         }

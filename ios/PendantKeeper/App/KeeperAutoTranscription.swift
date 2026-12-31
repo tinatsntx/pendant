@@ -382,6 +382,9 @@ final class SpeechJobInput<Value: Sendable> {
 }
 
 #if !SWIFT_PACKAGE
+@preconcurrency import AVFoundation
+@preconcurrency import SoundAnalysis
+import PendantAssistant
 import PendantAudio
 import PendantTranscripts
 import UIKit
@@ -493,6 +496,9 @@ final class KeeperAutoTranscription {
                          didSaveClip: @escaping @MainActor @Sendable (Int) -> Void = { _ in }) async throws {
         let snapshot: RecordingIndex.Snapshot
         if let input {
+            // A new name may have arrived after the previous pass. The
+            // replacement guard applies even if this job can reuse its scan.
+            try await KeeperSpeakers.shared.placeOlderLabels()
             snapshot = try await input.read(generation: { KeeperArchive.privacyGeneration },
                 usable: { mayStartClip() && KeeperMedia.isUnlocked && media.privacyIndex.current != nil },
                 scan: { try await refresh() })
@@ -515,19 +521,50 @@ final class KeeperAutoTranscription {
         let hour = Date().addingTimeInterval(-3600)
         let speechDeadline = RecentSpeechPass.recognitionDeadline(deadline, now: Date(),
             foreground: UIApplication.shared.applicationState == .active, systemGrant: expiration != nil || recentSince == nil)
-        try await queue.run(recordings, deadline: speechDeadline, recentSince: recentSince, olderLimit: olderLimit,
-                            chargingPrioritySince: recentSince == nil ? hour : nil,
-                            beforeChargingBacklog: { [store] in try await summarizer.regenerateChangedDays(in: store) },
-                            mayStartClip: { await mayStartClip() }, didSaveClip: { await didSaveClip($0) }) { id in
+        func recognize(until end: Date, recover: Bool = false) async throws {
+            try await queue.run(recordings, deadline: end, recentSince: recentSince, olderLimit: olderLimit,
+                                chargingPrioritySince: recentSince == nil ? hour : nil, recoverOneDeferred: recover,
+                                beforeChargingBacklog: { [store] in try await summarizer.regenerateChangedDays(in: store) },
+                                mayStartClip: {
+                                    guard await mayStartClip() else { return false }
+                                    if !recover { return true }
+                                    return await MainActor.run { Self.canTryLongClip }
+                                }, didSaveClip: { await didSaveClip($0) },
+                                afterCommit: { transcript, url in
+                guard let recording = byID[transcript.recordingID], recording.hasTrustedDate,
+                      await mayStartClip(), await MainActor.run(body: { KeeperMedia.isUnlocked }) else { return }
+                let changed = try? await Self.background {
+                    LocalPlaybackProbe.check(transcript, recording: recording, wav: url)
+                }
+                if changed == true {
+                    await MainActor.run { NotificationCenter.default.post(name: .keeperPlaybackChanged, object: nil) }
+                }
+            }) { id in
+                try Task.checkCancellation()
+                guard let recording = byID[id], !recording.inICloudDrive else { throw CocoaError(.fileReadNoSuchFile) }
+                await statusChanged("Preparing audio for transcription…")
+                let url = try await Self.background { try index.exportLocalWAV(recording) }
+                try Task.checkCancellation()
+                await statusChanged("Transcribing speech on this iPhone…")
+                return url
+            }
+        }
+        try await recognize(until: speechDeadline)
+        // A charging wake is discretionary. Use one longer attempt for
+        // previously interrupted audio while the app is actually open.
+        // Never extend a background grant or block any newer, ready speech.
+        if recentSince != nil, expiration == nil, Self.canTryLongClip, mayStartClip(),
+           await queue.hasDeferredSpeech, !(await queue.hasReadySpeech), !(await queue.isWaitingForSpace()) {
             try Task.checkCancellation()
-            guard let recording = byID[id], !recording.inICloudDrive else { throw CocoaError(.fileReadNoSuchFile) }
-            await statusChanged("Preparing audio for transcription…")
-            let url = try await Self.background { try index.exportLocalWAV(recording) }
-            try Task.checkCancellation()
-            await statusChanged("Transcribing speech on this iPhone…")
-            return url
+            try await recognize(until: Date().addingTimeInterval(8 * 60), recover: true)
         }
         if recentSince == nil { try await summarizer.regenerateChangedDays(in: store) }
+    }
+
+    private static var canTryLongClip: Bool {
+        UIApplication.shared.applicationState == .active && KeeperMedia.isUnlocked &&
+        !ProcessInfo.processInfo.isLowPowerModeEnabled &&
+        ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
     }
 
     private func refresh() async throws -> RecordingIndex.Snapshot {
@@ -586,6 +623,82 @@ final class KeeperAutoTranscription {
         return try await withTaskCancellationHandler {
             return try await worker.value
         } onCancel: { worker.cancel() }
+    }
+}
+
+extension Notification.Name {
+    static let keeperPlaybackChanged = Notification.Name("keeper.playbackChanged")
+}
+
+/// The WAV is the existing on-device transcription input. No recording session,
+/// microphone, player state, remote model, file export or offloaded audio fetch.
+private final class LocalPlaybackProbe: NSObject, SNResultsObserving {
+    private let lock = NSLock()
+    private var observed = MeetingSignal.SoundEvidence()
+    private var failed = false
+
+    // Label sets can differ by OS. A device without a dedicated media label
+    // only samples ambiguous host cues. Music by itself never suppresses speech.
+    private static let hasDirectLabel: Bool = {
+        guard let request = try? SNClassifySoundRequest(classifierIdentifier: .version1) else { return false }
+        return request.knownClassifications.contains { ["television", "tv", "radio", "television_sound"].contains($0) }
+    }()
+
+    func request(_ request: any SNRequest, didProduce result: any SNResult) {
+        guard let result = result as? SNClassificationResult else { return }
+        let time = result.timeRange.start.seconds
+        guard time.isFinite, (0..<10).contains(time) else { return }
+        lock.withLock {
+            for item in result.classifications.prefix(4) {
+                observed.observe(item.identifier, confidence: item.confidence, second: Int(time))
+            }
+        }
+    }
+
+    func request(_ request: any SNRequest, didFailWithError error: any Error) {
+        lock.withLock { failed = true }
+    }
+
+    static func check(_ transcript: Transcript, recording: Recording, wav: URL) -> Bool {
+        guard !Task.isCancelled, wav.isFileURL, !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue else { return false }
+        var windows: [DateInterval] = []
+        var probes = 0
+        for segment in transcript.segments {
+            guard !Task.isCancelled else { return false }
+            guard probes < 3 else { break }
+            guard segment.startOffset.isFinite, segment.startOffset >= 0,
+                  segment.startOffset < recording.duration, segment.endOffset.isFinite,
+                  segment.endOffset > segment.startOffset,
+                  hasDirectLabel || MeetingSignal.needsPlaybackEvidence(segment.text) else { continue }
+            probes += 1
+            let sample = LocalPlaybackProbe()
+            do {
+                let file = try AVAudioFile(forReading: wav)
+                let format = file.processingFormat
+                let rate = format.sampleRate
+                guard rate.isFinite, (8_000...192_000).contains(rate), file.length > 0,
+                      segment.startOffset < Double(file.length) / rate else { continue }
+                file.framePosition = AVAudioFramePosition(max(0, segment.startOffset - 2) * rate)
+                let frames = AVAudioFrameCount(min(6 * rate, Double(file.length - file.framePosition)))
+                guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { continue }
+                try file.read(into: buffer, frameCount: frames)
+                let analyzer = SNAudioStreamAnalyzer(format: format)
+                let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
+                request.overlapFactor = 0
+                try analyzer.add(request, withObserver: sample)
+                analyzer.analyze(buffer, atAudioFramePosition: 0)
+                analyzer.completeAnalysis()
+                let supports = sample.lock.withLock { !sample.failed && sample.observed.supportsPlayback(segment.text) }
+                if supports {
+                    let start = recording.transcriptDate(at: segment.startOffset)
+                    let duration = min(30, segment.endOffset - segment.startOffset)
+                    windows.append(DateInterval(start: start, duration: duration))
+                }
+            } catch { continue }
+        }
+        guard !Task.isCancelled else { return false }
+        return PlaybackTimes.replaceDetections(for: recording.start, with: windows)
     }
 }
 #endif

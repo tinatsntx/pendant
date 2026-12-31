@@ -67,7 +67,11 @@ struct TodoDay: Sendable {
         // as Private, and the marks judge each transcript by the source read with its text.
         let privateIDs = await ConversationDay.privateRecordings(among: ids, sources: sources, marks: marks)
         // A recording with no transcript source read with its text is not vouched for: left out too.
-        let allowed = candidates.filter { !privateIDs.contains($0.recordingID) && sources[$0.recordingID] != nil }
+        let playback = PlaybackTimes.saved
+        let allowed = candidates.filter {
+            !privateIDs.contains($0.recordingID) && sources[$0.recordingID] != nil &&
+            !playback.contains($0.date) && !MeetingSignal.likelyPlayback($0.text)
+        }
         return TodoDay(day: day, timeZone: zone, passages: allowed, versions: snapshot.transcripts.mapValues(\.version),
                        recordingIDs: ids, sources: sources, privateIDs: privateIDs)
     }

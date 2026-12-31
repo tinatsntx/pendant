@@ -145,3 +145,63 @@ func concreteActionsRemainAvailable(_ line: String) {
     #expect(sentText(request).contains("mail the estimate"))
     #expect(turn?.answer?.citations.first?.recordingID == askID(10))
 }
+
+@Test func automaticPlaybackRequiresMultipleAcousticWindowsAndNearbyBroadcastContext() {
+    var sound = MeetingSignal.SoundEvidence()
+    let host = "Welcome back, our next guest is here"
+    #expect(!MeetingSignal.likelyPlayback(host))
+    sound.observe("applause", confidence: 0.98, second: 0)
+    sound.observe("crowd", confidence: 0.94, second: 0)
+    sound.observe("music", confidence: 0.43, second: 1)
+    #expect(!sound.supportsPlayback(host))
+    sound.observe("cheering", confidence: 0.96, second: 2)
+    #expect(sound.supportsPlayback(host))
+    #expect(!sound.supportsPlayback("Can you remind me about our next guest?"))
+    #expect(!sound.supportsPlayback("The kids are singing in the other room"))
+    #expect(!sound.supportsPlayback("I will call the office tomorrow"))
+    var direct = MeetingSignal.SoundEvidence()
+    direct.observe("television", confidence: 0.96, second: 1)
+    direct.observe("radio", confidence: 0.76, second: 2)
+    #expect(!direct.supportsPlayback("A fictional speaker"))
+    direct.observe("television", confidence: 0.93, second: 3)
+    #expect(direct.supportsPlayback("A fictional speaker"))
+    #expect(!direct.supportsPlayback("Could you get the door please?"))
+}
+
+@Test func ambiguousSpeechAndMixedConversationsStayVisible() {
+    for line in ["I’ll cancel Netflix tomorrow", "Please turn off the TV", "The music was great",
+                 "Can you bring that back to me?", "I saw the news on television."] {
+        #expect(!MeetingSignal.likelyPlayback(line))
+    }
+    #expect(MeetingSignal.likelyPlayback("This episode is sponsored by the local studio."))
+    #expect(!MeetingSignal.commitment("Viewer discretion is advised. I will send the files."))
+    #expect(!MeetingSignal.foldPlayback([true, false], modelSuggestsPlayback: false, includesPersonalReply: false))
+    #expect(!MeetingSignal.foldPlayback([true, true, false], modelSuggestsPlayback: true, includesPersonalReply: true))
+    #expect(MeetingSignal.foldPlayback([true, true, false], modelSuggestsPlayback: false, includesPersonalReply: false))
+    #expect(MeetingSignal.foldPlayback([true], modelSuggestsPlayback: false, includesPersonalReply: false))
+    #expect(!MeetingSignal.foldPlayback([], modelSuggestsPlayback: true, includesPersonalReply: false))
+}
+
+@Test func automaticHintsAreBoundedSeparateAndDoNotStartTVMode() throws {
+    let id = "playback-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: id))
+    defer { defaults.removePersistentDomain(forName: id) }
+    let start = todoDate()
+    let first = DateInterval(start: start.addingTimeInterval(5), duration: 4)
+    let overlap = DateInterval(start: start.addingTimeInterval(7), duration: 6)
+    let distant = DateInterval(start: start.addingTimeInterval(21), duration: 5)
+    let oversized = DateInterval(start: start.addingTimeInterval(30), duration: 1200)
+    PlaybackTimes.replaceDetections(for: start, with: [oversized, first, overlap, distant], defaults: defaults)
+    let hints = PlaybackTimes.load(defaults)
+    #expect(!hints.watching(at: first.start))
+    #expect(!hints.ownerMarked(from: first.start, through: overlap.end))
+    #expect(hints.contains(first.start))
+    #expect(hints.contains(first.end))
+    #expect(!hints.contains(overlap.end))
+    #expect(hints.contains(distant.start))
+    #expect(!hints.contains(oversized.start))
+    let manual = try JSONDecoder().decode(PlaybackTimes.self, from: JSONEncoder().encode(hints))
+    #expect(!manual.contains(first.start))
+    PlaybackTimes.replaceDetections(for: start, with: [], defaults: defaults)
+    #expect(!PlaybackTimes.load(defaults).contains(first.start))
+}
