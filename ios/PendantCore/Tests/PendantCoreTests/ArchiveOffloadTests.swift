@@ -439,6 +439,78 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: target), Data("trusted 1750000000000".utf8))
     }
 
+    func testReceiptReaderNeverReusesADateOrFollowsAReplacedFileOrDirectory() throws {
+        let f = try Fixture(self)
+        f.archive.close()
+        let reader = try XCTUnwrap(RecordingTime.ReceiptReader(in: f.root))
+        let expected = Date(timeIntervalSince1970: 1_750_000_000)
+        func current() -> Date? { reader.trustedDate(scope: f.scope, index: 1) }
+        let bytes = Data("trusted 1750000000000".utf8)
+        XCTAssertEqual(current(), expected)
+        XCTAssertNil(reader.trustedDate(scope: f.scope, index: 2))
+        let crafted = Data(#"{"device":"test","session":7,"epoch":"../outside"}"#.utf8)
+        let invalid = try JSONDecoder().decode(PageScope.self, from: crafted)
+        XCTAssertNil(reader.trustedDate(scope: invalid, index: 1))
+        XCTAssertEqual(current(), expected)
+        let files = FileManager.default
+        let hold = try RecordingTime.hold(in: f.root, scope: f.scope, index: 1)
+        let pointer = f.root.appendingPathComponent("ledger/index/\(f.scope.directoryName)/1.json")
+        let other = f.root.appendingPathComponent("other-file")
+        for bad in [Data([1]), Data("trusted 1750".utf8), Data("trusted 1750000000000 ".utf8), Data(count: 1024)] {
+            try bad.write(to: hold, options: .atomic)
+            XCTAssertNil(current())
+        }
+        try bytes.write(to: hold, options: .atomic)
+        XCTAssertEqual(current(), expected)
+        for url in [hold, pointer] {
+            try files.moveItem(at: url, to: other)
+            XCTAssertNil(current())
+            try files.createSymbolicLink(at: url, withDestinationURL: other)
+            XCTAssertNil(current())
+            try files.removeItem(at: url)
+            try files.linkItem(at: other, to: url)
+            XCTAssertNil(current())
+            try files.removeItem(at: url)
+            try files.moveItem(at: other, to: url)
+            XCTAssertEqual(current(), expected)
+        }
+        let folder = hold.deletingLastPathComponent()
+        try files.moveItem(at: folder, to: other)
+        try files.createSymbolicLink(at: folder, withDestinationURL: other)
+        XCTAssertNil(current(), "The old descriptor must not vouch for a directory moved out of scope")
+        XCTAssertNil(RecordingTime.ReceiptReader(in: f.root)?.trustedDate(scope: f.scope, index: 1))
+    }
+
+    func testReceiptReaderMatchesColdPathAcrossSyntheticPages() throws {
+        let f = try Fixture(self)
+        f.archive.close()
+        let files = FileManager.default
+        let env = ProcessInfo.processInfo.environment
+        let count = min(100_000, max(64, Int(env["PENDANT_RECEIPT_READS"] ?? "") ?? 64))
+        let folder = f.root.appendingPathComponent("clock-holds/\(f.scope.directoryName)")
+        let index = f.root.appendingPathComponent("ledger/index/\(f.scope.directoryName)")
+        for i in 2...count {
+            if i % 29 != 0 {
+                let bytes = i % 7 == 0 ? Data([1]) : Data("trusted \(1_750_000_000_000 + i)".utf8)
+                try bytes.write(to: folder.appendingPathComponent(String(i)))
+            }
+            if i % 17 != 0 { try Data("{}".utf8).write(to: index.appendingPathComponent("\(i).json")) }
+        }
+        let start = ContinuousClock.now
+        let expected = (1...count).map { RecordingTime.trustedDate(in: f.root, scope: f.scope, index: UInt32($0)) }
+        let before = ContinuousClock.now
+        let reader = try XCTUnwrap(RecordingTime.ReceiptReader(in: f.root))
+        let actual = (1...count).map { reader.trustedDate(scope: f.scope, index: UInt32($0)) }
+        let end = ContinuousClock.now
+        XCTAssertEqual(expected, actual)
+        XCTAssertNotNil(actual[0])
+        XCTAssertNil(actual[16])
+        XCTAssertTrue(files.fileExists(atPath: folder.path))
+        if env["PENDANT_RECEIPT_READS"] != nil {
+            print("Synthetic receipt reads=\(count) baseline=\(before - start) scoped=\(end - before) dated=\(actual.compactMap { $0 }.count)")
+        }
+    }
+
     func testTornBackfillDecisionBecomesVetoBeforeCompletion() throws {
         var f = try Fixture(self)
         f.archive.close()

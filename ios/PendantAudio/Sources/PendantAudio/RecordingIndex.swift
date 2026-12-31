@@ -178,6 +178,7 @@ public struct RecordingIndex: Sendable {
                 let stride = (waveSlice.count + activeWorkers - 1) / activeWorkers
                 DispatchQueue.concurrentPerform(iterations: activeWorkers) { worker in
                     let dirCursor = self.pages.makeCursor()
+                    let dates = RecordingTime.ReceiptReader(in: self.pages.root)
                     let slotStart = worker * stride
                     let slotEnd = min(waveSlice.count, slotStart + stride)
                     guard slotStart < slotEnd else { return }
@@ -205,7 +206,7 @@ public struct RecordingIndex: Sendable {
                                         cursor: dirCursor, hasOffloadDir: hasOffloadDir
                                     )
                                     if let cached, saved[entry.rawPath] != cached { changes[entry.rawPath] = cached }
-                                    let date = RecordingGroups.trustedDate(entry, result: outcome, root: self.pages.root)
+                                    let date = RecordingGroups.trustedDate(entry, result: outcome, dates: dates)
                                     outcomes.append((outcome, inCloud, cached?.packetlessLayout, date))
                                 }
                                 if cancelFlag.isSet { return }

@@ -36,10 +36,12 @@ enum KeeperTranscripts {
             // Every transcript save advances the privacy epoch at the write itself.
             let store = try TranscriptStore(directory: directory, timeZone: .current,
                                             hasCalendarDate: { transcript in
-                guard let source = transcript.sourceRevision, source.start == transcript.recordingStart else { return false }
+                guard let source = transcript.sourceRevision, source.start == transcript.recordingStart,
+                      let dates = RecordingTime.ReceiptReader(in: root) else { return false }
+                var scope: PageScope?
                 return TranscriptSource.hasCalendarDate(recordingID: transcript.recordingID, revision: source.revision) { range, page in
-                    guard let scope = try? PageScope(device: range.device, session: range.session, epoch: range.epoch),
-                          let date = RecordingTime.trustedDate(in: root, scope: scope, index: page) else { return false }
+                    if scope == nil { scope = try? PageScope(device: range.device, session: range.session, epoch: range.epoch) }
+                    guard let scope, let date = dates.trustedDate(scope: scope, index: page) else { return false }
                     // The first page may start before the split recording.
                     return page != range.firstPage ||
                         abs(date.addingTimeInterval(Double(range.start.packet) / 50).timeIntervalSince(source.start)) < 0.001
