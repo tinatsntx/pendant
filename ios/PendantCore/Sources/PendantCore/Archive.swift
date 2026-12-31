@@ -1829,11 +1829,19 @@ extension Archive {
     /// The result of comparing one interrupted write with published files on this phone.
     /// No names, bytes, tokens or durable authorization leave the archive.
     public enum PendingCopy: Equatable, Sendable {
-        case page, route, lookup, unmatched, empty, notLocal, inaccessible
+        case page, route, lookup, unmatched, empty, notLocal, inaccessible, sizeLimit
     }
 
     @_spi(KeeperStorageFreeing)
     public static let maximumPendingFiles = 64
+
+    private static let pendingComparisonBudget = 8 * 1024 * 1024
+    private static let maximumPendingFileBytes = 4 * 1024 * 1024
+
+    private enum InterruptedMatch {
+        case duplicate(PendingDuplicate)
+        case sizeLimit
+    }
 
     fileprivate struct PendingDuplicate: Equatable, Sendable {
         let entry: LedgerEntry
@@ -1860,11 +1868,14 @@ extension Archive {
         guard !closed, dataAvailable, currentState == .ready, writer != nil, let ledger else {
             throw StorageFreeingError.unavailable
         }
-        var budget = 8 * 1024 * 1024
+        var budget = Self.pendingComparisonBudget
         return try interruptedFiles().sorted { $0.lastPathComponent < $1.lastPathComponent }.map { file in
             do {
-                return try matchInterruptedFile(file, ledger: ledger, device: device, epoch: epoch,
-                                                sessionLimit: .max, remainingBytes: &budget).kind
+                switch try matchInterruptedFile(file, ledger: ledger, device: device, epoch: epoch,
+                                                sessionLimit: .max, remainingBytes: &budget) {
+                case .duplicate(let match): return match.kind
+                case .sizeLimit: return .sizeLimit
+                }
             } catch ArchiveOffloadError.phoneCopyRequired {
                 return .notLocal
             } catch StorageFreeingError.evidence {
@@ -1886,7 +1897,7 @@ extension Archive {
     /// move or discard them. Only an exact duplicate of an independently committed local
     /// page, its route or its lookup can be accounted for. Never follow a pending path.
     private func matchInterruptedFile(_ file: URL, ledger: Ledger, device: String, epoch: String,
-                                      sessionLimit: UInt32, remainingBytes: inout Int) throws -> PendingDuplicate {
+                                      sessionLimit: UInt32, remainingBytes: inout Int) throws -> InterruptedMatch {
         let name = file.lastPathComponent
         let parts = name.components(separatedBy: "-.pending-")
         guard parts.count == 2, parts.allSatisfy({ UUID(uuidString: $0)?.uuidString == $0 }) else {
@@ -1896,8 +1907,8 @@ extension Archive {
         let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
         guard attrs[.type] as? FileAttributeType == .typeRegular,
               (attrs[.referenceCount] as? NSNumber)?.intValue == 1,
-              let size = (attrs[.size] as? NSNumber)?.intValue, (1...4 * 1024 * 1024).contains(size),
-              size <= remainingBytes else { throw StorageFreeingError.evidence }
+              let size = (attrs[.size] as? NSNumber)?.intValue, size > 0 else { throw StorageFreeingError.evidence }
+        guard size <= Self.maximumPendingFileBytes, size <= remainingBytes else { return .sizeLimit }
         remainingBytes -= size
         let bytes = try local.read(file)
         guard bytes.count == size else { throw StorageFreeingError.evidence }
@@ -1936,17 +1947,20 @@ extension Archive {
               page.classification == entry.classification,
               page.classification == .audio || page.classification == .unverified,
               !page.frames.isEmpty || page.isStrictDeviceStatus else { throw StorageFreeingError.evidence }
-        return PendingDuplicate(entry: entry, digest: SHA256.hex(bytes), kind: kind)
+        return .duplicate(PendingDuplicate(entry: entry, digest: SHA256.hex(bytes), kind: kind))
     }
 
     private func pendingDuplicates(ledger: Ledger, device: String, epoch: String,
                                    sessionLimit: UInt32) throws -> [String: PendingDuplicate] {
         var result: [String: PendingDuplicate] = [:]
-        var remainingBytes = 8 * 1024 * 1024
+        var remainingBytes = Self.pendingComparisonBudget
         for file in try interruptedFiles() {
-            result[file.lastPathComponent] = try matchInterruptedFile(
+            guard case .duplicate(let match) = try matchInterruptedFile(
                 file, ledger: ledger, device: device, epoch: epoch,
-                sessionLimit: sessionLimit, remainingBytes: &remainingBytes)
+                sessionLimit: sessionLimit, remainingBytes: &remainingBytes) else {
+                throw StorageFreeingError.evidence
+            }
+            result[file.lastPathComponent] = match
         }
         return result
     }

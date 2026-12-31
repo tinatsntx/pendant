@@ -276,7 +276,7 @@ final class SyncEngine {
 
     var offerVerificationSync: Bool {
         syncToVerifyCopies && copyCheckWithinLimit && lastUnresolvedCopyCheck == nil &&
-        interruptedCopies?.copies.contains(.empty) != true
+        interruptedCopies?.requiresLocalRepair != true
     }
 
     /// A direct local recheck is safe even during a long replay. Use the capture queue,

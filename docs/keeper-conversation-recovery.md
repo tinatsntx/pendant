@@ -16,6 +16,8 @@ See the [user guide](guide.md#today) for the controls. The feed follows saved sp
 
 Keeper can compare interrupted files with committed local bytes without a radio connection. The result describes each file. It cannot provide a storage command or authorize one. An empty file, an inaccessible file or a missing local page still blocks release. Backups include the files in `recovery/pending`.
 
+Keeper checks up to 64 files, with limits of 4 MiB per file and 8 MiB for the entire comparison. **Not checked · size limit** means Keeper skipped the file before reading its contents. It keeps every file, leaves Auto-free paused and offers a backup. A size limit alone cannot establish a mismatch or justify skipping a later download.
+
 Automatic sync still asks for current status. After an entire clean window has failed the comparison, an identical recorder, range, session and occupied count can suppress another automatic download for up to 24 hours. A status-only check cannot extend that period. A changed range, restored match, incomplete batch, fault or manual request is handled independently. A live storage operation continues to need its own current checks, verified contiguous pages and retained tail.
 
 ## Playback research

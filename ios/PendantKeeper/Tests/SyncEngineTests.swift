@@ -2895,6 +2895,33 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(h.engine.linkReadsAllowed)
     }
 
+    func testInterruptedReplayRequiresFreshDuplicateEvidenceAfterRestart() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        h.engine.setStorageForeground(true)
+        try h.store.remember(.init(id: device, name: "Synthetic"))
+        let library = try XCTUnwrap(h.engine.library)
+        let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...32).map { ($0, realPage($0, session: 3)) })
+        for number in UInt32(1)...32 { _ = try library.ingest(try XCTUnwrap(frames[number]), device: device) }
+        h.engine.reloadJournal()
+        h.engine.refreshSummary()
+        h.engine.setAutoFreeAfterSync(true)
+        startSync(h, oldest: 1, newest: 50)
+        deliver(h, Array(1...32), override: frames)
+        XCTAssertTrue(h.engine.localSpeechDuringReplay)
+        h.engine.cancel()
+        XCTAssertFalse(h.engine.localSpeechDuringReplay)
+        confirmStop(h)
+        startSync(h, oldest: 1, newest: 50)
+        h.radio.send(.wrote(.startBatch))
+        XCTAssertFalse(h.engine.localSpeechDuringReplay, "A new START cannot reuse the prior replay")
+        deliver(h, Array(1...31), override: frames)
+        XCTAssertFalse(h.engine.localSpeechDuringReplay)
+        deliver(h, [32], override: frames)
+        XCTAssertTrue(h.engine.localSpeechDuringReplay)
+    }
+
     func testSpeechYieldsIfALongReplayLaterLeavesTheWindowOrBecomesMalformed() async throws {
         for malformed in [false, true] {
             let h = try Harness()
@@ -14607,7 +14634,13 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(review.matchesAll)
         XCTAssertEqual(review.matched, 1)
         XCTAssertTrue(review.explanation.contains("no bytes"))
-        for copies: [Archive.PendingCopy] in [[.page, .route], [.inaccessible, .unmatched], [.notLocal, .empty], []] {
+        review = InterruptedCopyReview(recorder: device, copies: [.page, .sizeLimit])
+        XCTAssertTrue(review.requiresLocalRepair)
+        XCTAssertFalse(review.matchesAll)
+        XCTAssertEqual(review.matched, 1)
+        XCTAssertTrue(review.explanation.contains("8 MiB"))
+        for copies: [Archive.PendingCopy] in [[.page, .route], [.inaccessible, .unmatched], [.notLocal, .empty],
+                                              [.sizeLimit, .unmatched], [.empty, .sizeLimit], []] {
             review = InterruptedCopyReview(recorder: device, copies: copies)
             XCTAssertFalse(deferred())
         }

@@ -306,13 +306,14 @@ private struct InterruptedCopiesView: View {
                             case .route: Text("File location matched")
                             case .lookup: Text("Index entry matched")
                             case .unmatched: Text("No exact match")
+                            case .sizeLimit: Text("Not checked · size limit")
                             case .empty: Text("Empty file")
                             case .notLocal: Text("Original in iCloud Drive")
                             case .inaccessible: Text("Couldn’t check safely")
                             }
                         }
                     }
-                    if let last = engine.lastUnresolvedCopyCheck, !review.copies.contains(.empty) {
+                    if let last = engine.lastUnresolvedCopyCheck, !review.requiresLocalRepair {
                         Text("The full sync on \(last.formatted(date: .abbreviated, time: .shortened)) still couldn’t confirm every file. Repeating the same sync won’t help unless something changes. Keep the files and save a backup.")
                             .font(.callout)
                     } else {
@@ -346,7 +347,7 @@ private struct InterruptedCopiesView: View {
                     Text(engine.message)
                 } else if engine.phase == .receiving {
                     Text("A download is running. Keeper will check the saved pages again when it finishes.")
-                } else if engine.lastUnresolvedCopyCheck != nil || engine.interruptedCopies?.copies.contains(.empty) == true ||
+                } else if engine.lastUnresolvedCopyCheck != nil || engine.interruptedCopies?.requiresLocalRepair == true ||
                           engine.summary.recoveredPendingFiles > InterruptedCopyReview.limit {
                     Text("Auto-free stays paused. You can still use Sync now on the Pendant screen after a repair.")
                 } else if engine.offerVerificationSync && engine.canSync {

@@ -12,9 +12,10 @@ struct InterruptedCopyReview: Equatable, Sendable {
     }
 
     var matchesAll: Bool { !copies.isEmpty && matched == copies.count }
+    var requiresLocalRepair: Bool { copies.contains(.empty) || copies.contains(.sizeLimit) }
     var unresolvedAfterComparison: Bool {
         (copies.contains(.unmatched) || copies.contains(.empty)) &&
-        !copies.contains(.inaccessible) && !copies.contains(.notLocal)
+        !copies.contains(.inaccessible) && !copies.contains(.notLocal) && !copies.contains(.sizeLimit)
     }
     var title: String {
         if copies.count == 1 {
@@ -29,6 +30,9 @@ struct InterruptedCopyReview: Equatable, Sendable {
         }
         if copies.contains(.inaccessible) {
             return "Keeper couldn’t read every file safely. Unlock this iPhone and check again. Auto-free stays paused."
+        }
+        if copies.contains(.sizeLimit) {
+            return "Keeper couldn’t check every file within its limits of 4 MiB per file and 8 MiB total. Auto-free stays paused. Keep the files and save a backup."
         }
         if copies.contains(.notLocal) {
             return "A recording has moved to iCloud Drive. Keeper needs the original page on this iPhone to compare it. Try a full sync with the same Pendant nearby, then check again."
