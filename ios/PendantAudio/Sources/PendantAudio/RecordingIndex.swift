@@ -120,11 +120,12 @@ public struct RecordingIndex: Sendable {
             for range in batchRanges {
                 let cacheURL = cacheDirectory.appending(path: range.batch.filename)
                 let saved = readCache(at: cacheURL)?.pages ?? [:]
+                let previous = saved.isEmpty ? readCache(at: cacheDirectory.appending(path: range.batch.previousFilename))?.pages : nil
                 var verified: [String: CachedPage] = [:]
                 for offset in range.start..<range.end {
                     try Task.checkCancellation()
                     let entry = entries[offset]
-                    let (outcome, inCloud, cached) = evaluatePage(entry, saved: saved, legacyPages: legacyPages,
+                    let (outcome, inCloud, cached) = evaluatePage(entry, saved: saved, legacyPages: previous ?? legacyPages,
                                                                   cursor: dirCursor, hasOffloadDir: hasOffloadDir)
                     if let cached { verified[entry.rawPath] = cached }
                     grouping.add(entry, result: outcome, inCloud: inCloud, layout: cached?.packetlessLayout)
@@ -167,6 +168,8 @@ public struct RecordingIndex: Sendable {
                             try autoreleasepool {
                                 let cacheURL = cacheDirectory.appending(path: range.batch.filename)
                                 let saved = self.readCache(at: cacheURL)?.pages ?? [:]
+                                let previous = saved.isEmpty ? self.readCache(
+                                    at: cacheDirectory.appending(path: range.batch.previousFilename))?.pages : nil
                                 var changes: [String: CachedPage] = [:]
                                 var outcomes: [ScannedPage] = []
                                 outcomes.reserveCapacity(range.end - range.start)
@@ -175,7 +178,7 @@ public struct RecordingIndex: Sendable {
                                     if cancelFlag.isSet { return }
                                     let entry = allEntries[offset]
                                     let (outcome, inCloud, cached) = self.evaluatePage(
-                                        entry, saved: saved, legacyPages: legacyPages,
+                                        entry, saved: saved, legacyPages: previous ?? legacyPages,
                                         cursor: dirCursor, hasOffloadDir: hasOffloadDir
                                     )
                                     if let cached, saved[entry.rawPath] != cached { changes[entry.rawPath] = cached }
@@ -211,14 +214,25 @@ public struct RecordingIndex: Sendable {
             }
         }
         try Task.checkCancellation()
-        // Remove only the old derived cache, once all reusable pages are in checkpoint files.
-        if legacy != nil { try? FileManager.default.removeItem(at: legacyURL) }
         var snapshot = grouping.finish()
         snapshot.samePages = try SamePages.find(in: entries)
         if !snapshot.samePages.isEmpty {
             try snapshot.markDuplicates(order: bluetoothIDs.order(entries, root: source.root))
         }
+        // The previous keys combined sessions and could grow without bound.
+        // Retire old derived files only after a complete scan, even if too big to decode.
+        try Task.checkCancellation()
+        removeDerivedFile(legacyURL)
+        for range in batchRanges {
+            removeDerivedFile(cacheDirectory.appending(path: range.batch.previousFilename))
+        }
         return snapshot
+
+        func removeDerivedFile(_ url: URL) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return }
+            _ = unlink(url.path)
+        }
 
         func report(_ count: Int) {
             reporting?(.checkingPages(checked: count, total: entries.count))
@@ -344,22 +358,25 @@ public struct RecordingIndex: Sendable {
 /// The same ledger page belongs to the same cache file when a later sync adds pages.
 private struct CacheBatch: Sendable {
     private static let size: UInt32 = 128
-    private let device: String
-    private let epoch: String
+    private let scope: PageScope
     private let number: UInt32
 
     init(_ entry: LedgerEntry) {
-        device = entry.scope.device
-        epoch = entry.scope.epoch
+        scope = entry.scope
         number = entry.index / Self.size
     }
 
     func contains(_ entry: LedgerEntry) -> Bool {
-        entry.scope.device == device && entry.scope.epoch == epoch && entry.index / Self.size == number
+        entry.scope == scope && entry.index / Self.size == number
+    }
+
+    var previousFilename: String {
+        let key = "\(scope.device):\(scope.epoch):\(number)"
+        return hexDigest(Data(key.utf8)) + ".json"
     }
 
     var filename: String {
-        let key = "\(device):\(epoch):\(number)"
+        let key = "\(scope.device):\(scope.session):\(scope.epoch):\(number)"
         return hexDigest(Data(key.utf8)) + ".json"
     }
 }

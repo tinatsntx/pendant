@@ -56,6 +56,15 @@ final class PhoneConversationTests: XCTestCase {
         }
     }
 
+    func testLatestConversationSkipsEmptySummaryDaysWithThePrivacyCheckedReader() throws {
+        let screen = try app("RecentConversations.swift")
+        let fallback = try XCTUnwrap(screen.components(separatedBy: "for day in olderDays {").dropFirst().first)
+        let loop = try XCTUnwrap(fallback.components(separatedBy: "fallback = day").first)
+        XCTAssertTrue(loop.contains("guard !Task.isCancelled, read == key else { return }"))
+        XCTAssertTrue(loop.contains("try await reader.recent(on: day)"))
+        XCTAssertTrue(loop.contains("guard !conversations.isEmpty else { continue }"))
+    }
+
     func testAnOpenConversationFollowsItsPassageAsEarlierClipsArrive() throws {
         let screen = try app("RecentConversations.swift")
         XCTAssertTrue(screen.contains("MeetingRoute(day: row.day, anchor: anchor)"))

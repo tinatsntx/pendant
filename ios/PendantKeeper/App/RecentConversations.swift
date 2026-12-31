@@ -217,12 +217,16 @@ struct RecentConversations: View {
                         olderDays = days.subtracting(recent).sorted(by: >)
                         // A full Pendant may deliver old audio first. Show the last day
                         // with saved speech, through the same privacy-checked reader.
-                        if values.isEmpty, let day = olderDays.first {
-                            values = try await reader.recent(on: day)
-                            if !values.isEmpty {
+                        if values.isEmpty {
+                            for day in olderDays {
+                                guard !Task.isCancelled, read == key else { return }
+                                let conversations = try await reader.recent(on: day)
+                                guard !conversations.isEmpty else { continue }
+                                values = conversations
                                 fallback = day
-                                olderDays.removeFirst()
+                                break
                             }
+                            if let fallback { olderDays.removeAll { $0 == fallback } }
                         }
                     }
                     guard !Task.isCancelled, read == key else { return }

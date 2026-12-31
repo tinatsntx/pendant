@@ -663,6 +663,45 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
     }
 
+    func testCheckpointMigrationSeparatesSessionsAndRetiresOversizedLegacyIndex() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        _ = try index.refresh()
+        let original = try XCTUnwrap(checkpointFiles(index).first)
+        let oldName = hexDigest(Data("synthetic:initial:0".utf8)) + ".json"
+        let shared = original.deletingLastPathComponent().appending(path: oldName)
+        try FileManager.default.moveItem(at: original, to: shared)
+        let legacy = try index.workingDirectory().appending(path: "index.json")
+        try Data(repeating: 32, count: 4 * 1024 * 1024 + 1).write(to: legacy)
+        try rig.capture(1, offset: 5_000, scope: PageScope(device: "synthetic", session: 8, epoch: "initial"))
+
+        let rebuilt = try index.refresh()
+        XCTAssertTrue(rebuilt.issues.isEmpty)
+        XCTAssertEqual(rebuilt.recordings.count, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shared.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+        let files = try checkpointFiles(index)
+        XCTAssertEqual(files.count, 2)
+        let saved = try files.map { try Data(contentsOf: $0) }
+        XCTAssertEqual(try index.refresh().recordings.count, 2)
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, saved)
+    }
+
+    func testLegacyCleanupCannotDeleteADirectory() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let legacy = try index.workingDirectory().appending(path: "index.json")
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let marker = legacy.appending(path: "keep")
+        try Data([1]).write(to: marker)
+        _ = try index.refresh()
+        XCTAssertEqual(try Data(contentsOf: marker), Data([1]))
+    }
+
     func testIncrementalRefreshInvalidatesChangedRawFiles() throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }
