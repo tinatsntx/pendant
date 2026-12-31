@@ -1,7 +1,10 @@
 #if canImport(UIKit) && !SWIFT_PACKAGE
+import AVFoundation
+import PendantAssistant
 import PendantConversations
 import PendantModels
 import PendantTranscripts
+import SoundAnalysis
 import SwiftUI
 import UIKit
 import XCTest
@@ -11,6 +14,21 @@ import XCTest
 /// grouped list. The old flexible row laid out one letter per line and was
 /// hundreds of points taller than even the vertical fallback.
 final class TimelineLayoutTests: XCTestCase {
+    func testSystemClassifierReceivesSyntheticSilenceWithoutInferringTV() throws {
+        let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
+        let labels = request.knownClassifications.filter {
+            ["television", "tv", "radio", "television_sound", "music", "applause", "cheering", "crowd", "clapping"].contains($0)
+        }
+        print("On-device playback cues supported by this OS \(labels.sorted())")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 96_000))
+        buffer.frameLength = buffer.frameCapacity
+        let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+        samples.update(repeating: 0, count: Int(buffer.frameLength))
+        let evidence = try XCTUnwrap(LocalPlaybackProbe.evidence(in: buffer))
+        XCTAssertFalse(evidence.supportsPlayback("Welcome back, thanks for joining us."))
+    }
+
     private struct SampleMarks: PrivacyMarks {
         func privateRecordings(among ids: Set<String>) async -> Set<String> {
             ids.intersection(["synthdev:1:epoch1:4:0"])

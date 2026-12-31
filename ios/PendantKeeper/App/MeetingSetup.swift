@@ -416,7 +416,7 @@ private struct TVModeSetup: View {
                     Text("TV dialogue can sound like a conversation. Open Likely playback under a date to review anything Keeper grouped there.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                Section("Optional override") {
+                Section {
                     Toggle("Watching TV", isOn: Binding(
                         get: { watching },
                         set: { next in
@@ -425,6 +425,8 @@ private struct TVModeSetup: View {
                             watching = next
                         }
                     ))
+                } header: {
+                    Text("Optional override")
                 } footer: {
                     Text("Use this while watching on any screen. Keeper skips this time for reminder suggestions, weekly commitments and automatic meeting notes. Real conversations can be missed. Audio and transcripts stay available. TV mode ends after four hours.")
                 }

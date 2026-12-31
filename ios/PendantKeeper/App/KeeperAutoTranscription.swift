@@ -632,10 +632,12 @@ extension Notification.Name {
 
 /// The WAV is the existing on-device transcription input. No recording session,
 /// microphone, player state, remote model, file export or offloaded audio fetch.
-private final class LocalPlaybackProbe: NSObject, SNResultsObserving {
+final class LocalPlaybackProbe: NSObject, SNResultsObserving {
     private let lock = NSLock()
     private var observed = MeetingSignal.SoundEvidence()
+    private var results = 0
     private var failed = false
+    private let finished = DispatchSemaphore(value: 0)
 
     // Label sets can differ by OS. A device without a dedicated media label
     // only samples ambiguous host cues. Music by itself never suppresses speech.
@@ -649,6 +651,7 @@ private final class LocalPlaybackProbe: NSObject, SNResultsObserving {
         let time = result.timeRange.start.seconds
         guard time.isFinite, (0..<10).contains(time) else { return }
         lock.withLock {
+            results += 1
             for item in result.classifications.prefix(4) {
                 observed.observe(item.identifier, confidence: item.confidence, second: Int(time))
             }
@@ -657,6 +660,28 @@ private final class LocalPlaybackProbe: NSObject, SNResultsObserving {
 
     func request(_ request: any SNRequest, didFailWithError error: any Error) {
         lock.withLock { failed = true }
+        finished.signal()
+    }
+
+    func requestDidComplete(_ request: any SNRequest) {
+        finished.signal()
+    }
+
+    /// Called on the detached speech worker. A stream can deliver its final
+    /// observations after the last buffer. A failed or late result is no vote.
+    static func evidence(in buffer: AVAudioPCMBuffer) throws -> MeetingSignal.SoundEvidence? {
+        guard !Task.isCancelled, buffer.frameLength > 0 else { return nil }
+        let sample = LocalPlaybackProbe()
+        let analyzer = SNAudioStreamAnalyzer(format: buffer.format)
+        let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
+        request.overlapFactor = 0
+        try analyzer.add(request, withObserver: sample)
+        analyzer.analyze(buffer, atAudioFramePosition: 0)
+        analyzer.completeAnalysis()
+        return withExtendedLifetime(analyzer) {
+            guard sample.finished.wait(timeout: .now() + 1) == .success, !Task.isCancelled else { return nil }
+            return sample.lock.withLock { sample.failed || sample.results == 0 ? nil : sample.observed }
+        }
     }
 
     static func check(_ transcript: Transcript, recording: Recording, wav: URL) -> Bool {
@@ -672,7 +697,6 @@ private final class LocalPlaybackProbe: NSObject, SNResultsObserving {
                   segment.endOffset > segment.startOffset,
                   hasDirectLabel || MeetingSignal.needsPlaybackEvidence(segment.text) else { continue }
             probes += 1
-            let sample = LocalPlaybackProbe()
             do {
                 let file = try AVAudioFile(forReading: wav)
                 let format = file.processingFormat
@@ -683,14 +707,7 @@ private final class LocalPlaybackProbe: NSObject, SNResultsObserving {
                 let frames = AVAudioFrameCount(min(6 * rate, Double(file.length - file.framePosition)))
                 guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { continue }
                 try file.read(into: buffer, frameCount: frames)
-                let analyzer = SNAudioStreamAnalyzer(format: format)
-                let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
-                request.overlapFactor = 0
-                try analyzer.add(request, withObserver: sample)
-                analyzer.analyze(buffer, atAudioFramePosition: 0)
-                analyzer.completeAnalysis()
-                let supports = sample.lock.withLock { !sample.failed && sample.observed.supportsPlayback(segment.text) }
-                if supports {
+                if try evidence(in: buffer)?.supportsPlayback(segment.text) == true {
                     let start = recording.transcriptDate(at: segment.startOffset)
                     let duration = min(30, segment.endOffset - segment.startOffset)
                     windows.append(DateInterval(start: start, duration: duration))
