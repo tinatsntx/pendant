@@ -16,7 +16,7 @@ See the [user guide](guide.md#today) for the controls. The feed follows saved sp
 
 Keeper can compare interrupted files with committed local bytes without a radio connection. The result describes each file. It cannot provide a storage command or authorize one. An empty file, an inaccessible file or a missing local page still blocks release. Backups include the files in `recovery/pending`.
 
-Keeper checks up to 64 files, with limits of 4 MiB per file and 8 MiB for the entire comparison. **Not checked · size limit** means Keeper skipped the file before reading its contents. It keeps every file, leaves Auto-free paused and offers a backup. A size limit alone cannot establish a mismatch or justify skipping a later download.
+Keeper checks up to 64 files, with limits of 4 MiB per file and 8 MiB for the entire comparison. **Not checked · size limit** means Keeper skipped the file before reading its contents. It keeps every file, leaves Auto-free paused and offers a backup. Repeating the same download cannot change a file’s size, so the same 24-hour limit on automatic retries applies after a completed sync and a failed storage check.
 
 Automatic sync still asks for current status. After an entire clean window has failed the comparison, an identical recorder, range, session and occupied count can suppress another automatic download for up to 24 hours. A status-only check cannot extend that period. A changed range, restored match, incomplete batch, fault or manual request is handled independently. A live storage operation continues to need its own current checks, verified contiguous pages and retained tail.
 
@@ -43,9 +43,10 @@ cd ios
 PENDANT_PREVIEW_PAGES=512 swift test --package-path PendantCore --filter testColdTranscriptReader
 PENDANT_RECEIPT_READS=95232 swift test --package-path PendantCore --filter testReceiptReader
 KEEPER_REPLAY_TEST_PAGES=95232 swift test --package-path PendantKeeper --filter testPendingMismatchDoesNotReplayTheSameFullRangeAfterRelaunch
+KEEPER_REPLAY_TEST_PAGES=95232 swift test --package-path PendantKeeper --filter testSizeLimitedCopyAvoidsRepeatedDownloadsBeforeAndAfterRelaunch
 KEEPER_MATCHED_REPLAY_PAGES=95232 swift test --package-path PendantKeeper --filter testFullReplayWithTwoVerifiedCopiesRetainsTheTailAfterUnlock
 ```
 
-Both replay fixtures use the in-process test radio. The first checks a pre-saved window, a mismatched interrupted copy, a lock, an eight-hour clock jump and a relaunch. The next automatic exchange must be status only. A manual sync can start and no storage write is issued. With two verified copies, the second test requires fresh status after each simulated write, preservation of both interrupted files and a retained tail of 64 pages.
+All three replay fixtures use the in-process test radio. The first two check a pre-saved window, a lock and an interrupted copy that differs or exceeds the size limit. The automatic exchanges 20 minutes later and after an eight-hour clock jump and relaunch must be status only. A manual sync can start and no storage write is issued. With two verified copies, the third test requires fresh status after each simulated write, preservation of both interrupted files and a retained tail of 64 pages.
 
 The app test target renders the real shortcut and conversation rows at narrow and accessibility widths, and exercises the system sound classifier with a synthetic silent buffer. These tests establish neither TV detection accuracy in a room nor timer delivery, physical transfer speed or space reclaimed on a real Pendant.

@@ -13,9 +13,11 @@ struct InterruptedCopyReview: Equatable, Sendable {
 
     var matchesAll: Bool { !copies.isEmpty && matched == copies.count }
     var requiresLocalRepair: Bool { copies.contains(.empty) || copies.contains(.sizeLimit) }
+    // Re-downloading an identical window cannot change a local size limit.
+    // This only informs the bounded retry hold after a completed, failed check.
     var unresolvedAfterComparison: Bool {
-        (copies.contains(.unmatched) || copies.contains(.empty)) &&
-        !copies.contains(.inaccessible) && !copies.contains(.notLocal) && !copies.contains(.sizeLimit)
+        (copies.contains(.unmatched) || requiresLocalRepair) &&
+        !copies.contains(.inaccessible) && !copies.contains(.notLocal)
     }
     var title: String {
         if copies.count == 1 {

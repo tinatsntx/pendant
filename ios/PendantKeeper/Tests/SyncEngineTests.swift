@@ -14594,6 +14594,12 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testSizeLimitedCopyAvoidsRepeatedDownloadsBeforeAndAfterRelaunch() async throws {
+        let requested = Int(ProcessInfo.processInfo.environment["KEEPER_REPLAY_TEST_PAGES"] ?? "") ?? 100
+        try await runAutoFree(.automatic, interrupted: .oversized, replayCount: min(100_000, max(100, requested)))
+    }
+
+    @MainActor
     func testFullReplayWithTwoVerifiedCopiesRetainsTheTailAfterUnlock() async throws {
         // The normal fixture spans the probe, a full chunk and a partial
         // chunk. The large fixture runs the same in-process radio and disk.
@@ -14639,8 +14645,13 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(review.matchesAll)
         XCTAssertEqual(review.matched, 1)
         XCTAssertTrue(review.explanation.contains("8 MiB"))
+        for copies: [Archive.PendingCopy] in [[.sizeLimit], [.page, .sizeLimit], [.sizeLimit, .unmatched], [.empty, .sizeLimit]] {
+            review = InterruptedCopyReview(recorder: device, copies: copies)
+            XCTAssertTrue(deferred())
+            XCTAssertFalse(deferred(86400))
+        }
         for copies: [Archive.PendingCopy] in [[.page, .route], [.inaccessible, .unmatched], [.notLocal, .empty],
-                                              [.sizeLimit, .unmatched], [.empty, .sizeLimit], []] {
+                                              [.sizeLimit, .inaccessible], [.sizeLimit, .notLocal], []] {
             review = InterruptedCopyReview(recorder: device, copies: copies)
             XCTAssertFalse(deferred())
         }
@@ -14653,7 +14664,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         try await runAutoFree(.legacyHint, interrupted: .statusOnly)
     }
 
-    private enum InterruptedCopies { case duplicates, different, statusOnly }
+    private enum InterruptedCopies { case duplicates, different, oversized, statusOnly }
 
     private enum AutoFreeCase {
         case optOutDuringDownload, manualFree, legacyHint
@@ -14694,7 +14705,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         }
 
         let verifiedReplay = scenario == .automatic && interrupted == .duplicates && replayCount > 100
-        let fullReplay = verifiedReplay || (scenario == .automatic && interrupted == .different)
+        let unresolved = interrupted == .different || interrupted == .oversized
+        let fullReplay = verifiedReplay || (scenario == .automatic && unresolved)
         let simNewest = UInt32(1000 + replayCount)
         let start = ContinuousClock.now
         var originals: [URL: Data] = [:]
@@ -14707,6 +14719,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                 // Exercise a fresh replay for both pages, not just a first-time capture.
                 _ = try XCTUnwrap(h.engine.library).ingest(bytes, device: device)
                 if index == 1001 && interrupted == .different { bytes.removeLast() }
+                if index == 1001 && interrupted == .oversized { bytes = Data(repeating: 0x7b, count: 4_194_305) }
                 try bytes.write(to: file)
                 originals[file] = bytes
             }
@@ -14936,14 +14949,29 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertNotNil(h.engine.storageFreeingNotice)
             return
         }
-        if interrupted == .different || (interrupted != nil && scenario == .relaunch) {
+        if unresolved || (interrupted != nil && scenario == .relaunch) {
             for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
             XCTAssertEqual(h.engine.phase, .idle)
             XCTAssertTrue(acks.isEmpty, "Unmatched bytes or a stale retry alone must never authorize a write")
             XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Auto-free paused") == true)
-            if scenario == .automatic, interrupted == .different {
+            if scenario == .automatic, unresolved {
                 let outcome = try XCTUnwrap(h.engine.lastOutcome)
                 XCTAssertEqual(services.state.interruptedMismatch, outcome.id)
+                // The ordinary recent-sync shortcut expires after ten minutes.
+                // An unresolved check must still avoid repeating this exact range.
+                let previousCommands = h.radio.commands.count
+                h.clock.date = finished + 1200
+                h.engine.wakeAutomatic(.foreground)
+                h.radio.send(.found(device, "Synthetic"))
+                h.radio.ready()
+                h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
+                XCTAssertEqual(Array(h.radio.commands.dropFirst(previousCommands)), [.status])
+                XCTAssertEqual(h.engine.phase, .idle)
+                XCTAssertEqual(h.engine.journal.history.last?.id, outcome.id)
+                XCTAssertTrue(acks.isEmpty)
+                if replayCount > 100 {
+                    print("Synthetic 20-minute wake, status only, no writes, at \(start.duration(to: .now))")
+                }
                 h.close()
                 services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self,
                     from: JSONEncoder().encode(services.state))
@@ -14958,6 +14986,10 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                 XCTAssertEqual(h.engine.phase, .idle)
                 XCTAssertEqual(h.engine.journal.history.last?.id, outcome.id)
                 XCTAssertEqual(h.engine.interruptedCopies?.matched, 1)
+                if interrupted == .oversized {
+                    XCTAssertTrue(h.engine.interruptedCopies?.copies.contains(.sizeLimit) == true)
+                    XCTAssertTrue(h.engine.interruptedCopies?.requiresLocalRepair == true)
+                }
                 XCTAssertEqual(h.engine.lastUnresolvedCopyCheck, outcome.finished)
                 XCTAssertFalse(h.engine.offerVerificationSync)
                 XCTAssertTrue(acks.isEmpty)

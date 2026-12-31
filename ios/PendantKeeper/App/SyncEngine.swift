@@ -715,12 +715,12 @@ final class SyncEngine {
     /// the same recordings. The speech writer only needs immutable local pages.
     /// Do not open the Bluetooth gate, accept an unconfirmed START, or use the
     /// exception during a trial, a repair, a storage operation or a changing scan.
-    private var replayingSavedAudio = false
+    private var savedAudioReplayBatch: UUID?
     var localSpeechDuringReplay: Bool {
-        phase == .receiving && replayingSavedAudio && purpose == .sync && !archiveChanged &&
+        phase == .receiving && savedAudioReplayBatch != nil && purpose == .sync && !archiveChanged &&
         activeFreeingJobs == 0 && reserved == nil && !maintainingStorage && !exporting &&
         !storagePending && trialRecorder == nil && !sawUnresolvedFragment && !anomalyReported &&
-        batchProblem == nil && !startResponsePending && confirmedBatch != nil &&
+        batchProblem == nil && !startResponsePending && confirmedBatch == savedAudioReplayBatch &&
         confirmedBatch == journal.active?.id && mayPersistBatchTraffic &&
         archiveReady && protectedDataAvailable && !ioFaulted && !diskFull
     }
@@ -3894,7 +3894,7 @@ final class SyncEngine {
 
     private func startBatch(state: StorageState, target: UUID) throws {
         coveredDownload = nil
-        replayingSavedAudio = false
+        savedAudioReplayBatch = nil
         let window = SyncWindow(state)
         let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true, origin: attempt)
         // The journal entry is durable before the batch request is written.
@@ -4246,7 +4246,10 @@ final class SyncEngine {
             current.received >= 32 && current.received < current.window.count && current.newPages == 0 &&
             current.conflicts == 0 && current.unverified == 0 && current.outsideWindow == 0 &&
             current.malformedNotifications == 0 && !current.invalidatedPage
-        if replayingSavedAudio != cleanReplay { replayingSavedAudio = cleanReplay }
+        // Evidence belongs only to the batch whose pages were just checked.
+        // A trailing capture after STOP cannot grant permission to its successor.
+        let replay = cleanReplay && phase == .receiving ? journal.active?.id : nil
+        if savedAudioReplayBatch != replay { savedAudioReplayBatch = replay }
         if newAudioSeconds > 0 {
             if !requestedCharging { onNewAudioArchived?() }
             automation?.addedAudio(seconds: newAudioSeconds, now: time, firstInBatch: !requestedCharging)
@@ -4319,6 +4322,7 @@ final class SyncEngine {
 
     private func stopBatch(reason: String?) {
         guard phase == .receiving else { return }
+        savedAudioReplayBatch = nil
         // Unconfirmed: nothing open in the reassembler can belong to a usable batch, and 64 open groups would make
         // the reassembler refuse the OFF status itself.
         if startResponsePending { unresolvedFragments(radio.discardPartialMessages(), "dropped at STOP of an unconfirmed batch") }
@@ -4683,6 +4687,7 @@ final class SyncEngine {
         }
         pendingAutoBacklogFree = false
         batch = nil
+        savedAudioReplayBatch = nil
         confirmedBatch = nil
         discardEarlyTraffic()
         stoppedWitness = nil
