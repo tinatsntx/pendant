@@ -26,6 +26,13 @@ public struct TranscriptDaySnapshot: Sendable {
     public let transcripts: [String: TranscriptSnapshot]
 }
 
+/// A day with saved, dated words. Counts refer to recordings, not conversations.
+public struct TranscriptCalendarDay: Identifiable, Sendable, Equatable {
+    public let day: String
+    public let recordings: Int
+    public var id: String { day }
+}
+
 /// Use a single store per directory. JSON is authoritative. Markdown and the search index
 /// are regenerated if a projection update was interrupted.
 ///
@@ -62,7 +69,7 @@ public actor TranscriptStore {
     private let timeFormat: DateFormatter
     /// The zone days and times are named in, fixed for the life of the store.
     public let timeZone: TimeZone
-    private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
+    private var observers: [UUID: (stream: AsyncStream<Void>.Continuation, includeStatus: Bool)] = [:]
     /// Called synchronously, in memory only, around each write of a transcript's JSON or a daily
     /// summary's JSON: before the write and when the save returns or throws. Keeper advances its
     /// privacy epoch here, so text read before a save is refused at the last check before it leaves.
@@ -386,21 +393,25 @@ public actor TranscriptStore {
             try checkpoint("status.write")
             try data.write(to: queueStatusFile, options: .atomic)
         }
-        if notify { notifyObservers() }
+        if notify { notifyObservers(statusOnly: true) }
     }
 
     /// Yields immediately and after each committed change, coalescing slow consumers.
-    public func updates() -> AsyncStream<Void> {
+    public func updates(includeStatus: Bool = true) -> AsyncStream<Void> {
         let id = UUID()
         let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         continuation.onTermination = { [weak self] _ in Task { await self?.stopObserving(id) } }
-        observers[id] = continuation
+        observers[id] = (continuation, includeStatus)
         continuation.yield(())
         return stream
     }
 
     private func stopObserving(_ id: UUID) { observers.removeValue(forKey: id) }
-    private func notifyObservers() { for observer in observers.values { observer.yield(()) } }
+    private func notifyObservers(statusOnly: Bool = false) {
+        for observer in observers.values where !statusOnly || observer.includeStatus {
+            observer.stream.yield(())
+        }
+    }
 
     func updateQueuedCount(_ count: Int, recent: Int) throws {
         var status = try autoTranscriptionStatus()
@@ -460,6 +471,26 @@ public actor TranscriptStore {
     public func daysNeedingSummary() throws -> [String] {
         try ensureProjections()
         return try TranscriptIndex(url: database).days(summarized: false)
+    }
+
+    public func conversationDays() throws -> [TranscriptCalendarDay] {
+        try ensureProjections()
+        return try TranscriptIndex(url: database).conversationDays()
+    }
+
+    /// A small, read-only first view. Never passed to summary generation or
+    /// exported as a full day. Apply the normal date/receipt check to every JSON.
+    public func latestSnapshot(on day: String, limit: Int) throws -> TranscriptDaySnapshot {
+        guard let interval = Self.interval(of: day, in: timeZone),
+              day.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        try ensureProjections()
+        let ids = try TranscriptIndex(url: database).latestRecordings(on: day, limit: min(8, limit))
+        let result = try readPassages(in: ids, keepingSnapshots: true) { interval.start <= $0 && $0 < interval.end }
+        let detail = TranscriptDay(day: day, passages: result.passages, summary: nil, fingerprint: result.fingerprint,
+                                   shown: interval, timeZoneIdentifier: timeZone.identifier)
+        return TranscriptDaySnapshot(day: detail, transcripts: result.snapshots)
     }
 
     public func transcriptDay(_ day: String) throws -> TranscriptDay {

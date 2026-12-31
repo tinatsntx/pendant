@@ -1011,6 +1011,13 @@ public struct StoredPrivacyMarks: PrivacyMarks {
         return settled(\.marksTime) ?? true
     }
 
+    /// A partial conversation has no context for a neighbouring Private clip or a
+    /// second Bluetooth identity. Show one only with readable, stable, empty marks
+    /// (including all pending edits). Source and date checks are still mandatory.
+    public func allowsUnmarkedPreview() -> Bool {
+        settled(\.isEmpty) == true
+    }
+
     public func unavailable() async -> String? {
         if archive.requiresTrustedDates && archive.current == nil { return Self.stillChecking }
         return settled { archive.current == nil && $0.marksTime } == true ? Self.stillChecking : nil

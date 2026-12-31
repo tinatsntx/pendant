@@ -2863,6 +2863,96 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(reads, 3)
     }
 
+    func testSpeechUsesCommittedPagesDuringLongReplayButNeverOpensTheRadioGate() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...33).map { ($0, realPage($0, session: 3)) })
+        h.engine.setStorageForeground(true)
+        try h.store.remember(.init(id: device, name: "Test Pendant"))
+        let library = try XCTUnwrap(h.engine.library)
+        for i in UInt32(1)...32 { _ = try library.ingest(try XCTUnwrap(frames[i]), device: device) }
+        h.engine.reloadJournal()
+        h.engine.refreshSummary()
+        h.engine.setAutoFreeAfterSync(true)
+        XCTAssertTrue(h.engine.autoFreeAfterSync)
+        startSync(h, oldest: 1, newest: 95_232, total: 95_232)
+        func access() -> RecentSpeechObserver.Work.Access {
+            RecentSpeechObserver.access(engine: h.engine, available: true)
+        }
+        XCTAssertEqual(access(), .betweenClips)
+        deliver(h, Array(1...31), override: frames)
+        XCTAssertEqual(access(), .betweenClips)
+        deliver(h, [32], override: frames)
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(access(), .ready)
+        XCTAssertFalse(h.engine.linkReadsAllowed)
+        XCTAssertEqual(RecentSpeechObserver.access(engine: h.engine, available: false), .blocked)
+        deliver(h, [33], override: frames)
+        XCTAssertEqual(access(), .betweenClips, "An actual archive mutation closes the replay exception")
+        h.engine.setProtectedDataAvailable(false)
+        XCTAssertEqual(access(), .blocked)
+        XCTAssertFalse(h.engine.linkReadsAllowed)
+    }
+
+    func testInterruptedReplayRequiresFreshDuplicateEvidenceAfterRestart() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        h.engine.setStorageForeground(true)
+        try h.store.remember(.init(id: device, name: "Synthetic"))
+        let library = try XCTUnwrap(h.engine.library)
+        let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...32).map { ($0, realPage($0, session: 3)) })
+        for number in UInt32(1)...32 { _ = try library.ingest(try XCTUnwrap(frames[number]), device: device) }
+        h.engine.reloadJournal()
+        h.engine.refreshSummary()
+        h.engine.setAutoFreeAfterSync(true)
+        startSync(h, oldest: 1, newest: 50)
+        deliver(h, Array(1...32), override: frames)
+        XCTAssertTrue(h.engine.localSpeechDuringReplay)
+        h.engine.cancel()
+        XCTAssertFalse(h.engine.localSpeechDuringReplay)
+        confirmStop(h)
+        startSync(h, oldest: 1, newest: 50)
+        h.radio.send(.wrote(.startBatch))
+        XCTAssertFalse(h.engine.localSpeechDuringReplay, "A new START cannot reuse the prior replay")
+        deliver(h, Array(1...31), override: frames)
+        XCTAssertFalse(h.engine.localSpeechDuringReplay)
+        deliver(h, [32], override: frames)
+        XCTAssertTrue(h.engine.localSpeechDuringReplay)
+    }
+
+    func testSpeechYieldsIfALongReplayLaterLeavesTheWindowOrBecomesMalformed() async throws {
+        for malformed in [false, true] {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            h.engine.setStorageForeground(true)
+            try h.store.remember(.init(id: device, name: "Synthetic"))
+            let library = try XCTUnwrap(h.engine.library)
+            let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...35).map { ($0, realPage($0, session: 3)) })
+            for number in UInt32(1)...35 { _ = try library.ingest(try XCTUnwrap(frames[number]), device: device) }
+            h.engine.reloadJournal()
+            h.engine.refreshSummary()
+            h.engine.setAutoFreeAfterSync(true)
+            startSync(h, oldest: 2, newest: 50)
+            deliver(h, Array(2...33), override: frames)
+            XCTAssertTrue(h.engine.localSpeechDuringReplay)
+            if malformed {
+                h.radio.send(.payload(notification([try XCTUnwrap(frames[34])]) + Data([0x80])))
+                XCTAssertEqual(h.engine.progress?.malformedNotifications, 1)
+            } else {
+                // An out-of-range page may itself be a valid saved duplicate.
+                deliver(h, [1], override: frames)
+                XCTAssertEqual(h.engine.progress?.outsideWindow, 1)
+            }
+            XCTAssertFalse(h.engine.localSpeechDuringReplay)
+            deliver(h, [35], override: frames)
+            XCTAssertFalse(h.engine.localSpeechDuringReplay)
+            XCTAssertFalse(h.engine.linkReadsAllowed)
+        }
+    }
+
     func testSpeechRearmsAfterSyncAndUnlockWithoutAView() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -3190,7 +3280,13 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data([1]).write(to: folder.appending(path: "example"))
         h.engine.refreshSummary()
-        XCTAssertTrue(h.engine.autoFreeEvidenceNotice?.contains("1 pending archive file needs verification") == true)
+        XCTAssertTrue(h.engine.autoFreeEvidenceNotice?.contains("One interrupted file still needs verification") == true)
+        XCTAssertEqual(h.engine.interruptedCopies?.copies, [.unmatched])
+        let commands = h.radio.commands
+        h.engine.inspectInterruptedCopies()
+        XCTAssertEqual(h.engine.interruptedCopies?.matched, 0)
+        XCTAssertNotNil(h.engine.lastCopyInspection)
+        XCTAssertEqual(h.radio.commands, commands, "A local inspection must never start a sync or reclaim storage")
         XCTAssertTrue(h.engine.autoFreeAfterSync)
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appending(path: "example").path))
         h.engine.setAutoFreeAfterSync(false)
@@ -14490,13 +14586,85 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testPendingMismatchDoesNotReplayTheSameFullRangeAfterRelaunch() async throws {
+        // Optional large, fully pre-saved window. This exercises the real
+        // archive, journal, queue and radio event handlers with synthetic bytes.
+        let requested = Int(ProcessInfo.processInfo.environment["KEEPER_REPLAY_TEST_PAGES"] ?? "") ?? 100
+        try await runAutoFree(.automatic, interrupted: .different, replayCount: min(100_000, max(100, requested)))
+    }
+
+    @MainActor
+    func testSizeLimitedCopyAvoidsRepeatedDownloadsBeforeAndAfterRelaunch() async throws {
+        let requested = Int(ProcessInfo.processInfo.environment["KEEPER_REPLAY_TEST_PAGES"] ?? "") ?? 100
+        try await runAutoFree(.automatic, interrupted: .oversized, replayCount: min(100_000, max(100, requested)))
+    }
+
+    @MainActor
+    func testFullReplayWithTwoVerifiedCopiesRetainsTheTailAfterUnlock() async throws {
+        // The normal fixture spans the probe, a full chunk and a partial
+        // chunk. The large fixture runs the same in-process radio and disk.
+        let requested = Int(ProcessInfo.processInfo.environment["KEEPER_MATCHED_REPLAY_PAGES"] ?? "") ?? 385
+        try await runAutoFree(.automatic, interrupted: .duplicates, replayCount: min(100_000, max(385, requested)))
+    }
+
+    @MainActor
+    func testMismatchHoldRequiresACompleteExactWindowAndAStillUnmatchedCopy() async throws {
+        let services = AutomationSpy()
+        let scheduler = AutoSyncScheduler(services: services)
+        let day = Date(timeIntervalSince1970: 1_800_000_000)
+        let full = SyncWindow(oldest: 10, newest: 95241, session: 12, freePages: 0, totalPages: 95232)
+        var prior = SyncOutcome(id: UUID(), peripheral: device, window: full, started: day - 1800,
+                                finished: day, result: .complete, received: 95232)
+        var review = InterruptedCopyReview(recorder: device, copies: [.page, .unmatched])
+        func deferred(_ elapsed: Double = 3600, window: SyncWindow? = nil) -> Bool {
+            scheduler.deferUnchangedReplay(window ?? full, recorder: device, prior: prior,
+                                            review: review, now: day + elapsed)
+        }
+        XCTAssertFalse(deferred())
+        scheduler.noteInterruptedMismatch(after: prior.id)
+        XCTAssertTrue(deferred())
+        XCTAssertFalse(deferred(-1))
+        XCTAssertFalse(deferred(86400))
+        XCTAssertFalse(deferred(window: SyncWindow(oldest: 10, newest: 95241, session: 12,
+                                                    freePages: 1, totalPages: 95232)))
+        XCTAssertFalse(deferred(window: SyncWindow(oldest: 10, newest: 95241, session: 13,
+                                                    freePages: 0, totalPages: 95232)))
+        prior.received -= 1
+        XCTAssertFalse(deferred())
+        prior.received += 1
+        prior.conflicts = 1
+        XCTAssertFalse(deferred())
+        prior.conflicts = 0
+        review = InterruptedCopyReview(recorder: device, copies: [.lookup, .empty])
+        XCTAssertTrue(deferred())
+        XCTAssertFalse(review.matchesAll)
+        XCTAssertEqual(review.matched, 1)
+        XCTAssertTrue(review.explanation.contains("no bytes"))
+        review = InterruptedCopyReview(recorder: device, copies: [.page, .sizeLimit])
+        XCTAssertTrue(review.requiresLocalRepair)
+        XCTAssertFalse(review.matchesAll)
+        XCTAssertEqual(review.matched, 1)
+        XCTAssertTrue(review.explanation.contains("8 MiB"))
+        for copies: [Archive.PendingCopy] in [[.sizeLimit], [.page, .sizeLimit], [.sizeLimit, .unmatched], [.empty, .sizeLimit]] {
+            review = InterruptedCopyReview(recorder: device, copies: copies)
+            XCTAssertTrue(deferred())
+            XCTAssertFalse(deferred(86400))
+        }
+        for copies: [Archive.PendingCopy] in [[.page, .route], [.inaccessible, .unmatched], [.notLocal, .empty],
+                                              [.sizeLimit, .inaccessible], [.sizeLimit, .notLocal], []] {
+            review = InterruptedCopyReview(recorder: device, copies: copies)
+            XCTAssertFalse(deferred())
+        }
+    }
+
+    @MainActor
     func testAutoFreeStatusWithoutPendingStillRequiresCurrentBatch() async throws {
         try await runAutoFree(.relaunch, interrupted: .statusOnly)
         try await runAutoFree(.manualFree, interrupted: .statusOnly)
         try await runAutoFree(.legacyHint, interrupted: .statusOnly)
     }
 
-    private enum InterruptedCopies { case duplicates, different, statusOnly }
+    private enum InterruptedCopies { case duplicates, different, oversized, statusOnly }
 
     private enum AutoFreeCase {
         case optOutDuringDownload, manualFree, legacyHint
@@ -14506,7 +14674,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
 
     @MainActor
     private func runAutoFree(_ scenario: AutoFreeCase, backgroundAtCommit: Bool? = nil,
-                             interrupted: InterruptedCopies? = nil) async throws {
+                             interrupted: InterruptedCopies? = nil, replayCount: Int = 100) async throws {
         var h = try Harness()
         let root = h.root
         defer { h.close(); try? FileManager.default.removeItem(at: root) }
@@ -14536,6 +14704,11 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             return scalar(2, UInt64(session)) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
         }
 
+        let verifiedReplay = scenario == .automatic && interrupted == .duplicates && replayCount > 100
+        let unresolved = interrupted == .different || interrupted == .oversized
+        let fullReplay = verifiedReplay || (scenario == .automatic && unresolved)
+        let simNewest = UInt32(1000 + replayCount)
+        let start = ContinuousClock.now
         var originals: [URL: Data] = [:]
         if let interrupted, interrupted != .statusOnly {
             let pending = h.archiveRoot.appending(path: "recovery/pending")
@@ -14546,8 +14719,18 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                 // Exercise a fresh replay for both pages, not just a first-time capture.
                 _ = try XCTUnwrap(h.engine.library).ingest(bytes, device: device)
                 if index == 1001 && interrupted == .different { bytes.removeLast() }
+                if index == 1001 && interrupted == .oversized { bytes = Data(repeating: 0x7b, count: 4_194_305) }
                 try bytes.write(to: file)
                 originals[file] = bytes
+            }
+            if fullReplay {
+                let library = try XCTUnwrap(h.engine.library)
+                for i in UInt32(1002)..<simNewest {
+                    _ = try library.ingest(makePage(i, session: i < 1050 ? 50 : 51), device: device)
+                }
+                if replayCount > 100 {
+                    print("Synthetic full window seeded \(replayCount) pages in \(start.duration(to: .now))")
+                }
             }
             h.engine.refreshSummary()
             XCTAssertEqual(h.engine.summary.recoveredPendingFiles, 2)
@@ -14559,8 +14742,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         // Real Pendant open-newest window: 1000...1099 stored, 1100 open, status session=52,
         // pages come from older sessions 50 and 51, plus 1 newly recorded page 1100 during sync.
         var simOldest: UInt32 = 1000
-        let simNewest: UInt32 = 1100
-        let simTotal: UInt64 = 1000
+        let simTotal: UInt64 = fullReplay ? UInt64(replayCount) : 1000
         var acks: [UInt32] = []
         let writer: (AckBoundary.Token) throws -> Void = { token in
             try CommandPolicy.ack(token, scope: token.scope, connection: try XCTUnwrap(h.radio.generation), index: UInt32(acks.count + 1)) { _ in
@@ -14590,7 +14772,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.phase, .receiving)
         h.radio.send(.wrote(.startBatch))
 
-        for i in UInt32(1000)...1099 {
+        for i in UInt32(1000)..<simNewest {
             if i == 1050 && scenario == .optOutDuringDownload {
                 XCTAssertTrue(h.engine.canToggleAutoFreeAfterSync)
                 h.engine.setAutoFreeAfterSync(false)
@@ -14613,7 +14795,15 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             let s: UInt32 = i < 1050 ? 50 : 51
             h.radio.send(.payload(notification([makePage(i, session: s)])))
         }
-        // Sync finishes receiving 100 required pages and requests STOP.
+        // Sync finishes the required range and requests STOP.
+        if fullReplay {
+            XCTAssertEqual(h.engine.progress?.received, replayCount)
+            XCTAssertEqual(h.engine.progress?.replayed, replayCount)
+            XCTAssertEqual(h.engine.progress?.newPages, 0)
+            if replayCount > 100 {
+                print("Synthetic full window replayed \(replayCount) saved pages, 0 new, at \(start.duration(to: .now))")
+            }
+        }
         XCTAssertEqual(h.engine.phase, .stopping)
         XCTAssertFalse(h.engine.canToggleAutoFreeAfterSync)
         if scenario == .unlocked {
@@ -14638,7 +14828,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         }
         let finished = h.clock.date
         services.isInBackground = backgroundAtCommit ?? false
-        let grew = interrupted == .duplicates && scenario == .automatic
+        let grew = interrupted == .duplicates && scenario == .automatic && !verifiedReplay
         if grew {
             h.radio.send(.payload(notification([makePage(1100, session: 52), makePage(1101, session: 52)])))
         }
@@ -14664,7 +14854,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
             return
         }
-        let freshNewest = grew ? simNewest + 2 : (scenario == .unlocked ? simNewest : simNewest + 1)
+        let unchanged = scenario == .unlocked || fullReplay
+        let freshNewest = grew ? simNewest + 2 : (unchanged ? simNewest : simNewest + 1)
         if scenario != .unlocked {
             XCTAssertTrue(acks.isEmpty)
             XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
@@ -14758,11 +14949,108 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertNotNil(h.engine.storageFreeingNotice)
             return
         }
-        if interrupted == .different || (interrupted != nil && scenario == .relaunch) {
+        if unresolved || (interrupted != nil && scenario == .relaunch) {
             for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
             XCTAssertEqual(h.engine.phase, .idle)
             XCTAssertTrue(acks.isEmpty, "Unmatched bytes or a stale retry alone must never authorize a write")
             XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Auto-free paused") == true)
+            if scenario == .automatic, unresolved {
+                let outcome = try XCTUnwrap(h.engine.lastOutcome)
+                XCTAssertEqual(services.state.interruptedMismatch, outcome.id)
+                // The ordinary recent-sync shortcut expires after ten minutes.
+                // An unresolved check must still avoid repeating this exact range.
+                let previousCommands = h.radio.commands.count
+                h.clock.date = finished + 1200
+                h.engine.wakeAutomatic(.foreground)
+                h.radio.send(.found(device, "Synthetic"))
+                h.radio.ready()
+                h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
+                XCTAssertEqual(Array(h.radio.commands.dropFirst(previousCommands)), [.status])
+                XCTAssertEqual(h.engine.phase, .idle)
+                XCTAssertEqual(h.engine.journal.history.last?.id, outcome.id)
+                XCTAssertTrue(acks.isEmpty)
+                if replayCount > 100 {
+                    print("Synthetic 20-minute wake, status only, no writes, at \(start.duration(to: .now))")
+                }
+                h.close()
+                services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self,
+                    from: JSONEncoder().encode(services.state))
+                h = try Harness(root: root, services: services)
+                h.clock.date = finished + 8 * 3600
+                h.engine.launch()
+                if h.engine.phase == .idle { h.engine.wakeAutomatic(.foreground) }
+                h.radio.send(.found(device, "Synthetic"))
+                h.radio.ready()
+                h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
+                XCTAssertEqual(h.radio.commands, [.status])
+                XCTAssertEqual(h.engine.phase, .idle)
+                XCTAssertEqual(h.engine.journal.history.last?.id, outcome.id)
+                XCTAssertEqual(h.engine.interruptedCopies?.matched, 1)
+                if interrupted == .oversized {
+                    XCTAssertTrue(h.engine.interruptedCopies?.copies.contains(.sizeLimit) == true)
+                    XCTAssertTrue(h.engine.interruptedCopies?.requiresLocalRepair == true)
+                }
+                XCTAssertEqual(h.engine.lastUnresolvedCopyCheck, outcome.finished)
+                XCTAssertFalse(h.engine.offerVerificationSync)
+                XCTAssertTrue(acks.isEmpty)
+                if replayCount > 100 {
+                    print("Synthetic 8-hour relaunch, status only, no writes, at \(start.duration(to: .now))")
+                }
+                // A manual repair remains available without changing the switch.
+                h.engine.syncNow()
+                h.radio.send(.found(device, "Synthetic"))
+                h.radio.ready()
+                h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
+                XCTAssertEqual(h.engine.phase, .receiving)
+            }
+            return
+        }
+
+        if verifiedReplay {
+            // An expensive plan can require an extra live read before the first
+            // write. Only reply to actual requests and require confirmation
+            // after every simulated write. No physical transport is present.
+            var lastAnswered = get1
+            var acknowledged = 0
+            var stalled = 0
+            var confirmed = 0
+            var reads = 0
+            while h.engine.phase != .idle && stalled < 400 && reads < replayCount {
+                if acks.count > acknowledged {
+                    XCTAssertEqual(acks.count, acknowledged + 1)
+                    let next = acks[acknowledged] + 1
+                    let previous = acknowledged == 0 ? 1000 : acks[acknowledged - 1] + 1
+                    XCTAssertGreaterThan(next, previous)
+                    XCTAssertLessThanOrEqual(next, min(previous + 256, simNewest - 64))
+                    XCTAssertEqual(confirmed, acknowledged)
+                    acknowledged += 1
+                    h.radio.send(.storageFreeWritten)
+                    stalled = 0
+                } else if h.radio.lastRequest != lastAnswered, h.radio.commands.last == .status {
+                    reads += 1
+                    lastAnswered = h.radio.lastRequest
+                    h.radio.send(.statusWritten(lastAnswered))
+                    h.radio.send(.payload(openNewestStatus(requestID: lastAnswered)))
+                    confirmed = acknowledged
+                    stalled = 0
+                } else {
+                    stalled += 1
+                    await Task.yield()
+                }
+            }
+            XCTAssertEqual(h.engine.phase, .idle, h.engine.message)
+            XCTAssertEqual(acks.first, 1031)
+            XCTAssertEqual(acks.last, simNewest - 65)
+            XCTAssertEqual(confirmed, acks.count)
+            XCTAssertEqual(simOldest, simNewest - 64)
+            XCTAssertEqual(h.engine.interruptedCopies?.matched, 2)
+            XCTAssertNil(h.engine.lastUnresolvedCopyCheck)
+            XCTAssertTrue(h.engine.storageFreeingNotice?.contains("64 pages remain") == true,
+                          h.engine.storageFreeingNotice ?? h.engine.message)
+            XCTAssertFalse(h.radio.commands.dropFirst(commandsBeforeAutoFree).contains(.startBatch))
+            if replayCount > 385 {
+                print("Synthetic matched replay confirmed \(confirmed) steps, \(simOldest - 1000) freed, \(simNewest - simOldest) retained, at \(start.duration(to: .now))")
+            }
             return
         }
 
@@ -14803,6 +15091,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(simOldest, 1036)
         if interrupted == .duplicates {
             XCTAssertEqual(h.engine.summary.recoveredPendingFiles, 2)
+            XCTAssertEqual(h.engine.interruptedCopies?.matched, 2)
+            XCTAssertNil(h.engine.lastUnresolvedCopyCheck)
             XCTAssertNil(h.engine.autoFreeEvidenceNotice)
         }
         if let backgroundAtCommit {

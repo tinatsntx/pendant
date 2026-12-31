@@ -27,6 +27,7 @@ struct ArchiveSummary: Equatable {
     var conflictFiles = 0
     var quarantinedFiles = 0
     var recoveredPendingFiles = 0
+    var interruptedReview: InterruptedCopyReview?
     var hasOnlyReceipts = false
     var state = "Checking the recording archive…"
     var hasNonPendingEvidence: Bool { unverifiedFiles + conflictFiles + quarantinedFiles > 0 }
@@ -779,7 +780,7 @@ public final class KeeperArchive: @unchecked Sendable {
         archiveSHA256(data)
     }
 
-    func summary() -> ArchiveSummary {
+    func summary(checking recorder: UUID? = nil) -> ArchiveSummary {
         var result = ArchiveSummary()
         result.state = String(describing: archive.state)
         result.unverifiedFiles = Self.pageCount(in: root.appending(path: "unverified"))
@@ -787,6 +788,9 @@ public final class KeeperArchive: @unchecked Sendable {
         result.quarantinedFiles = Self.pageCount(in: root.appending(path: "quarantine"))
         result.recoveredPendingFiles = (try? contents(root.appending(path: "recovery/pending")).count) ?? 0
         guard archive.state == .ready else { return result }
+        if let recorder, result.recoveredPendingFiles > 0 {
+            result.interruptedReview = try? KeeperFreeing.inspectCopies(archive: archive, recorder: recorder)
+        }
         if let cached = cachedSummaryStats {
             result.pages = cached.pages
             result.days = cached.days

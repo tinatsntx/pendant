@@ -96,6 +96,31 @@ func seedCardsLibrary(_ store: TranscriptStore) async throws {
     ]))
 }
 
+@Test func partialTimelineIsReadOnlyDropsPrivateWordsAndRefusesReplacedText() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    let start = cardsDate(cardsDay1, "10:00:00")
+    let id = cardsID(2)
+    let revision = RecordingRevision(start: start, duration: 10, revision: "2:2:1")
+    try await world.store.save(cardsTranscript(id, start: start, [(0, 8, "Amber pier planning")]),
+                               sourceRevision: revision, wallClockAt: nil)
+    let snapshot = try await world.store.latestSnapshot(on: cardsDay1, limit: 1)
+    let marks = TestMarks()
+    let reader = world.reader(marks: marks)
+    let first = try await reader.preview(snapshot)
+    #expect(first.first?.passages.first?.text == "Amber pier planning")
+    #expect(first.first?.modelWritten == false)
+    #expect(try await world.store.daysWithSummaries().isEmpty)
+    marks.mark(id)
+    let hidden = try await reader.preview(snapshot)
+    #expect(hidden.count == 1 && hidden[0].notes == nil && hidden[0].passages.isEmpty)
+    try await world.store.save(cardsTranscript(id, start: start, [(0, 8, "Updated harbor plan")]),
+                               sourceRevision: revision, wallClockAt: nil)
+    await #expect(throws: ConversationCacheError.privacyChanged) {
+        _ = try await reader.preview(snapshot)
+    }
+}
+
 @Test func recentConversationsAppearBeforeDailyNotesAndDropPrivateWords() async throws {
     let world = try makeCardsWorld()
     defer { try? FileManager.default.removeItem(at: world.root) }

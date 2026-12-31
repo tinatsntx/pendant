@@ -36,6 +36,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     /// Every day, unfiltered by the search, for the date picker and day swipes.
     @State private var calendar = TodayCalendar()
     private var recent: (@MainActor () -> AnyView)?
+    private var savedDay: (@MainActor (String) -> AnyView)?
     private var searchTranscripts: ((String) -> Void)?
     @State private var zone = TimeZone.current
     @State private var problem: String?
@@ -62,6 +63,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
                 openDay: ((TodayDaySelection) -> Void)? = nil, cards: TodayCards? = nil,
                 searchTranscripts: ((String) -> Void)? = nil,
                 recent: (@MainActor () -> AnyView)? = nil,
+                savedDay: (@MainActor (String) -> AnyView)? = nil,
                 @ViewBuilder listedDayAccessory: @escaping (TranscriptDay) -> DayAccessory,
                 @ViewBuilder notesOnlyDay: @escaping (String) -> NotesOnlyDay) {
         self.store = store
@@ -73,6 +75,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
         self.openDay = openDay
         self.cards = cards
         self.recent = recent
+        self.savedDay = savedDay
         self.searchTranscripts = searchTranscripts
         self.dayAccessory = listedDayAccessory
         self.notesOnlyDay = notesOnlyDay
@@ -148,7 +151,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
                     .background(.bar)
             }
         }
-        .navigationTitle(recent == nil ? "Daily Notes" : "Today")
+        .navigationTitle(recent == nil ? "Daily Notes" : "Conversations")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { choosingDate = true } label: { Label("Go to Date", systemImage: "calendar") }
@@ -185,7 +188,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
         .task(id: Reload(query: query, revision: extrasRevision)) {
             let phrase = query.trimmingCharacters(in: .whitespacesAndNewlines)
             zone = await store.timeZone
-            for await _ in await store.updates() {
+            for await _ in await store.updates(includeStatus: false) {
                 do {
                     let noted: [String]
                     if phrase.isEmpty { noted = try await store.daysWithSummaries() }
@@ -215,7 +218,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
         }
     }
 
-    /// One day's page. A listed day keeps `TodayListing`'s decision; every other day reads nothing.
+    /// A transcribed day without a daily note can open the host’s local conversation view.
     @ViewBuilder private func dayContent(_ day: String, _ status: TodayDayStatus) -> some View {
         switch status {
         case .listed(.full):
@@ -228,8 +231,12 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
             // Listed only for the host's notes: no transcript or summary is read for this day.
             List { notesOnlyDay(day) }
         case .awaitingNote:
-            ContentUnavailableView("Daily Note Not Ready", systemImage: "hourglass",
-                                   description: Text("This day has transcribed recordings. Its note appears after it’s summarized."))
+            if let savedDay {
+                List { savedDay(day) }.id(day)
+            } else {
+                ContentUnavailableView("Daily Note Not Ready", systemImage: "hourglass",
+                                       description: Text("This day has transcribed recordings. Its note appears after it’s summarized."))
+            }
         case .noRecordings:
             ContentUnavailableView("No Recordings", systemImage: "calendar",
                                    description: Text("There are no transcribed recordings from this day."))
@@ -390,7 +397,7 @@ private struct TodayDatePicker: View {
                 Section {
                     switch day.map(calendar.status(for:)) {
                     case .listed?: Label("Has a daily note", systemImage: "checkmark.circle")
-                    case .awaitingNote?: Label("Transcribed, note not ready yet", systemImage: "hourglass")
+                    case .awaitingNote?: Label("Saved transcripts", systemImage: "text.bubble")
                     case .noRecordings?, nil: Label("No recordings on this day", systemImage: "minus.circle")
                     }
                 }

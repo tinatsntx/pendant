@@ -70,7 +70,7 @@ public enum TodoExtraction {
     /// Bump to pull every model-written day again.
     public static let promptVersion = "todos-1"
     /// Bump to pull every extractive day again.
-    public static let extractiveVersion = "todos-extractive-1"
+    public static let extractiveVersion = "todos-extractive-2"
     /// The most passage text, in bytes, sent in one request. Apple's on-device model has a 4,096-token
     /// window, shared with the instructions and the answer.
     public static let chunkBudget = 4_500

@@ -720,6 +720,7 @@ struct TodayAskEntry: View {
     @Environment(KeeperNavigation.self) private var navigation
     @Environment(\.scenePhase) private var scenePhase
     @State private var recent: [AskChat] = []
+    @State private var loaded: Reload?
 
     /// How many recent chats Today lists.
     static let recentChats = 3
@@ -727,6 +728,8 @@ struct TodayAskEntry: View {
     private var askButton: some View {
         Button { navigation.openAsk(.newChat) } label: {
             Label("Ask about your recordings", systemImage: "bubble.left.and.text.bubble.right")
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.bordered)
@@ -745,23 +748,18 @@ struct TodayAskEntry: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // One row when the buttons fit side by side, else Ask above Starred, Recaps and History, which stack
-            // too when they don't fit one row, so large text never clips them.
+        let key = Reload(revision: service.revision, privacy: privacyRevision, active: scenePhase == .active)
+        VStack(alignment: .leading, spacing: 10) {
+            askButton
+            // Measure the shortcuts at their ideal widths. A flexible HStack can
+            // otherwise "fit" even when each label is just one character wide.
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    askButton
-                    shortcuts
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    askButton
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) { shortcuts }
-                        VStack(alignment: .leading, spacing: 6) { shortcuts }
-                    }
-                }
+                HStack(spacing: 8) { shortcuts }
+                    .fixedSize(horizontal: true, vertical: true)
+                VStack(alignment: .leading, spacing: 8) { shortcuts }
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            if !recent.isEmpty {
+            if key.active, loaded == key, !recent.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(recent) { chat in
@@ -776,14 +774,15 @@ struct TodayAskEntry: View {
                 }
             }
         }
-        .padding(.horizontal)
         .padding(.vertical, 6)
-        .background(.bar)
         // Read in the foreground only, and again after a chat changes.
-        .task(id: Reload(revision: service.revision, privacy: privacyRevision, active: scenePhase == .active)) {
-            guard scenePhase == .active, let ask = await service.open(),
-                  let chats = try? await ask.engine.chats() else { return }
+        .task(id: key) {
+            recent = []
+            loaded = nil
+            guard key.active, let ask = await service.open(),
+                  let chats = try? await ask.engine.chats(), !Task.isCancelled else { return }
             recent = Array(chats.prefix(Self.recentChats))
+            loaded = key
         }
     }
 

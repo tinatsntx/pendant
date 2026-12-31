@@ -739,6 +739,19 @@ final class FormatAndSafetyTests: XCTestCase {
             if keeperFile == "KeeperAutomation.swift" { permitted += ["BackgroundTasks", "UserNotifications", "PendantConversations"] }
             // Today's live reader uses the same on-device segmentation and writer as charging.
             if keeperFile == "RecentConversations.swift" { permitted.append("PendantConversations") }
+            // Analyze the same local WAV already used by automatic transcription,
+            // only after a successful save. No microphone, playback or live input.
+            if keeperFile == "KeeperAutoTranscription.swift" {
+                permitted += ["AVFoundation", "SoundAnalysis"]
+                let check = try XCTUnwrap(source.range(of: "guard !Task.isCancelled, wav.isFileURL"))
+                let read = try XCTUnwrap(source.range(of: "AVAudioFile(forReading: wav)"))
+                XCTAssertLessThan(check.lowerBound, read.lowerBound)
+                XCTAssertTrue(source.contains("SNClassifySoundRequest(classifierIdentifier: .version1)"))
+                for api in ["AVAudioEngine", "AVAudioRecorder", "AVAudioSession", "AVCapture", "AVPlayer",
+                            "AVAudioPlayer", "AVAsset", "AVURLAsset", "forWriting:", "inputNode", "MLModel"] {
+                    XCTAssertFalse(source.contains(api), "\(file.path): \(api)")
+                }
+            }
             if keeperFile == "StorageFreeingDecoder.swift" { permitted += ["AudioToolbox", "AVFoundation"] }
             // The fast archive export and usage check use POSIX file I/O (open/read/write/readdir/lstat) in this one file only.
             // Darwin and Glibc also expose BSD sockets and resolver calls, so none may appear here.

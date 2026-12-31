@@ -259,7 +259,9 @@ public enum TodoWriterKey {
     /// Whether to-dos stored under `stored` may stay with this run's writer: the same writer, or the model's
     /// while no model is available now (as conversation cards keep model-written notes).
     public static func isReusable(_ stored: String, by current: String, hasModel: Bool) -> Bool {
-        stored == current || (!hasModel && stored != extractive)
+        // An older local writer is still extractive. Preserve model work
+        // while offline, but let scheduled passes pick up missed promises.
+        stored == current || (!hasModel && !stored.hasPrefix("extractive#"))
     }
 }
 

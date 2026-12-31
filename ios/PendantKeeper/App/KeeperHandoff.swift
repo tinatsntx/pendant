@@ -36,10 +36,12 @@ enum KeeperTranscripts {
             // Every transcript save advances the privacy epoch at the write itself.
             let store = try TranscriptStore(directory: directory, timeZone: .current,
                                             hasCalendarDate: { transcript in
-                guard let source = transcript.sourceRevision, source.start == transcript.recordingStart else { return false }
+                guard let source = transcript.sourceRevision, source.start == transcript.recordingStart,
+                      let dates = RecordingTime.ReceiptReader(in: root) else { return false }
+                var scope: PageScope?
                 return TranscriptSource.hasCalendarDate(recordingID: transcript.recordingID, revision: source.revision) { range, page in
-                    guard let scope = try? PageScope(device: range.device, session: range.session, epoch: range.epoch),
-                          let date = RecordingTime.trustedDate(in: root, scope: scope, index: page) else { return false }
+                    if scope == nil { scope = try? PageScope(device: range.device, session: range.session, epoch: range.epoch) }
+                    guard let scope, let date = dates.trustedDate(scope: scope, index: page) else { return false }
                     // The first page may start before the split recording.
                     return page != range.firstPage ||
                         abs(date.addingTimeInterval(Double(range.start.packet) / 50).timeIntervalSince(source.start)) < 0.001
@@ -56,6 +58,19 @@ enum KeeperTranscripts {
         if let current = lock.withLock({ opened?.store }) { return current }
         guard let directory, FileManager.default.fileExists(atPath: directory.path) else { return nil }
         return try store(at: directory)
+    }
+
+    static func previewRoot() throws -> URL {
+        try SyncJournalStore.defaultDirectory().resolvingSymlinksInPath().appending(path: "Archive")
+    }
+
+    /// A fast owner-only launch must never open through a known fault or an
+    /// incomplete archive migration. The store itself remains process-wide.
+    static func existingTimelineStore() throws -> TranscriptStore? {
+        let reader = try Archive.TranscriptPageReader(in: previewRoot())
+        let existing = try existingStore()
+        try reader.checkMarkers()
+        return existing
     }
 
     /// The zone the store names days in: the open store's, or the iPhone's, which is the zone it opens

@@ -247,12 +247,31 @@ final class Ledger {
         return entry
     }
 
-    private func record(at location: Location) throws -> LedgerEntry {
+    private static func validate(_ location: Location) throws {
         let name = location.segment
         guard name == "ledger.jsonl" || (name.hasSuffix(".jsonl") && UUID(uuidString: String(name.dropLast(6))) != nil),
               location.offset <= UInt64(Int64.max) - UInt64(Self.maximumRecordSize),
               (1...Self.maximumRecordSize).contains(location.length) else { throw CoreError.corruptLedger }
-        let log = directory.appendingPathComponent(name)
+    }
+
+    /// Read an already-published pointer without constructing a ledger writer.
+    /// The caller must also check route, page bytes and receipt.
+    static func previewEntry(_ pointer: Data, in directory: ArchiveReadDirectory,
+                             scope: PageScope, index: UInt32) throws -> LedgerEntry {
+        let decoder = JSONDecoder()
+        let location = try decoder.decode(Location.self, from: pointer)
+        try validate(location)
+        let bytes = try directory.contents(location.segment, maximum: location.length, recordOffset: location.offset)
+        guard bytes.last == 10, SHA256.hex(bytes) == location.digest else { throw CoreError.corruptLedger }
+        let entry = try decoder.decode(LedgerEntry.self, from: bytes)
+        guard entry.verified, entry.scope == scope, entry.index == index,
+              entry.classification == .audio else { throw CoreError.corruptLedger }
+        return entry
+    }
+
+    private func record(at location: Location) throws -> LedgerEntry {
+        try Self.validate(location)
+        let log = directory.appendingPathComponent(location.segment)
         try LocalFiles.checkPath(log)
         let reader = try FileHandle(forReadingFrom: log)
         defer { try? reader.close() }

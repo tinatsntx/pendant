@@ -70,6 +70,46 @@ public struct RecordingIndex: Sendable {
         try refresh(reporting: nil, progress: progress)
     }
 
+    /// Before the live archive opens, check only the published ledger rows,
+    /// local audio and date receipts. This path never constructs an Archive.
+    public static func previewSpans(in root: URL, scope: PageScope, pages range: ClosedRange<UInt32>) throws -> [RecordingPageSpan] {
+        guard UInt64(range.upperBound) - UInt64(range.lowerBound) < 4096 else { throw CoreError.storageFailure }
+        let reader = try Archive.TranscriptPageReader(in: root)
+        var group = RecordingGroups(root: root, maximumGap: 30)
+        for index in range {
+            let page = try reader.audio(scope: scope, index: index)
+            group.add(page.entry, result: .audio(timestamp: page.milliseconds, packets: page.packets))
+        }
+        try reader.checkMarkers()
+        return try checkedPreviewSpans(group.finish())
+    }
+
+    /// Check just the pages backing a saved transcript while the complete index
+    /// is still opening. These spans are for a local preview, never a recording
+    /// list, a transcription input, an export or a complete privacy clock.
+    public func previewSpans(scope: PageScope, pages range: ClosedRange<UInt32>) throws -> [RecordingPageSpan] {
+        guard UInt64(range.upperBound) - UInt64(range.lowerBound) < 4096,
+              try RecordingTime.backfillComplete(in: source.root) else { throw CoreError.storageFailure }
+        let cursor = pages.makeCursor()
+        var group = RecordingGroups(root: source.root, maximumGap: maximumGap)
+        for index in range {
+            try Task.checkCancellation()
+            guard let entry = try source.archive.committedEntry(scope: scope, index: index),
+                  entry.verified, entry.scope == scope, entry.index == index else { throw CoreError.corruptLedger }
+            // Use the same digest, packet and date checks as a cache miss. No cloud fetch.
+            let (result, _, _) = evaluatePage(entry, saved: [:], legacyPages: nil, cursor: cursor, hasOffloadDir: false)
+            guard case .audio = result else { throw CoreError.storageFailure }
+            group.add(entry, result: result)
+        }
+        return try Self.checkedPreviewSpans(group.finish())
+    }
+
+    private static func checkedPreviewSpans(_ snapshot: Snapshot) throws -> [RecordingPageSpan] {
+        guard snapshot.issues.isEmpty, !snapshot.recordings.isEmpty,
+              snapshot.recordings.allSatisfy(\.hasTrustedDate) else { throw CoreError.storageFailure }
+        return snapshot.recordings.flatMap(\.pageSpans)
+    }
+
     package func refresh(reporting: @escaping (IndexProgress) -> Void) throws -> Snapshot {
         try refresh(reporting: reporting, progress: nil)
     }
@@ -155,6 +195,7 @@ public struct RecordingIndex: Sendable {
                 let stride = (waveSlice.count + activeWorkers - 1) / activeWorkers
                 DispatchQueue.concurrentPerform(iterations: activeWorkers) { worker in
                     let dirCursor = self.pages.makeCursor()
+                    let dates = RecordingTime.ReceiptReader(in: self.pages.root)
                     let slotStart = worker * stride
                     let slotEnd = min(waveSlice.count, slotStart + stride)
                     guard slotStart < slotEnd else { return }
@@ -182,7 +223,7 @@ public struct RecordingIndex: Sendable {
                                         cursor: dirCursor, hasOffloadDir: hasOffloadDir
                                     )
                                     if let cached, saved[entry.rawPath] != cached { changes[entry.rawPath] = cached }
-                                    let date = RecordingGroups.trustedDate(entry, result: outcome, root: self.pages.root)
+                                    let date = RecordingGroups.trustedDate(entry, result: outcome, dates: dates)
                                     outcomes.append((outcome, inCloud, cached?.packetlessLayout, date))
                                 }
                                 if cancelFlag.isSet { return }

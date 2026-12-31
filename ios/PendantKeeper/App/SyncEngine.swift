@@ -252,6 +252,49 @@ final class SyncEngine {
     private(set) var journalProblem: String?
     private(set) var lastOutcome: SyncOutcome?
     private(set) var summary = ArchiveSummary()
+    private(set) var inspectingCopies = false
+    private(set) var lastCopyInspection: Date?
+    private var inspectionGeneration = 0
+    var interruptedCopies: InterruptedCopyReview? {
+        guard protectedDataAvailable, archiveReady, let review = summary.interruptedReview,
+              review.recorder == pendant?.id, review.copies.count == summary.recoveredPendingFiles else { return nil }
+        return review
+    }
+
+    /// Explain the last completed check, never predict the next radio result.
+    /// A new selection, a repair or another sync retires this message.
+    var lastUnresolvedCopyCheck: Date? {
+        guard let review = interruptedCopies, review.unresolvedAfterComparison,
+              let last = journal.history.last, last.isClean, last.peripheral == review.recorder,
+              last.id == automation?.state.interruptedMismatch else { return nil }
+        return last.finished
+    }
+
+    var copyCheckWithinLimit: Bool {
+        (1...InterruptedCopyReview.limit).contains(summary.recoveredPendingFiles)
+    }
+
+    var offerVerificationSync: Bool {
+        syncToVerifyCopies && copyCheckWithinLimit && lastUnresolvedCopyCheck == nil &&
+        interruptedCopies?.requiresLocalRepair != true
+    }
+
+    /// A direct local recheck is safe even during a long replay. Use the capture queue,
+    /// without scheduling a sync, changing settings, or starting a maintenance job.
+    func inspectInterruptedCopies() {
+        guard !inspectingCopies, protectedDataAvailable, archiveReady, let library,
+              let recorder = pendant?.id, copyCheckWithinLimit else { return }
+        inspectingCopies = true
+        let generation = inspectionGeneration
+        work.submit({ try KeeperFreeing.inspectCopies(archive: library.archive, recorder: recorder) }) { [weak self] result in
+            guard let self else { return }
+            self.inspectingCopies = false
+            guard self.library === library, self.pendant?.id == recorder, self.protectedDataAvailable,
+                  generation == self.inspectionGeneration else { return }
+            self.summary.interruptedReview = try? result.get()
+            self.lastCopyInspection = self.interruptedCopies == nil ? nil : self.now()
+        }
+    }
     private(set) var exportMessage: String?
 
     private(set) var library: KeeperArchive?
@@ -353,8 +396,6 @@ final class SyncEngine {
     private(set) var ownerWantsStorageFreeing = false
     private(set) var autoFreeAfterSync = false
     private(set) var storageFreeingNotice: String?
-    // Display only. Core always verifies the actual files at every write.
-    private var lastVerifiedPendingCount = 0
     // Replay at most once per recently verified window for pending evidence.
     // A failed check must not start the entire download again on every wake.
     private var pendingCheckSync: UUID?
@@ -414,8 +455,8 @@ final class SyncEngine {
         }
         let pending = summary.recoveredPendingFiles
         if syncToVerifyCopies {
-            if pending == lastVerifiedPendingCount {
-                return "Keeper verified \(pending.formatted()) interrupted writes. Auto-free rechecks the copies after each full sync."
+            if let review = interruptedCopies {
+                return review.title + ". " + review.explanation
             }
             return "\(pending.formatted()) pending archive \(pending == 1 ? "file needs" : "files need") verification. "
                 + "Keep this iPhone unlocked through a full sync. Auto-free checks for identical copies and keeps the newest 64 pages."
@@ -667,8 +708,22 @@ final class SyncEngine {
     var journal: SyncJournal { store.journal }
     var journalURL: URL { store.file }
     var isBusy: Bool { phase != .idle }
-    /// Idle-only gate also used by transcription and other work. Never open it for a download.
+    /// Bluetooth reads, maintenance and automatic notes require an idle link.
     var linkReadsAllowed: Bool { phase == .idle && activeFreeingJobs == 0 && !maintainingStorage }
+
+    /// A confirmed batch can spend hours proving that a full Pendant still holds
+    /// the same recordings. The speech writer only needs immutable local pages.
+    /// Do not open the Bluetooth gate, accept an unconfirmed START, or use the
+    /// exception during a trial, a repair, a storage operation or a changing scan.
+    private var savedAudioReplayBatch: UUID?
+    var localSpeechDuringReplay: Bool {
+        phase == .receiving && savedAudioReplayBatch != nil && purpose == .sync && !archiveChanged &&
+        activeFreeingJobs == 0 && reserved == nil && !maintainingStorage && !exporting &&
+        !storagePending && trialRecorder == nil && !sawUnresolvedFragment && !anomalyReported &&
+        batchProblem == nil && !startResponsePending && confirmedBatch == savedAudioReplayBatch &&
+        confirmedBatch == journal.active?.id && mayPersistBatchTraffic &&
+        archiveReady && protectedDataAvailable && !ioFaulted && !diskFull
+    }
     /// Only the visible Pendant card uses this permission. Wait for both the START confirmation
     /// and an archived page before sampling. Recheck even for follow-up discovery callbacks.
     var pendantLinkAccess: PendantLinkAccess {
@@ -782,7 +837,10 @@ final class SyncEngine {
         guard !summary.hasNonPendingEvidence else {
             return "Auto-free paused. Some saved data still needs verification. Sync can repeat pages still on your Pendant."
         }
-        guard pending != lastVerifiedPendingCount else { return nil }
+        if let review = interruptedCopies {
+            if review.matchesAll { return nil }
+            return review.title + ". Tap to check the files."
+        }
         return "\(pending.formatted()) pending archive \(pending == 1 ? "file needs" : "files need") verification. Keeper checks for identical saved copies before Auto-free."
     }
 
@@ -1575,6 +1633,9 @@ final class SyncEngine {
             if library == nil && journalProblem == nil { launch() }
         }
         if !available {
+            inspectionGeneration &+= 1
+            summary.interruptedReview = nil
+            lastCopyInspection = nil
             // Capture eligibility before suspendFreeing() suppresses every locked attempt.
             // A previous opt-out, even one whose save failed, must not re-arm the retry.
             if purpose == .sync && usesBacklogAutoFree && !suppressStorageWork { lockedDuringSync = true }
@@ -1812,7 +1873,9 @@ final class SyncEngine {
 
     func refreshSummary() {
         guard let library else { return }
-        work.submit({ (library.summary(), library.state, library.indexed, library.archive.lastFaultDetail,
+        let recorder = protectedDataAvailable ? pendant?.id : nil
+        let generation = inspectionGeneration
+        work.submit({ (library.summary(checking: recorder), library.state, library.indexed, library.archive.lastFaultDetail,
                        library.archive.recordingTimeProgress) }) { [weak self] result in
             guard let self, case let .success((summary, state, indexed, lastFault, dates)) = result else { return }
             self.updateRecordingDates(dates)
@@ -1821,8 +1884,10 @@ final class SyncEngine {
                 else if !self.archiveOpening { self.finishReaders(.failure(KeeperArchiveError.notIndexed)) }
             }
             self.summary = summary
+            if generation != self.inspectionGeneration { self.summary.interruptedReview = nil }
             self.lastFaultDetail = lastFault
             self.updateArchiveReadiness(state: state, indexed: indexed)
+            self.lastCopyInspection = self.interruptedCopies == nil ? nil : self.now()
             if self.phase == .idle {
                 guard self.activeFreeingJobs == 0 else { return }
                 // One reading of the remaining time per callback. A deferral keeps the wakes for a later run.
@@ -2663,7 +2728,6 @@ final class SyncEngine {
                     }
                     maxUpTo = min(maxUpTo, limit)
                 }
-                self.lastVerifiedPendingCount = 0
                 self.message = "Checking archived pages on this iPhone…"
                 let device = target.uuidString
                 let sessionLimit = currentStatus.state.session
@@ -2682,7 +2746,6 @@ final class SyncEngine {
                     }) { waiter.resume(with: $0) }
                 }
                 try self.checkBacklogReservation(link)
-                self.lastVerifiedPendingCount = plan.verifiedPendingCount
                 if plan.verifiedPendingCount > 0 {
                     self.recordBluetoothDiagnostic(detail: "Auto-free verified \(plan.verifiedPendingCount) interrupted writes against local copies")
                 }
@@ -2860,10 +2923,14 @@ final class SyncEngine {
                     self.storageFreeingNotice = finalMessage
                 }
             } catch StorageFreeingError.evidence where self.summary.recoveredPendingFiles > 0 {
-                self.lastVerifiedPendingCount = 0
+                if self.backlogAutomatic, let retry = self.activeAutoFree, retry.completedBatch == true,
+                   self.pendingCheckSync == retry.sync, self.backlogSessionFreed == 0,
+                   !self.backlogWriteUnconfirmed, !self.summary.hasNonPendingEvidence {
+                    self.automation?.noteInterruptedMismatch(after: retry.sync)
+                }
                 let progress = self.backlogSessionFreed == 0 ? "No pages were confirmed freed."
                     : "\(self.backlogSessionFreed.formatted()) pages were freed before the check stopped."
-                finalMessage = "Auto-free paused. \(progress) Keeper couldn’t match all interrupted files to verified copies. Keep the files on this iPhone and check Archive › Review skipped files."
+                finalMessage = "Auto-free paused. \(progress) Open Pendant → Check saved copies for details. Keep the interrupted files on this iPhone."
                 self.recordBluetoothDiagnostic(detail: finalMessage)
                 self.storageFreeingNotice = finalMessage
             } catch StorageFreeingError.unexpectedStatus where self.backlogSessionFreed == 0 {
@@ -2871,7 +2938,6 @@ final class SyncEngine {
                 self.recordBluetoothDiagnostic(detail: "Backlog free refused initial status (unexpectedStatus)")
                 self.storageFreeingNotice = finalMessage
             } catch {
-                self.lastVerifiedPendingCount = 0
                 self.recordBluetoothDiagnostic(detail: "Backlog free error after \(self.backlogSessionFreed) pages: \(error)")
                 finalMessage = self.backlogSessionFreed > 0
                     ? "Freed \(self.backlogSessionFreed.formatted()) pages before stopping: \(error.localizedDescription). Tap Free space on Pendant again to finish."
@@ -3676,6 +3742,16 @@ final class SyncEngine {
             }
         }
         checkedSnapshot = snapshot
+        if attempt == .automatic, syncToVerifyCopies, !storageTrialStarted,
+           outstanding.isEmpty, reserved == nil, !downloadsOnStopUsed, !sawUnresolvedFragment,
+           radio.unfinishedMessages.isEmpty, !ioFaulted, !diskFull, !snapshot.isEmpty,
+           let state = try? StorageState(snapshot: snapshot),
+           automation?.deferUnchangedReplay(SyncWindow(state), recorder: target, prior: journal.history.last,
+                                             review: interruptedCopies, now: receivedAt) == true {
+            skippedRecent = true
+            end("No new pages. Auto-free is paused. Open Check saved copies for details.")
+            return
+        }
         // An unchanged status cannot prove an interrupted write. The status-only
         // path below has no current batch copies, so it would always be refused.
         let needsBatch = syncToVerifyCopies && snapshot.totalPages - snapshot.freePages > 64 &&
@@ -3818,6 +3894,7 @@ final class SyncEngine {
 
     private func startBatch(state: StorageState, target: UUID) throws {
         coveredDownload = nil
+        savedAudioReplayBatch = nil
         let window = SyncWindow(state)
         let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true, origin: attempt)
         // The journal entry is durable before the batch request is written.
@@ -4162,6 +4239,17 @@ final class SyncEngine {
                 }
             }
         }
+        // Even a saved duplicate can be outside this batch. A later bad
+        // notification must close the exception for the rest of the run.
+        // Publish only a transition, never an observation per page.
+        let cleanReplay = !archiveChanged && failure == nil && invalidated == nil &&
+            current.received >= 32 && current.received < current.window.count && current.newPages == 0 &&
+            current.conflicts == 0 && current.unverified == 0 && current.outsideWindow == 0 &&
+            current.malformedNotifications == 0 && !current.invalidatedPage
+        // Evidence belongs only to the batch whose pages were just checked.
+        // A trailing capture after STOP cannot grant permission to its successor.
+        let replay = cleanReplay && phase == .receiving ? journal.active?.id : nil
+        if savedAudioReplayBatch != replay { savedAudioReplayBatch = replay }
         if newAudioSeconds > 0 {
             if !requestedCharging { onNewAudioArchived?() }
             automation?.addedAudio(seconds: newAudioSeconds, now: time, firstInBatch: !requestedCharging)
@@ -4234,6 +4322,7 @@ final class SyncEngine {
 
     private func stopBatch(reason: String?) {
         guard phase == .receiving else { return }
+        savedAudioReplayBatch = nil
         // Unconfirmed: nothing open in the reassembler can belong to a usable batch, and 64 open groups would make
         // the reassembler refuse the OFF status itself.
         if startResponsePending { unresolvedFragments(radio.discardPartialMessages(), "dropped at STOP of an unconfirmed batch") }
@@ -4598,6 +4687,7 @@ final class SyncEngine {
         }
         pendingAutoBacklogFree = false
         batch = nil
+        savedAudioReplayBatch = nil
         confirmedBatch = nil
         discardEarlyTraffic()
         stoppedWitness = nil

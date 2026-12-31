@@ -1,6 +1,51 @@
 import Foundation
 @_spi(KeeperStorageFreeing) import PendantCore
 
+/// Read-only results. This cannot be converted into a storage-freeing plan.
+struct InterruptedCopyReview: Equatable, Sendable {
+    static let limit = Archive.maximumPendingFiles
+    let recorder: UUID
+    let copies: [Archive.PendingCopy]
+
+    var matched: Int {
+        copies.count { $0 == .page || $0 == .route || $0 == .lookup }
+    }
+
+    var matchesAll: Bool { !copies.isEmpty && matched == copies.count }
+    var requiresLocalRepair: Bool { copies.contains(.empty) || copies.contains(.sizeLimit) }
+    // Re-downloading an identical window cannot change a local size limit.
+    // This only informs the bounded retry hold after a completed, failed check.
+    var unresolvedAfterComparison: Bool {
+        (copies.contains(.unmatched) || requiresLocalRepair) &&
+        !copies.contains(.inaccessible) && !copies.contains(.notLocal)
+    }
+    var title: String {
+        if copies.count == 1 {
+            return matchesAll ? "The interrupted file matches a saved copy" : "One interrupted file still needs verification"
+        }
+        return "\(matched) of \(copies.count) interrupted files match saved copies"
+    }
+
+    var explanation: String {
+        if matchesAll {
+            return "Keeper found identical copies on this iPhone. Auto-free still needs a complete download and a fresh storage check. It keeps the newest 64 pages."
+        }
+        if copies.contains(.inaccessible) {
+            return "Keeper couldn’t read every file safely. Unlock this iPhone and check again. Auto-free stays paused."
+        }
+        if copies.contains(.sizeLimit) {
+            return "Keeper couldn’t check every file within its limits of 4 MiB per file and 8 MiB total. Auto-free stays paused. Keep the files and save a backup."
+        }
+        if copies.contains(.notLocal) {
+            return "A recording has moved to iCloud Drive. Keeper needs the original page on this iPhone to compare it. Try a full sync with the same Pendant nearby, then check again."
+        }
+        if copies.contains(.empty) {
+            return "An interrupted save left no bytes to compare. Keeper can’t tell which recording it belonged to. Auto-free is paused. Keep these files and save a backup."
+        }
+        return "Keeper couldn’t confirm an identical saved copy for every file. A full sync can restore a missing page. If the files still don’t match, keep the archive and save a backup before investigating."
+    }
+}
+
 /// Keep all privileged Core access in this file. A typealias does not export SPI members.
 @MainActor
 final class KeeperFreeing {
@@ -60,6 +105,11 @@ final class KeeperFreeing {
     func reconcile(on link: KeeperFreeingConnection, confirm: () throws -> Void,
                    observe: @MainActor (StorageFreeingStatus) async throws -> StorageFreeingBatch) async throws {
         try await core.reconcile(readStatus: link.readStatus, observeBatch: observe, confirm: { _ in try confirm() })
+    }
+
+    nonisolated static func inspectCopies(archive: Archive, recorder: UUID) throws -> InterruptedCopyReview {
+        try InterruptedCopyReview(recorder: recorder, copies: archive.inspectPendingCopies(
+            device: recorder.uuidString, epoch: KeeperArchive.epoch))
     }
 
     nonisolated static func prepareBacklogPlan(archive: Archive, device: String, epoch: String,

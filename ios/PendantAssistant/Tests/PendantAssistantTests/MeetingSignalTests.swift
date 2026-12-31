@@ -145,3 +145,170 @@ func concreteActionsRemainAvailable(_ line: String) {
     #expect(sentText(request).contains("mail the estimate"))
     #expect(turn?.answer?.citations.first?.recordingID == askID(10))
 }
+
+@Test func automaticPlaybackRequiresMultipleAcousticWindowsAndNearbyBroadcastContext() {
+    var sound = MeetingSignal.SoundEvidence()
+    let host = "Welcome back, our next guest is here"
+    #expect(!MeetingSignal.likelyPlayback(host))
+    sound.observe("applause", confidence: 0.98, second: 0)
+    sound.observe("crowd", confidence: 0.94, second: 0)
+    sound.observe("music", confidence: 0.43, second: 1)
+    #expect(!sound.supportsPlayback(host))
+    sound.observe("cheering", confidence: 0.96, second: 2)
+    #expect(sound.supportsPlayback(host))
+    #expect(!sound.supportsPlayback("Can you remind me about our next guest?"))
+    #expect(!sound.supportsPlayback("The kids are singing in the other room"))
+    #expect(!sound.supportsPlayback("I will call the office tomorrow"))
+    var direct = MeetingSignal.SoundEvidence()
+    direct.observe("television", confidence: 0.96, second: 1)
+    direct.observe("radio", confidence: 0.76, second: 2)
+    #expect(!direct.supportsPlayback("A fictional speaker"))
+    direct.observe("television", confidence: 0.93, second: 3)
+    #expect(direct.supportsPlayback("A fictional speaker"))
+    #expect(!direct.supportsPlayback("Could you get the door please?"))
+}
+
+@Test func ordinaryThanksAndLunchPlansAreNotBroadcasts() {
+    let thanks = "Thanks for watching the kids. I will pay you on Friday."
+    let lunch = "We'll be right back after lunch."
+    for text in [thanks, lunch] {
+        #expect(!MeetingSignal.likelyPlayback(text))
+        #expect(!MeetingSignal.needsPlaybackEvidence(text))
+    }
+    #expect(MeetingSignal.hasActionDetail(thanks))
+    #expect(MeetingSignal.commitment(thanks))
+    #expect(MeetingSignal.needsPlaybackEvidence("Thanks for watching!"))
+    #expect(MeetingSignal.needsPlaybackEvidence("We'll be right back."))
+    #expect(MeetingSignal.likelyPlayback("We'll be right back after this commercial break."))
+}
+
+@Test func personalCommitmentsOutweighMusicOrTVInTheRoom() {
+    var music = MeetingSignal.SoundEvidence()
+    var tv = MeetingSignal.SoundEvidence()
+    for second in 0...1 {
+        music.observe("music", confidence: 0.97, second: second)
+        tv.observe("television", confidence: 0.97, second: second)
+    }
+    for text in ["Welcome back! I'll pick up the prescription tomorrow.",
+                 "I will call the office tomorrow.",
+                 "Thanks for watching the kids. I will pay you on Friday.",
+                 "We’ll bring the food tonight."] {
+        #expect(MeetingSignal.commitment(text))
+        #expect(MeetingSignal.isPersonalReply(text))
+        #expect(!MeetingSignal.needsPlaybackEvidence(text))
+        #expect(!music.supportsPlayback(text))
+        #expect(!tv.supportsPlayback(text))
+        #expect(!MeetingSignal.foldPlayback([true], modelSuggestsPlayback: true,
+                                            includesPersonalReply: MeetingSignal.isPersonalReply(text)))
+    }
+    #expect(music.supportsPlayback("Thanks for watching!"))
+    #expect(music.supportsPlayback("We’ll be right back."))
+    #expect(!music.supportsPlayback("Thanks for watching the kids."))
+    #expect(!music.supportsPlayback("We'll be right back after lunch."))
+    #expect(tv.supportsPlayback("Coming up next, an interview."))
+}
+
+@Test func hostAnnouncementsAreNotPersonalPromises() {
+    var music = MeetingSignal.SoundEvidence()
+    var tv = MeetingSignal.SoundEvidence()
+    for second in 0...1 {
+        music.observe("music", confidence: 0.97, second: second)
+        tv.observe("television", confidence: 0.97, second: second)
+    }
+    for announcement in ["Coming up next, we'll show you the highlights.",
+                         "After the break, we will talk to our next guest.",
+                         "We'll bring you the forecast after the break.",
+                         "Stay tuned, we’ll bring you the latest updates."] {
+        #expect(!MeetingSignal.commitment(announcement))
+        #expect(!MeetingSignal.isPersonalReply(announcement))
+        #expect(tv.supportsPlayback(announcement))
+        #expect(music.supportsPlayback(announcement))
+        #expect(TodoExtraction.extractive(sentence: announcement, passage: todoPassage(0, announcement),
+                                          timeZone: todoZone) == nil)
+    }
+    for personal in ["We’ll meet after the break.",
+                     "After the break we'll meet in the lobby.",
+                     "After the break we will talk to our manager.",
+                     "We'll show the buyers around after the break.",
+                     "We will pick up our next guest at the station.",
+                     "We’ll bring the food tonight.",
+                     "After the break I will call the office.",
+                     "Coming up next, we'll show you the highlights. I'll pick up the keys.",
+                     "Stay tuned. We’ll deliver the groceries tonight."] {
+        #expect(MeetingSignal.commitment(personal))
+        #expect(MeetingSignal.isPersonalReply(personal))
+        #expect(!tv.supportsPlayback(personal))
+        #expect(!music.supportsPlayback(personal))
+    }
+}
+
+@Test(arguments: ["After the break we will finalize the forecast.",
+                  "After the break we'll go over the headlines.",
+                  "We’ll review the highlights after the break.",
+                  "After the break we'll show you the latest designs.",
+                  "We'll bring you the latest contract draft after the break.",
+                  "After the break we will show you the news feed redesign.",
+                  "We'll show you the forecast model after the break.",
+                  "After the break we'll show you the highlights of our proposal.",
+                  "We'll meet our next guest at noon.",
+                  "Stay tuned, we'll send the address tonight."])
+func workPlansStayPersonalEvenWithBackgroundSound(_ plan: String) {
+    var tv = MeetingSignal.SoundEvidence()
+    var music = MeetingSignal.SoundEvidence()
+    for second in 0...1 {
+        tv.observe("television", confidence: 0.97, second: second)
+        music.observe("music", confidence: 0.97, second: second)
+    }
+    #expect(MeetingSignal.commitment(plan))
+    #expect(MeetingSignal.isPersonalReply(plan))
+    #expect(!tv.supportsPlayback(plan))
+    #expect(!music.supportsPlayback(plan))
+    #expect(TodoExtraction.extractive(sentence: plan, passage: todoPassage(0, plan), timeZone: todoZone) != nil)
+}
+
+@Test func personalPromisesAfterEverydayThanksReachCommitmentSearch() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: world.today, ["Thanks for watching the kids. I will pay you on Friday."])
+    let engine = try world.engine(apple: [.text(#"Pay on Friday [1 "pay you on Friday"]."#), .finish])
+    _ = await collect(engine.ask("What did I agree to this week?"))
+    let request = try #require(world.probes.apple.requests.first)
+    #expect(sentText(request).contains("pay you on Friday"))
+}
+
+@Test func ambiguousSpeechAndMixedConversationsStayVisible() {
+    for line in ["I’ll cancel Netflix tomorrow", "Please turn off the TV", "The music was great",
+                 "Can you bring that back to me?", "I saw the news on television."] {
+        #expect(!MeetingSignal.likelyPlayback(line))
+    }
+    #expect(MeetingSignal.likelyPlayback("This episode is sponsored by the local studio."))
+    #expect(!MeetingSignal.commitment("Viewer discretion is advised. I will send the files."))
+    #expect(!MeetingSignal.foldPlayback([true, false], modelSuggestsPlayback: false, includesPersonalReply: false))
+    #expect(!MeetingSignal.foldPlayback([true, true, false], modelSuggestsPlayback: true, includesPersonalReply: true))
+    #expect(MeetingSignal.foldPlayback([true, true, false], modelSuggestsPlayback: false, includesPersonalReply: false))
+    #expect(MeetingSignal.foldPlayback([true], modelSuggestsPlayback: false, includesPersonalReply: false))
+    #expect(!MeetingSignal.foldPlayback([], modelSuggestsPlayback: true, includesPersonalReply: false))
+}
+
+@Test func automaticHintsAreBoundedSeparateAndDoNotStartTVMode() throws {
+    let id = "playback-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: id))
+    defer { defaults.removePersistentDomain(forName: id) }
+    let start = todoDate()
+    let first = DateInterval(start: start.addingTimeInterval(5), duration: 4)
+    let overlap = DateInterval(start: start.addingTimeInterval(7), duration: 6)
+    let distant = DateInterval(start: start.addingTimeInterval(21), duration: 5)
+    let oversized = DateInterval(start: start.addingTimeInterval(30), duration: 1200)
+    PlaybackTimes.replaceDetections(for: start, with: [oversized, first, overlap, distant], defaults: defaults)
+    let hints = PlaybackTimes.load(defaults)
+    #expect(!hints.watching(at: first.start))
+    #expect(!hints.ownerMarked(from: first.start, through: overlap.end))
+    #expect(hints.contains(first.start))
+    #expect(hints.contains(first.end))
+    #expect(!hints.contains(overlap.end))
+    #expect(hints.contains(distant.start))
+    #expect(!hints.contains(oversized.start))
+    let manual = try JSONDecoder().decode(PlaybackTimes.self, from: JSONEncoder().encode(hints))
+    #expect(!manual.contains(first.start))
+    PlaybackTimes.replaceDetections(for: start, with: [], defaults: defaults)
+    #expect(!PlaybackTimes.load(defaults).contains(first.start))
+}

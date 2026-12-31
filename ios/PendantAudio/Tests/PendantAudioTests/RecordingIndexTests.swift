@@ -4,6 +4,28 @@ import PendantCore
 import XCTest
 
 final class RecordingIndexTests: XCTestCase {
+    func testTimelineReadsOnlyCoveredVerifiedPagesWithoutBuildingTheWholeIndex() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try saveAgain(1...20, as: rig.scope.device, in: rig)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let root = rig.archive.root.resolvingSymlinksInPath()
+        let cold = try RecordingIndex.previewSpans(in: root, scope: rig.scope, pages: 18...20)
+        let open = try index.previewSpans(scope: rig.scope, pages: 18...20)
+        XCTAssertEqual(cold.map(\.page), open.map(\.page))
+        XCTAssertEqual(cold.map(\.span), open.map(\.span))
+        XCTAssertThrowsError(try RecordingIndex.previewSpans(in: root, scope: rig.scope, pages: 19...21))
+        XCTAssertThrowsError(try RecordingIndex.previewSpans(in: root, scope: rig.scope, pages: 0...UInt32.max))
+        XCTAssertEqual(try index.previewSpans(scope: rig.scope, pages: 18...20).map(\.page), [18, 19, 20])
+        XCTAssertThrowsError(try index.previewSpans(scope: rig.scope, pages: 19...21))
+        XCTAssertThrowsError(try index.previewSpans(scope: rig.scope, pages: 0...UInt32.max))
+        let first = try XCTUnwrap(rig.archive.committedEntry(scope: rig.scope, index: 1))
+        try Data([0]).write(to: rig.archive.root.appending(path: first.rawPath))
+        XCTAssertEqual(try index.previewSpans(scope: rig.scope, pages: 20...20).map(\.page), [20])
+        XCTAssertThrowsError(try index.previewSpans(scope: rig.scope, pages: 1...1))
+        XCTAssertThrowsError(try RecordingIndex.previewSpans(in: root, scope: rig.scope, pages: 1...1))
+    }
+
     func testUntrustedClockJumpSplitsCalendarAudioAndKeepsOriginalBytes() throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }
@@ -20,6 +42,7 @@ final class RecordingIndexTests: XCTestCase {
                                          day: "2025-06-15", receivedAt: received)
         }
         let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        XCTAssertThrowsError(try index.previewSpans(scope: rig.scope, pages: 1...2))
         for _ in 0..<2 {
             let scan = try index.refresh()
             XCTAssertEqual(scan.recordings.compactMap(\.calendarStart).count, 2)

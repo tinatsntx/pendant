@@ -204,6 +204,36 @@ struct TranscriptIndex {
         return result
     }
 
+    /// The day index is committed with the transcript, long before a daily note
+    /// or conversation summary exists. No audio, FTS text or model output here.
+    func conversationDays() throws -> [TranscriptCalendarDay] {
+        var result: [TranscriptCalendarDay] = []
+        try db.query("SELECT day, count(*) FROM transcript_days GROUP BY day ORDER BY day DESC") { row in
+            try Task.checkCancellation()
+            let day = SQLiteDatabase.text(row, 0)
+            guard day.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil,
+                  let count = Int(SQLiteDatabase.text(row, 1)), count > 0 else { return }
+            result.append(TranscriptCalendarDay(day: day, recordings: count))
+        }
+        return result
+    }
+
+    /// Row insertion order follows recognition, which can run newest first or
+    /// catch up weeks later. Pick by recording time, then re-read the actual JSON.
+    func latestRecordings(on day: String, limit: Int) throws -> [String] {
+        var entries: [(String, Date)] = []
+        try db.query("""
+            SELECT r.id, r.revision FROM transcript_days AS d JOIN recordings AS r
+            ON r.id = d.recording_id WHERE d.day = ? AND r.revision IS NOT NULL
+            """, [day]) { row in
+            try Task.checkCancellation()
+            let json = Data(SQLiteDatabase.text(row, 1).utf8)
+            guard let revision = try? JSONDecoder().decode(RecordingRevision.self, from: json) else { return }
+            entries.append((SQLiteDatabase.text(row, 0), revision.start))
+        }
+        return entries.sorted { ($0.1, $0.0) > ($1.1, $1.0) }.prefix(max(0, limit)).map { $0.0 }
+    }
+
     func replaceSummary(_ summary: DailySummary?, for day: String) throws {
         try db.execute("DELETE FROM summary_fts WHERE day = ?", [day])
         if let summary {

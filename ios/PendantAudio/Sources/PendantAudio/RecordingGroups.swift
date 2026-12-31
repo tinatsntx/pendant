@@ -77,26 +77,28 @@ struct RecordingGroups {
     private var previousIndex: UInt32?
     private var previousTime: UInt64?
     private var trusted = false
+    private let dates: RecordingTime.ReceiptReader?
     private var slices: [PageSlice] = []
     private var clock = RecordingClock(packetsPerSecond: PendantOpus.packetsPerSecond)
 
     init(root: URL, maximumGap: TimeInterval) {
         self.root = root
+        dates = RecordingTime.ReceiptReader(in: root)
         self.maximumGap = maximumGap
     }
 
     mutating func add(_ entry: LedgerEntry, result: PageOutcome, inCloud: Bool = false,
                       layout: FlashPage.PacketlessLayout? = nil) {
         add(entry, result: result, inCloud: inCloud, layout: layout,
-            pageDate: Self.trustedDate(entry, result: result, root: root))
+            pageDate: Self.trustedDate(entry, result: result, dates: dates))
     }
 
     // Read the phone's receipt on every scan, including checkpoint hits. Large
     // scans do this on the page worker before reducing results in ledger order.
-    static func trustedDate(_ entry: LedgerEntry, result: PageOutcome, root: URL) -> Date? {
+    static func trustedDate(_ entry: LedgerEntry, result: PageOutcome, dates: RecordingTime.ReceiptReader?) -> Date? {
         guard case let .audio(milliseconds, _) = result, let milliseconds else { return nil }
         let date = Date(timeIntervalSince1970: Double(milliseconds) / 1_000)
-        return RecordingTime.trusted(date, in: root, scope: entry.scope, index: entry.index) ? date : nil
+        return dates?.trustedDate(scope: entry.scope, index: entry.index) == date ? date : nil
     }
 
     mutating func add(_ entry: LedgerEntry, result: PageOutcome, inCloud: Bool,

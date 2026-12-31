@@ -1563,6 +1563,89 @@ public final class Archive {
         try LocalFiles.checkPath(url)
         return url
     }
+
+    /// Cold-launch read for a short, local transcript excerpt. No archive
+    /// writer, recovery, route repair, cloud access or raw audio is exposed.
+    /// Construct and use this reader on one worker only. Never use its result
+    /// to establish archive health, background work or storage eligibility.
+    public final class TranscriptPageReader {
+        private let root: URL
+        private typealias Folder = ArchiveReadDirectory
+        private let dates: RecordingTime.ReceiptReader
+        private let ledger: Folder
+        private let raw: Folder
+        private var active: (scope: PageScope, lookup: Folder, route: Folder)?
+        private var audioDay: (scope: PageScope, day: String, folder: Folder)?
+        private var budget = 32 * 1024 * 1024
+
+        public init(in root: URL) throws {
+            try LocalFiles.checkPath(root)
+            guard try RecordingTime.backfillComplete(in: root),
+                  let base = Folder(root.path), let ledger = Folder("ledger", in: base),
+                  let raw = Folder("raw", in: base), let dates = RecordingTime.ReceiptReader(in: root)
+            else { throw CoreError.storageFailure }
+            self.root = root
+            self.dates = dates
+            self.ledger = ledger
+            self.raw = raw
+            try checkMarkers()
+        }
+
+        public func checkMarkers() throws {
+            guard try !LocalFiles.exists(root.appendingPathComponent(".fault")),
+                  try !LocalFiles.exists(root.appendingPathComponent(".writer-lock")),
+                  try RecordingTime.backfillComplete(in: root),
+                  try ledger.contents(".raw-layout-v2", maximum: 16) == Archive.rawLayoutVersion
+                  else { throw CoreError.storageFailure }
+            let quarantine = root.appendingPathComponent("quarantine")
+            if try LocalFiles.exists(quarantine) {
+                try LocalFiles.checkPath(quarantine)
+                guard try FileManager.default.contentsOfDirectory(atPath: quarantine.path).isEmpty else {
+                    throw CoreError.storageFailure
+                }
+            }
+        }
+
+        public func audio(scope: PageScope, index: UInt32) throws -> (entry: LedgerEntry, milliseconds: UInt64, packets: Int) {
+            try Task.checkCancellation()
+            if active?.scope != scope {
+                guard try PageScope(device: scope.device, session: scope.session, epoch: scope.epoch) == scope,
+                      let entries = Folder("index", in: ledger), let locations = Folder("locations", in: ledger),
+                      let lookup = Folder(scope.directoryName, in: entries),
+                      let route = Folder(scope.directoryName, in: locations) else { throw CoreError.unsafePath }
+                active = (scope, lookup, route)
+            }
+            guard let active else { throw CoreError.storageFailure }
+            let lookup = "\(index).json", route = "\(index).path"
+            let pointer = try active.lookup.contents(lookup, maximum: Ledger.maximumRecordSize)
+            let entry = try Ledger.previewEntry(pointer, in: ledger, scope: scope, index: index)
+            let routeBytes = Data(entry.rawPath.utf8)
+            guard try active.route.contents(route, maximum: 512) == routeBytes else { throw CoreError.corruptLedger }
+
+            // Use only independently validated path components. Validate each
+            // different day once and compare the complete path for every page.
+            let parts = entry.rawPath.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 4 else { throw CoreError.unsafePath }
+            let day = String(parts[1])
+            if audioDay?.scope != scope || audioDay?.day != day {
+                guard Archive.validDay(day), let dated = Folder(day, in: raw),
+                      let folder = Folder(scope.directoryName, in: dated) else { throw CoreError.unsafePath }
+                audioDay = (scope, day, folder)
+            }
+            guard let audioDay, routeBytes.elementsEqual("raw/\(audioDay.day)/\(scope.directoryName)/\(index).page".utf8)
+            else { throw CoreError.unsafePath }
+            let bytes = try audioDay.folder.contents("\(index).page", maximum: min(budget, 4 * 1024 * 1024))
+            budget -= bytes.count
+            guard SHA256.hex(bytes) == entry.sha256 else { throw CoreError.corruptLedger }
+            let page = index == 0 ? FlashPage.trialPage(storageBuffer: bytes) : FlashPage(storageBuffer: bytes)
+            guard page.index == index, page.session == scope.session, page.classification == .audio,
+                  !page.frames.isEmpty, let stamp = page.timestampMilliseconds,
+                  dates.trustedDate(scope: scope, index: index) == Date(timeIntervalSince1970: Double(stamp) / 1000),
+                  try active.lookup.contents(lookup, maximum: Ledger.maximumRecordSize) == pointer,
+                  try active.route.contents(route, maximum: 512) == routeBytes else { throw CoreError.corruptLedger }
+            return (entry, stamp, page.frames.count)
+        }
+    }
 }
 
 // MARK: Keeper phone-copy authorization
@@ -1743,75 +1826,141 @@ extension Archive {
         }
     }
 
+    /// The result of comparing one interrupted write with published files on this phone.
+    /// No names, bytes, tokens or durable authorization leave the archive.
+    public enum PendingCopy: Equatable, Sendable {
+        case page, route, lookup, unmatched, empty, notLocal, inaccessible, sizeLimit
+    }
+
+    @_spi(KeeperStorageFreeing)
+    public static let maximumPendingFiles = 64
+
+    private static let pendingComparisonBudget = 8 * 1024 * 1024
+    private static let maximumPendingFileBytes = 4 * 1024 * 1024
+
+    private enum InterruptedMatch {
+        case duplicate(PendingDuplicate)
+        case sizeLimit
+    }
+
     fileprivate struct PendingDuplicate: Equatable, Sendable {
         let entry: LedgerEntry
         let digest: String
+        let kind: PendingCopy
+    }
+
+    private func interruptedFiles() throws -> [URL] {
+        let folder = root.appending(path: "recovery/pending")
+        try LocalFiles.checkPath(folder)
+        guard try LocalFiles.exists(folder) else { return [] }
+        guard try fileType(folder) == .typeDirectory else { throw StorageFreeingError.evidence }
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        guard files.count <= Self.maximumPendingFiles else { throw StorageFreeingError.evidence }
+        return files
+    }
+
+    /// A bounded local diagnostic. No batch, status, or deletion plan is inferred. A match
+    /// here is insufficient for Auto-free, which also checks live scope and ledger uniqueness.
+    @_spi(KeeperStorageFreeing)
+    public func inspectPendingCopies(device: String, epoch: String) throws -> [PendingCopy] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, dataAvailable, currentState == .ready, writer != nil, let ledger else {
+            throw StorageFreeingError.unavailable
+        }
+        var budget = Self.pendingComparisonBudget
+        return try interruptedFiles().sorted { $0.lastPathComponent < $1.lastPathComponent }.map { file in
+            do {
+                switch try matchInterruptedFile(file, ledger: ledger, device: device, epoch: epoch,
+                                                sessionLimit: .max, remainingBytes: &budget) {
+                case .duplicate(let match): return match.kind
+                case .sizeLimit: return .sizeLimit
+                }
+            } catch ArchiveOffloadError.phoneCopyRequired {
+                return .notLocal
+            } catch StorageFreeingError.evidence {
+                // This distinction is descriptive only. Even an empty file
+                // remains unaccounted for and blocks the real freeing plan.
+                if (try? LocalFiles.checkPath(file)) != nil,
+                   let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+                   attrs[.type] as? FileAttributeType == .typeRegular,
+                   (attrs[.referenceCount] as? NSNumber)?.intValue == 1,
+                   (attrs[.size] as? NSNumber)?.intValue == 0 { return .empty }
+                return .unmatched
+            } catch {
+                return .inaccessible
+            }
+        }
     }
 
     /// Recovery kept the temporary bytes but lost the original destination. Never publish,
     /// move or discard them. Only an exact duplicate of an independently committed local
     /// page, its route or its lookup can be accounted for. Never follow a pending path.
-    private func pendingDuplicates(ledger: Ledger, device: String, epoch: String,
-                                   sessionLimit: UInt32) throws -> [String: PendingDuplicate] {
-        let folder = root.appending(path: "recovery/pending")
-        try LocalFiles.checkPath(folder)
-        guard try LocalFiles.exists(folder) else { return [:] }
-        guard try fileType(folder) == .typeDirectory else { throw StorageFreeingError.evidence }
-        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-        guard files.count <= 64 else { throw StorageFreeingError.evidence }
-        var result: [String: PendingDuplicate] = [:]
-        var remainingBytes = 8 * 1024 * 1024
-        for file in files {
-            let name = file.lastPathComponent
-            let parts = name.components(separatedBy: "-.pending-")
-            guard parts.count == 2, parts.allSatisfy({ UUID(uuidString: $0)?.uuidString == $0 }) else {
+    private func matchInterruptedFile(_ file: URL, ledger: Ledger, device: String, epoch: String,
+                                      sessionLimit: UInt32, remainingBytes: inout Int) throws -> InterruptedMatch {
+        let name = file.lastPathComponent
+        let parts = name.components(separatedBy: "-.pending-")
+        guard parts.count == 2, parts.allSatisfy({ UUID(uuidString: $0)?.uuidString == $0 }) else {
+            throw StorageFreeingError.evidence
+        }
+        try LocalFiles.checkPath(file)
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        guard attrs[.type] as? FileAttributeType == .typeRegular,
+              (attrs[.referenceCount] as? NSNumber)?.intValue == 1,
+              let size = (attrs[.size] as? NSNumber)?.intValue, size > 0 else { throw StorageFreeingError.evidence }
+        guard size <= Self.maximumPendingFileBytes, size <= remainingBytes else { return .sizeLimit }
+        remainingBytes -= size
+        let bytes = try local.read(file)
+        guard bytes.count == size else { throw StorageFreeingError.evidence }
+        let entry: LedgerEntry
+        let kind: PendingCopy
+        if bytes.starts(with: "raw/".utf8), let path = String(data: bytes, encoding: .utf8) {
+            let fields = path.components(separatedBy: "/")
+            guard fields.count == 4, PageScope.isDirectoryName(fields[2]),
+                  let index = UInt32(fields[3].dropLast(5)), fields[3] == "\(index).page",
+                  let saved = try ledger.entry(scopeDirectory: fields[2], index: index),
+                  Data(saved.rawPath.utf8) == bytes,
+                  try local.read(routeURL(scopeDirectory: fields[2], index: index)) == bytes else {
                 throw StorageFreeingError.evidence
             }
-            try LocalFiles.checkPath(file)
-            let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
-            guard attrs[.type] as? FileAttributeType == .typeRegular,
-                  (attrs[.referenceCount] as? NSNumber)?.intValue == 1,
-                  let size = (attrs[.size] as? NSNumber)?.intValue, (1...4 * 1024 * 1024).contains(size),
-                  size <= remainingBytes else { throw StorageFreeingError.evidence }
-            remainingBytes -= size
-            let bytes = try local.read(file)
-            guard bytes.count == size else { throw StorageFreeingError.evidence }
-            let entry: LedgerEntry
-            let raw: Bool
-            if bytes.starts(with: "raw/".utf8), let path = String(data: bytes, encoding: .utf8) {
-                let fields = path.components(separatedBy: "/")
-                guard fields.count == 4, PageScope.isDirectoryName(fields[2]),
-                      let index = UInt32(fields[3].dropLast(5)), fields[3] == "\(index).page",
-                      let saved = try ledger.entry(scopeDirectory: fields[2], index: index),
-                      Data(saved.rawPath.utf8) == bytes,
-                      try local.read(routeURL(scopeDirectory: fields[2], index: index)) == bytes else {
-                    throw StorageFreeingError.evidence
-                }
-                entry = saved
-                raw = false
-            } else if bytes.first == 0x7b {
-                guard bytes.count <= Ledger.maximumRecordSize, let saved = try? ledger.duplicateLookup(bytes) else {
-                    throw StorageFreeingError.evidence
-                }
-                entry = saved
-                raw = false
-            } else {
-                let page = FlashPage(storageBuffer: bytes)
-                guard let index = page.index, let session = page.session,
-                      let saved = try ledger.entry(PageScope(device: device, session: session, epoch: epoch), index)
-                else { throw StorageFreeingError.evidence }
-                entry = saved
-                raw = true
+            entry = saved
+            kind = .route
+        } else if bytes.first == 0x7b {
+            guard bytes.count <= Ledger.maximumRecordSize, let saved = try? ledger.duplicateLookup(bytes) else {
+                throw StorageFreeingError.evidence
             }
-            guard entry.verified, entry.scope.device == device, entry.scope.epoch == epoch,
-                  entry.scope.session <= sessionLimit else { throw StorageFreeingError.evidence }
-            let primary = try readVerified(entry, in: root, using: local)
-            let page = FlashPage(storageBuffer: primary)
-            guard !raw || bytes == primary, page.index == entry.index, page.session == entry.scope.session,
-                  page.classification == entry.classification,
-                  page.classification == .audio || page.classification == .unverified,
-                  !page.frames.isEmpty || page.isStrictDeviceStatus else { throw StorageFreeingError.evidence }
-            result[name] = PendingDuplicate(entry: entry, digest: SHA256.hex(bytes))
+            entry = saved
+            kind = .lookup
+        } else {
+            let page = FlashPage(storageBuffer: bytes)
+            guard let index = page.index, let session = page.session,
+                  let saved = try ledger.entry(PageScope(device: device, session: session, epoch: epoch), index)
+            else { throw StorageFreeingError.evidence }
+            entry = saved
+            kind = .page
+        }
+        guard entry.verified, entry.scope.device == device, entry.scope.epoch == epoch,
+              entry.scope.session <= sessionLimit else { throw StorageFreeingError.evidence }
+        let primary = try readVerified(entry, in: root, using: local)
+        let page = FlashPage(storageBuffer: primary)
+        guard kind != .page || bytes == primary, page.index == entry.index, page.session == entry.scope.session,
+              page.classification == entry.classification,
+              page.classification == .audio || page.classification == .unverified,
+              !page.frames.isEmpty || page.isStrictDeviceStatus else { throw StorageFreeingError.evidence }
+        return .duplicate(PendingDuplicate(entry: entry, digest: SHA256.hex(bytes), kind: kind))
+    }
+
+    private func pendingDuplicates(ledger: Ledger, device: String, epoch: String,
+                                   sessionLimit: UInt32) throws -> [String: PendingDuplicate] {
+        var result: [String: PendingDuplicate] = [:]
+        var remainingBytes = Self.pendingComparisonBudget
+        for file in try interruptedFiles() {
+            guard case .duplicate(let match) = try matchInterruptedFile(
+                file, ledger: ledger, device: device, epoch: epoch,
+                sessionLimit: sessionLimit, remainingBytes: &remainingBytes) else {
+                throw StorageFreeingError.evidence
+            }
+            result[file.lastPathComponent] = match
         }
         return result
     }

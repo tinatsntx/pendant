@@ -439,6 +439,177 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: target), Data("trusted 1750000000000".utf8))
     }
 
+    func testColdTranscriptReaderChecksEveryPageAcrossASavedClip() throws {
+        let f = try Fixture(self)
+        let requested = ProcessInfo.processInfo.environment["PENDANT_PREVIEW_PAGES"]
+        let count = min(4096, max(3, UInt32(requested ?? "") ?? 3))
+        for index in 2...count {
+            try f.archive.capture(storageBuffer: synthetic(index), scope: f.scope, index: index, day: "2025-06-15")
+        }
+        try f.archive.finishDates()
+        f.archive.close()
+        let root = f.root.resolvingSymlinksInPath()
+        let start = ContinuousClock.now
+        let reader = try Archive.TranscriptPageReader(in: root)
+        for index in 1...count {
+            let result = try reader.audio(scope: f.scope, index: index)
+            XCTAssertEqual(result.entry.index, index)
+            XCTAssertGreaterThan(result.packets, 0)
+        }
+        try reader.checkMarkers()
+        if requested != nil { print("Synthetic cold preview pages=\(count) time=\(start.duration(to: .now))") }
+        XCTAssertFalse(f.drive.requested)
+    }
+
+    func testColdTranscriptReaderRequiresAllPublishedEvidenceWithoutOpeningAWriter() throws {
+        let f = try Fixture(self)
+        try f.archive.finishDates()
+        f.archive.close()
+        let root = f.root.resolvingSymlinksInPath()
+        let fm = FileManager.default
+        let ledger = root.appending(path: "ledger")
+        let initial = try fm.contentsOfDirectory(atPath: ledger.path).sorted()
+        let pages = try Archive.TranscriptPageReader(in: root)
+        let page = try pages.audio(scope: f.scope, index: 1)
+        XCTAssertEqual(page.entry, f.entry)
+        XCTAssertEqual(page.packets, FlashPage(storageBuffer: synthetic(1)).frames.count)
+        XCTAssertThrowsError(try pages.audio(scope: f.scope, index: 2))
+        let route = ledger.appending(path: "locations/\(f.scope.directoryName)/1.path")
+        let lookup = ledger.appending(path: "index/\(f.scope.directoryName)/1.json")
+        let hold = try RecordingTime.hold(in: root, scope: f.scope, index: 1)
+        let raw = root.appending(path: f.entry.rawPath)
+        let location = try JSONDecoder().decode(Ledger.Location.self, from: Data(contentsOf: lookup))
+        let segment = ledger.appending(path: location.segment)
+        for url in [route, lookup, hold, raw, segment] {
+            let original = try Data(contentsOf: url)
+            try Data([0]).write(to: url)
+            XCTAssertThrowsError(try pages.audio(scope: f.scope, index: 1))
+            try fm.removeItem(at: url)
+            XCTAssertThrowsError(try pages.audio(scope: f.scope, index: 1))
+            let copy = root.appending(path: "substitute")
+            try original.write(to: copy)
+            try fm.createSymbolicLink(at: url, withDestinationURL: copy)
+            XCTAssertThrowsError(try pages.audio(scope: f.scope, index: 1))
+            try fm.removeItem(at: url)
+            try fm.linkItem(at: copy, to: url)
+            XCTAssertThrowsError(try pages.audio(scope: f.scope, index: 1))
+            try fm.removeItem(at: url)
+            try fm.removeItem(at: copy)
+            try original.write(to: url)
+            XCTAssertEqual(try pages.audio(scope: f.scope, index: 1).entry, f.entry)
+        }
+        // Copies have identical names and bytes but no longer designate
+        // the folders the worker started with. A new reader can recheck.
+        for directory in [raw.deletingLastPathComponent(), root.appending(path: "raw"),
+                          route.deletingLastPathComponent(), lookup.deletingLastPathComponent(), ledger] {
+            let original = root.appending(path: "original")
+            try fm.moveItem(at: directory, to: original)
+            try fm.copyItem(at: original, to: directory)
+            XCTAssertThrowsError(try pages.audio(scope: f.scope, index: 1))
+            let fresh = try Archive.TranscriptPageReader(in: root)
+            XCTAssertEqual(try fresh.audio(scope: f.scope, index: 1).entry, f.entry)
+            try fm.removeItem(at: directory)
+            try fm.moveItem(at: original, to: directory)
+            XCTAssertEqual(try pages.audio(scope: f.scope, index: 1).entry, f.entry)
+        }
+        let invalid = try JSONDecoder().decode(PageScope.self, from: Data(#"{"device":"test","session":7,"epoch":"../outside"}"#.utf8))
+        XCTAssertThrowsError(try pages.audio(scope: invalid, index: 1))
+        let bytes = try Data(contentsOf: lookup)
+        for offset: UInt64 in [.max, UInt64(Int64.max) - UInt64(Ledger.maximumRecordSize), 1] {
+            let misplaced = Ledger.Location(segment: location.segment, offset: offset, length: location.length,
+                                            digest: location.digest)
+            try JSONEncoder().encode(misplaced).write(to: lookup)
+            XCTAssertThrowsError(try pages.audio(scope: f.scope, index: 1))
+        }
+        try bytes.write(to: lookup)
+        XCTAssertEqual(try pages.audio(scope: f.scope, index: 1).entry, f.entry)
+        for name in [".fault", ".writer-lock", "quarantine/unresolved"] {
+            let file = root.appending(path: name)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([1]).write(to: file)
+            XCTAssertThrowsError(try pages.checkMarkers())
+            XCTAssertThrowsError(try Archive.TranscriptPageReader(in: root))
+            try fm.removeItem(at: file)
+        }
+        try pages.checkMarkers()
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: ledger.path).sorted(), initial)
+        try fm.removeItem(at: RecordingTime.backfillMarker(in: root))
+        XCTAssertThrowsError(try pages.checkMarkers())
+        XCTAssertThrowsError(try Archive.TranscriptPageReader(in: root))
+    }
+
+    func testReceiptReaderNeverReusesADateOrFollowsAReplacedFileOrDirectory() throws {
+        let f = try Fixture(self)
+        f.archive.close()
+        let reader = try XCTUnwrap(RecordingTime.ReceiptReader(in: f.root))
+        let expected = Date(timeIntervalSince1970: 1_750_000_000)
+        func current() -> Date? { reader.trustedDate(scope: f.scope, index: 1) }
+        let bytes = Data("trusted 1750000000000".utf8)
+        XCTAssertEqual(current(), expected)
+        XCTAssertNil(reader.trustedDate(scope: f.scope, index: 2))
+        let crafted = Data(#"{"device":"test","session":7,"epoch":"../outside"}"#.utf8)
+        let invalid = try JSONDecoder().decode(PageScope.self, from: crafted)
+        XCTAssertNil(reader.trustedDate(scope: invalid, index: 1))
+        XCTAssertEqual(current(), expected)
+        let files = FileManager.default
+        let hold = try RecordingTime.hold(in: f.root, scope: f.scope, index: 1)
+        let pointer = f.root.appendingPathComponent("ledger/index/\(f.scope.directoryName)/1.json")
+        let other = f.root.appendingPathComponent("other-file")
+        for bad in [Data([1]), Data("trusted 1750".utf8), Data("trusted 1750000000000 ".utf8), Data(count: 1024)] {
+            try bad.write(to: hold, options: .atomic)
+            XCTAssertNil(current())
+        }
+        try bytes.write(to: hold, options: .atomic)
+        XCTAssertEqual(current(), expected)
+        for url in [hold, pointer] {
+            try files.moveItem(at: url, to: other)
+            XCTAssertNil(current())
+            try files.createSymbolicLink(at: url, withDestinationURL: other)
+            XCTAssertNil(current())
+            try files.removeItem(at: url)
+            try files.linkItem(at: other, to: url)
+            XCTAssertNil(current())
+            try files.removeItem(at: url)
+            try files.moveItem(at: other, to: url)
+            XCTAssertEqual(current(), expected)
+        }
+        let folder = hold.deletingLastPathComponent()
+        try files.moveItem(at: folder, to: other)
+        try files.createSymbolicLink(at: folder, withDestinationURL: other)
+        XCTAssertNil(current(), "The old descriptor must not vouch for a directory moved out of scope")
+        XCTAssertNil(RecordingTime.ReceiptReader(in: f.root)?.trustedDate(scope: f.scope, index: 1))
+    }
+
+    func testReceiptReaderMatchesColdPathAcrossSyntheticPages() throws {
+        let f = try Fixture(self)
+        f.archive.close()
+        let files = FileManager.default
+        let env = ProcessInfo.processInfo.environment
+        let count = min(100_000, max(64, Int(env["PENDANT_RECEIPT_READS"] ?? "") ?? 64))
+        let folder = f.root.appendingPathComponent("clock-holds/\(f.scope.directoryName)")
+        let index = f.root.appendingPathComponent("ledger/index/\(f.scope.directoryName)")
+        for i in 2...count {
+            if i % 29 != 0 {
+                let bytes = i % 7 == 0 ? Data([1]) : Data("trusted \(1_750_000_000_000 + i)".utf8)
+                try bytes.write(to: folder.appendingPathComponent(String(i)))
+            }
+            if i % 17 != 0 { try Data("{}".utf8).write(to: index.appendingPathComponent("\(i).json")) }
+        }
+        let start = ContinuousClock.now
+        let expected = (1...count).map { RecordingTime.trustedDate(in: f.root, scope: f.scope, index: UInt32($0)) }
+        let before = ContinuousClock.now
+        let reader = try XCTUnwrap(RecordingTime.ReceiptReader(in: f.root))
+        let actual = (1...count).map { reader.trustedDate(scope: f.scope, index: UInt32($0)) }
+        let end = ContinuousClock.now
+        XCTAssertEqual(expected, actual)
+        XCTAssertNotNil(actual[0])
+        XCTAssertNil(actual[16])
+        XCTAssertTrue(files.fileExists(atPath: folder.path))
+        if env["PENDANT_RECEIPT_READS"] != nil {
+            print("Synthetic receipt reads=\(count) baseline=\(before - start) scoped=\(end - before) dated=\(actual.compactMap { $0 }.count)")
+        }
+    }
+
     func testTornBackfillDecisionBecomesVetoBeforeCompletion() throws {
         var f = try Fixture(self)
         f.archive.close()

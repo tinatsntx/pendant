@@ -31,6 +31,31 @@ private func recording(_ id: String, _ time: Double, _ duration: Double = 1,
 
 private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWithPath: "/synthetic.wav") }
 
+@Test func playbackInspectionOnlyReceivesSuccessfullyCommittedLocalSpeech() async throws {
+    actor Observed {
+        var ids: [String] = []
+        func add(_ id: String) { ids.append(id) }
+    }
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    await speech.fail("bad")
+    let observed = Observed()
+    let work = [recording("ok", 1), recording("bad", 2)]
+    try await queue.run(work, deadline: .now + 30, afterCommit: { transcript, url in
+        #expect(url.lastPathComponent == "synthetic.wav")
+        let existing = try? await store.transcript(for: transcript.recordingID)
+        #expect(existing?.segments.map(\.text) == transcript.segments.map(\.text))
+        let status = try? await store.autoTranscriptionStatus()
+        #expect(status?.lastTranscribedRecordingStart == transcript.recordingStart)
+        await observed.add(transcript.recordingID)
+    }, exportWAV: wave)
+    #expect(await observed.ids == ["ok"])
+    #expect(try await store.transcript(for: "bad") == nil)
+}
+
 @Test func syncYieldsBetweenClipsThenResumesWithFreshAudioFirst() async throws {
     actor Gate {
         var available = true
@@ -158,6 +183,79 @@ func twiceInterruptedSpeechLeavesShortPassesForOtherClips(changedInput: Bool) as
         #expect(await speech.calls == ["new", "older", "long"])
         #expect(try await store.autoTranscriptionStatus().queuedCount == 0)
     }
+}
+
+@Test func longerForegroundAttemptYieldsToNewSpeechAndDoesNotMoveTheChargingCursor() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let now = Date().timeIntervalSince1970
+    let first = recording("first", now - 4000, 800)
+    let second = recording("second", now - 2000, 800)
+    let fresh = recording("fresh", now - 5)
+    let work = [first, second, fresh]
+    var initial = try await store.autoTranscriptionStatus()
+    initial.recentInterruptions = [
+        "first": .init(revision: first.source.recognitionInput, count: 2),
+        "second": .init(revision: second.source.recognitionInput, count: 2)
+    ]
+    try await store.saveStatus(initial)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    func run(_ recovery: Bool) async throws {
+        try await queue.run(work, deadline: .now + 30, recentSince: .now - 7200, olderLimit: 1,
+                            recoverOneDeferred: recovery, exportWAV: wave)
+    }
+    try await run(true)
+    #expect(await speech.calls.isEmpty)
+    try await run(false)
+    #expect(await speech.calls == ["fresh"])
+    try await run(true)
+    #expect(await speech.calls == ["fresh", "second"])
+    #expect(await queue.hasReadySpeech)
+    try await run(true)
+    #expect(await speech.calls == ["fresh", "second", "first"])
+    let final = try await store.autoTranscriptionStatus()
+    #expect(final.queuedCount == 0)
+    #expect(final.cursor == nil && final.attempts?.isEmpty != false)
+    #expect(await !queue.hasReadySpeech)
+}
+
+@Test(arguments: [false, true])
+func failedOrInterruptedLongRetrySurvivesRelaunchAndLeavesChargingAvailable(interrupt: Bool) async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let long = recording("long", Date().timeIntervalSince1970 - 900, 800)
+    var initial = try await store.autoTranscriptionStatus()
+    initial.recentInterruptions = ["long": .init(revision: long.source.recognitionInput, count: 2)]
+    try await store.saveStatus(initial)
+    let speech = QueueSpeech()
+    if interrupt { await speech.delay("long") } else { await speech.fail("long") }
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let pass = Task {
+        try await queue.run([long], deadline: .now + 30, recentSince: .now - 3600, olderLimit: 1,
+                            recoverOneDeferred: true, exportWAV: wave)
+    }
+    if interrupt {
+        for await _ in speech.started.stream { break }
+        pass.cancel()
+        await #expect(throws: CancellationError.self) { try await pass.value }
+    } else { try await pass.value }
+    let next = try TranscriptStore(directory: root)
+    let status = try await next.autoTranscriptionStatus()
+    #expect(status.shortPassCount(for: long) == 3)
+    #expect(status.attempts?["long"] == nil && status.cursor == nil)
+    let reopened = AutoTranscriptionQueue(store: next, transcriber: speech) { nil }
+    for recovery in [false, true] {
+        try await reopened.run([long], deadline: .now + 30, recentSince: .now - 3600, olderLimit: 1,
+                               recoverOneDeferred: recovery, exportWAV: wave)
+    }
+    #expect(await speech.calls == ["long"])
+    #expect(try await reopened.needsCharging())
+    try await reopened.run([long], deadline: .now + 30, exportWAV: wave)
+    #expect(await speech.calls == ["long", "long"])
+    #expect(try await next.autoTranscriptionStatus().queuedCount == 0)
 }
 
 @Test func chargingPrioritizesTheLastHourBeforeNotesWithoutSkippingTheBacklog() async throws {

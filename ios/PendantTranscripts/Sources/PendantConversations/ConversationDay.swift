@@ -36,6 +36,12 @@ struct ConversationDay: Sendable {
     static func read(_ day: String, store: TranscriptStore, marks: any PrivacyMarks,
                      rules: ConversationRules) async throws -> ConversationDay {
         let snapshot = try await store.daySnapshot(day)
+        return await read(snapshot, marks: marks, rules: rules)
+    }
+
+    static func read(_ snapshot: TranscriptDaySnapshot, marks: any PrivacyMarks,
+                     rules: ConversationRules) async -> ConversationDay {
+        let day = snapshot.day.day
         let passages = passages(in: snapshot)
         let ids = Set(passages.map(\.recordingID)).union(snapshot.transcripts.keys)
         let sources = sources(in: snapshot, among: ids)

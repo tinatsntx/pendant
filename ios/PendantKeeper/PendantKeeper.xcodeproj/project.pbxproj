@@ -324,6 +324,16 @@
       isa = PBXBuildFile;
       fileRef = 0000000000000000000AB003;
     };
+    41DBDC46366944C4B700F011 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = TimelineLayoutTests.swift;
+      sourceTree = "<group>";
+    };
+    41DBDC46366944C4B700F012 = {
+      isa = PBXBuildFile;
+      fileRef = 41DBDC46366944C4B700F011;
+    };
     0000000000000000000AB005 = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
@@ -793,6 +803,7 @@
         000000000000000000000005,
         00000000000000000000003A,
         0000000000000000000AB005,
+        41DBDC46366944C4B700F011,
         00000000000000000000005E,
         000000000000000000000C2A,
         000000000000000000000069,
@@ -926,6 +937,7 @@
         000000000000000000000016,
         00000000000000000000003B,
         0000000000000000000AB006,
+        41DBDC46366944C4B700F012,
         00000000000000000000005F,
         000000000000000000000C2B,
         00000000000000000000006A,

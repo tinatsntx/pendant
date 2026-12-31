@@ -119,9 +119,10 @@ private struct KeeperRootView: View {
     }
 
     @ViewBuilder private func tabContent(_ tab: KeeperTab) -> some View {
-        // Keep the Pendant controls available while the archive queue finishes
-        // receipt migration. Library tabs must never render a partial date scan.
-        if tab != .pendant && engine.archiveOpening && !engine.archiveReady {
+        // Today can open the existing transcript store independently. It checks
+        // the completed date marker and any archive faults before first use.
+        // A real migration still uses the progress/recovery surface below.
+        if tab != .pendant && tab != .today && engine.archiveOpening && !engine.archiveReady {
             ProgressView("Updating recordings")
                 .pauseBar(shown: tab == .today)
         } else if tab != .pendant && engine.showsRecordingUpdate {
@@ -141,7 +142,8 @@ private struct KeeperRootView: View {
             .multilineTextAlignment(.center)
             .padding()
             .pauseBar(shown: tab == .today)
-        } else if tab != .pendant && !engine.recordingDatesComplete && engine.library != nil {
+        } else if tab != .pendant && !engine.recordingDatesComplete && engine.library != nil &&
+                  !(tab == .today && engine.archiveOpening) {
             KeeperLibraryUnavailable()
                 .pauseBar(shown: tab == .today)
         } else {

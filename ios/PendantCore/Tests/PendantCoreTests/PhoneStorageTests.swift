@@ -1056,6 +1056,43 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testPendingComparisonBudgetDoesNotLabelAnUncheckedDuplicateAsUnmatched() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let manager = FileManager.default
+        defer { try? manager.removeItem(at: root) }
+        let scope = try PageScope(device: "synthetic", session: 3, epoch: "keeper")
+        let page = Wire.integer(1, 1_700_000_000_000) + Wire.bytes(3, Wire.bytes(9, Wire.integer(1, 1)))
+        let raw = Wire.integer(2, 3) + Wire.integer(5, 1000) + Wire.bytes(6, page)
+        let archive = try Archive(root: root, backupRoot: nil)
+        defer { archive.close() }
+        _ = try archive.captureEntry(storageBuffer: raw, scope: scope, index: 1000, day: "2026-01-01")
+        let folder = root.appending(path: "recovery/pending")
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Keep the real duplicate last in the diagnostic's sorted order.
+        let files = (1...3).map {
+            folder.appending(path: "00000000-0000-0000-0000-00000000000\($0)-.pending-\(UUID().uuidString)")
+        }
+        let filler = Data(repeating: 0x7b, count: 4 * 1024 * 1024)
+        for file in files.prefix(2) { try filler.write(to: file) }
+        try raw.write(to: files[2])
+        func plan() throws -> Archive.BacklogFreeingPlan {
+            try archive.prepareBacklogFreeing(device: scope.device, epoch: scope.epoch, sessionLimit: 3,
+                                              range: 1000...1000, completedSyncStatusCopies: [1000: raw])
+        }
+        let check = try archive.inspectPendingCopies(device: scope.device, epoch: scope.epoch)
+        XCTAssertEqual(check, [.unmatched, .unmatched, .sizeLimit])
+        XCTAssertThrowsError(try plan()) { error in
+            XCTAssertEqual(error as? StorageFreeingError, .evidence)
+        }
+        XCTAssertEqual(try Data(contentsOf: files[2]), raw)
+        for file in files.prefix(2) {
+            XCTAssertEqual(try Data(contentsOf: file), filler)
+            try manager.removeItem(at: file)
+        }
+        XCTAssertEqual(try archive.inspectPendingCopies(device: scope.device, epoch: scope.epoch), [.page])
+        XCTAssertEqual(try plan().verifiedPendingCount, 1)
+    }
+
     func testRecoveredPendingDuplicatesRequireFreshStatusCopyAndRecheckEachWrite() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let manager = FileManager.default
@@ -1098,6 +1135,15 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertThrowsError(try submit(plan([1000: raw + Wire.integer(7, 0)])))
         XCTAssertThrowsError(try archive.prepareBacklogFreeing(device: "other", epoch: "keeper", sessionLimit: 3,
                                                                 range: 1000...1000, completedSyncStatusCopies: [1000: raw]))
+        // A phone-only inspection can explain an interrupted sync, but cannot
+        // provide the batch evidence or change what a manual plan is allowed to do.
+        let local = try archive.inspectPendingCopies(device: scope.device, epoch: scope.epoch)
+        XCTAssertEqual(local.count, 3)
+        XCTAssertTrue(local.contains(.page) && local.contains(.lookup) && local.contains(.route))
+        XCTAssertEqual(try archive.inspectPendingCopies(device: "other", epoch: scope.epoch),
+                       [.unmatched, .unmatched, .unmatched])
+        XCTAssertThrowsError(try plan(nil))
+        XCTAssertEqual(writes, 0)
         let verified = try plan([1000: raw])
         XCTAssertEqual(verified.verifiedPendingCount, 3)
         try submit(verified)
@@ -1119,6 +1165,10 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         for data in [Data(), raw.dropLast(), different, raw + Data([1]), Data("raw/../../bad/1.page".utf8),
                      wrongRoute, noncanonical, Data(repeating: 0, count: 4_194_305)] {
             try data.write(to: item)
+            let inspected = try archive.inspectPendingCopies(device: scope.device, epoch: scope.epoch)
+            XCTAssertEqual(inspected.filter { $0 == .unmatched || $0 == .inaccessible || $0 == .empty || $0 == .sizeLimit }.count, 1)
+            XCTAssertEqual(inspected.contains(.empty), data.isEmpty)
+            XCTAssertEqual(inspected.contains(.sizeLimit), data.count > 4 * 1024 * 1024)
             XCTAssertThrowsError(try plan([1000: raw]))
             expectEvidence()
             XCTAssertEqual(try Data(contentsOf: item), data)
@@ -1129,6 +1179,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         expectEvidence()
         try manager.removeItem(at: item)
         try manager.createSymbolicLink(at: item, withDestinationURL: primary)
+        XCTAssertTrue(try archive.inspectPendingCopies(device: scope.device, epoch: scope.epoch).contains(.inaccessible))
         XCTAssertThrowsError(try plan([1000: raw]))
         XCTAssertThrowsError(try submit(verified)) { error in
             XCTAssertEqual(error as? CoreError, .unsafePath)

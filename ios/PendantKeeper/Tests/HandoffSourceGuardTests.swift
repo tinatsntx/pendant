@@ -9,6 +9,13 @@ final class HandoffSourceGuardTests: XCTestCase {
     func testArchiveUpdatePrecedesPrivacyTimeoutAndMediaPublicationWaitsForTranscription() throws {
         let app = try source("PendantKeeperApp.swift")
         XCTAssertTrue(app.contains("engine.archiveOpening && !engine.archiveReady"))
+        XCTAssertTrue(app.contains("tab != .today && engine.archiveOpening && !engine.archiveReady"))
+        let handoff = try source("KeeperHandoff.swift")
+        let preview = section(handoff, from: "static func existingTimelineStore()", to: "\n    }\n")
+        XCTAssertLessThan(offset(of: "Archive.TranscriptPageReader(in: previewRoot())", in: preview),
+                          offset(of: "try existingStore()", in: preview))
+        XCTAssertTrue(preview.contains("try reader.checkMarkers()"))
+        XCTAssertTrue(try source("RecordingsTab.swift").contains("try? KeeperTranscripts.existingTimelineStore()"))
         XCTAssertTrue(app.contains("ProgressView(\"Updating recordings\")"))
         XCTAssertTrue(app.contains("try await engine.waitForRecordingUpdate()"))
         let ensure = section(try source("RecordingsTab.swift"), from: "static func ensurePrivacyIndex()",
@@ -205,14 +212,17 @@ final class HandoffSourceGuardTests: XCTestCase {
     func testEveryConsumerUsesItsOwnScan() throws {
         let media = try source("RecordingsTab.swift")
         // The privacy index hears how a scan ended, and nothing else does.
-        let scan = section(media, from: "func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> ArchivePageIndex.ScanOutcome {", to: "\n    }\n")
-        XCTAssertTrue(scan.contains("return index.finish(scan, clock: snapshot.map(Self.pageClock), unlockedThroughout: unlockedThroughout)"))
+        let scan = section(media, from: "func beginScan() -> @MainActor (AudioScan?) -> ArchivePageIndex.ScanOutcome {", to: "\n    }\n")
+        XCTAssertTrue(scan.contains("let outcome = index.finish(scan, clock: result?.clock, unlockedThroughout: unlockedThroughout)"))
+        XCTAssertTrue(scan.contains("if wasMissing && outcome == .accepted { self?.privacyReadyRevision &+= 1 }"))
+        XCTAssertTrue(scan.contains("return outcome"))
         XCTAssertTrue(scan.contains("startedUnlocked && Self.isUnlocked && Self.protectedDataChanges == changesAtStart"))
         // `main`'s list wiring: the list shows its own scan and hands it to `update`, exactly as on `main`.
         XCTAssertTrue(media.contains("RecordingsView(index: media.index, refreshID: media.refreshID, load: media.recordingLibrary,"))
         XCTAssertTrue(media.contains("onRefresh: media.update) { recording, index in"))
         XCTAssertTrue(media.contains("    func update(_ snapshot: RecordingIndex.Snapshot) {\n"
             + "        recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })\n"
+            + "        undated = snapshot.recordings.filter { !$0.hasTrustedDate }.sorted { $0.id < $1.id }\n"
             + "        audioByDay = snapshot.audioByDay\n"
             + "        latestRecordingStart = snapshot.recordings.first?.calendarStart\n"
             + "        hasIndexed = true\n    }\n"))
@@ -249,12 +259,16 @@ final class HandoffSourceGuardTests: XCTestCase {
         let auto = try source("KeeperAutoTranscription.swift")
         let reader = section(auto, from: "private func refresh() async throws -> RecordingIndex.Snapshot {", to: "\n    }\n")
         XCTAssertTrue(reader.contains("let generation = KeeperArchive.privacyGeneration"))
-        XCTAssertTrue(reader.contains("scans.read(generation: generation) { try await self.scanArchive() }"))
+        XCTAssertTrue(reader.contains("media.automaticScans.read(generation: generation) { try await self.scanArchive() }"))
         let refresh = section(auto, from: "private func scanArchive() async throws -> RecordingIndex.Snapshot {", to: "\n    }\n")
-        XCTAssertTrue(refresh.contains("let snapshot = try await KeeperTranscriptionScan.scan("))
+        XCTAssertTrue(refresh.contains("let scan = try await KeeperTranscriptionScan.scan("))
         XCTAssertTrue(refresh.contains("finish: media.beginScan(),"))
+        XCTAssertTrue(refresh.contains("return KeeperMedia.AudioScan(snapshot)"))
+        XCTAssertTrue(refresh.contains("let snapshot = scan.snapshot"))
+        XCTAssertTrue(media.contains("clock = KeeperMedia.pageClock(snapshot)"))
+        XCTAssertTrue(media.contains("Task.detached(priority: .userInitiated) { try AudioScan(index.refresh()) }"))
         XCTAssertTrue(refresh.contains("locked: { !UIApplication.shared.isProtectedDataAvailable },"))
-        XCTAssertTrue(refresh.contains("unreadablePage: { $0.issues.contains { $0.reason == .unreadablePage } })"))
+        XCTAssertTrue(refresh.contains("unreadablePage: { $0.snapshot.issues.contains { $0.reason == .unreadablePage } })"))
         XCTAssertTrue(refresh.hasSuffix("        media.update(snapshot)\n        return snapshot"))
         let helper = section(auto, from: "    static func scan<Snapshot: Sendable, Outcome>(", to: "\n    }\n")
         XCTAssertTrue(helper.hasSuffix("        _ = finish(snapshot)\n        return snapshot"))
@@ -264,7 +278,10 @@ final class HandoffSourceGuardTests: XCTestCase {
             XCTAssertFalse(text.contains("guard let snapshot = try await refresh()"))
             XCTAssertFalse(text.contains("RecordingIndex.Snapshot?"))
         }
-        XCTAssertEqual(occurrences(of: "let snapshot = try await refresh()\n", in: auto), 1)
+        XCTAssertEqual(occurrences(of: "snapshot = try await refresh()\n", in: auto), 1)
+        XCTAssertTrue(auto.contains("input.read(generation: { KeeperArchive.privacyGeneration }"))
+        XCTAssertTrue(auto.contains("scan: { try await refresh() })"))
+        XCTAssertTrue(auto.contains("mayStartClip() && KeeperMedia.isUnlocked && media.privacyIndex.current != nil"))
         XCTAssertTrue(auto.contains("try await KeeperTranscriptionScan.schedule(scan: { try await refresh() },"))
         // Transcription input is the list's: the store's save rules are `main`'s (round 18).
         XCTAssertEqual(occurrences(of: ".listedRecordings.map(Self.input)", in: auto), 2)

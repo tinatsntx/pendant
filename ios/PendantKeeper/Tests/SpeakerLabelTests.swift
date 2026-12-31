@@ -590,8 +590,11 @@ final class SpeakerLabelTests: XCTestCase {
         XCTAssertTrue(try source("PendantKeeper/App/RecordingsTab.swift").contains(wait + "            try await index.prepareDownload(recording)"))
         let auto = try source("PendantKeeper/App/KeeperAutoTranscription.swift")
         let refresh = try XCTUnwrap(auto.range(of: "private func refresh() async throws -> RecordingIndex.Snapshot {"))
-        XCTAssertLessThan(try XCTUnwrap(auto.range(of: wait)).lowerBound, try XCTUnwrap(auto.range(of: "scans.read(generation")).lowerBound)
-        XCTAssertGreaterThan(try XCTUnwrap(auto.range(of: wait)).lowerBound, refresh.lowerBound)
+        let scan = try XCTUnwrap(auto.range(of: "media.automaticScans.read(generation"))
+        let process = try XCTUnwrap(auto.range(of: "private func process(deadline:"))
+        let reuse = try XCTUnwrap(auto.range(of: "snapshot = try await input.read"))
+        XCTAssertTrue(auto[refresh.upperBound..<scan.lowerBound].contains(wait))
+        XCTAssertTrue(auto[process.upperBound..<reuse.lowerBound].contains(wait))
         XCTAssertTrue(try source("PendantKeeper/App/SpeakerLabels.swift").contains("func lock() { book = nil; lookups.stop() }"))
         // Where `findTimes` looks for the saved transcripts.
         XCTAssertTrue(try source("PendantTranscripts/Sources/PendantTranscripts/TranscriptStore.swift")
