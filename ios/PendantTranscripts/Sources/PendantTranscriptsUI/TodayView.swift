@@ -36,6 +36,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     /// Every day, unfiltered by the search, for the date picker and day swipes.
     @State private var calendar = TodayCalendar()
     private var recent: (@MainActor () -> AnyView)?
+    private var searchTranscripts: ((String) -> Void)?
     @State private var zone = TimeZone.current
     @State private var problem: String?
     @State private var choosingDate = false
@@ -59,6 +60,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
                 extraDays: @escaping @Sendable (String) async -> [String], extrasRevision: Int = 0,
                 pullToSync: (@MainActor () async -> Void)? = nil, syncStatus: String? = nil,
                 openDay: ((TodayDaySelection) -> Void)? = nil, cards: TodayCards? = nil,
+                searchTranscripts: ((String) -> Void)? = nil,
                 recent: (@MainActor () -> AnyView)? = nil,
                 @ViewBuilder listedDayAccessory: @escaping (TranscriptDay) -> DayAccessory,
                 @ViewBuilder notesOnlyDay: @escaping (String) -> NotesOnlyDay) {
@@ -71,6 +73,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
         self.openDay = openDay
         self.cards = cards
         self.recent = recent
+        self.searchTranscripts = searchTranscripts
         self.dayAccessory = listedDayAccessory
         self.notesOnlyDay = notesOnlyDay
     }
@@ -79,6 +82,11 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
         Group {
             if let recent, query.isEmpty {
                 List {
+                    if let searchTranscripts {
+                        Button { searchTranscripts("") } label: {
+                            Label("Search transcripts", systemImage: "magnifyingglass")
+                        }
+                    }
                     recent()
                     if let days, !days.isEmpty {
                         Section("Daily notes and history") {
@@ -89,6 +97,24 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
                         }
                     }
                     if let problem { Text(problem).foregroundStyle(.secondary) }
+                }
+            } else if let searchTranscripts, !query.isEmpty {
+                // Keep transcript text in its explicit search screen. A phrase
+                // that never made it into the daily notes is still searchable.
+                List {
+                    Button { searchTranscripts(query) } label: {
+                        Label("Search transcripts for “\(query)”", systemImage: "magnifyingglass")
+                    }
+                    if let problem { Text(problem).foregroundStyle(.secondary) }
+                    else if let days {
+                        Section("Daily notes and history") {
+                            if days.isEmpty { Text("No matching notes or history.").foregroundStyle(.secondary) }
+                            ForEach(days, id: \.self) { day in
+                                NavigationLink(day, value: TodayDaySelection(
+                                    day: day, content: TodayListing.content(for: day, qualifying: qualifying, noteDays: noteDays)))
+                            }
+                        }
+                    }
                 }
             } else if let problem {
                 ContentUnavailableView("Daily Notes Unavailable", systemImage: "exclamationmark.circle",
@@ -151,7 +177,11 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
                 dayContent(day, status)
             }
         }
-        .searchable(text: $query, prompt: "Search daily notes")
+        .searchable(text: $query, prompt: searchTranscripts == nil ? "Search daily notes" : "Search transcripts and notes")
+        .onSubmit(of: .search) {
+            let phrase = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !phrase.isEmpty { searchTranscripts?(phrase) }
+        }
         .task(id: Reload(query: query, revision: extrasRevision)) {
             let phrase = query.trimmingCharacters(in: .whitespacesAndNewlines)
             zone = await store.timeZone

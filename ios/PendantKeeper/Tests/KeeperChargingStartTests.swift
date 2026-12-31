@@ -23,6 +23,17 @@ final class KeeperChargingStartTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(KeeperChargingStart.submits(queued: true, queuedEarliest: nil, earliest: retry))
     }
 
+    func testSlowIndexLeavesTimeForSpeechOnlyInForeground() async {
+        let now = Date(timeIntervalSince1970: 1000)
+        let expired = now.addingTimeInterval(-30)
+        XCTAssertEqual(RecentSpeechPass.recognitionDeadline(expired, now: now, foreground: true, systemGrant: false),
+                       now.addingTimeInterval(195))
+        for (active, grant) in [(false, false), (true, true), (false, true)] {
+            XCTAssertEqual(RecentSpeechPass.recognitionDeadline(expired, now: now, foreground: active, systemGrant: grant),
+                           expired)
+        }
+    }
+
     func testRecentPassesContinueAfterProgressAndYieldToIOSInBackground() async {
         let more = RecentSpeechPass(ready: true, progressed: true, expired: false, message: nil)
         XCTAssertTrue(more.requestWake)

@@ -3134,6 +3134,49 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(services.state.enabled)
     }
 
+    func testManualFreeRequiresSyncInsteadOfSilentlyCancellingWithPendingFiles() async throws {
+        let h = try Harness(services: AutomationSpy())
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.setStorageForeground(true)
+        h.engine.launch()
+        let window = { status(oldest: 1, newest: 66, request: h.radio.lastRequest) }
+        startSync(h, oldest: 1, newest: 66)
+        deliver(h, Array(1...66))
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(window()))
+        XCTAssertTrue(h.engine.canFreeArchivedBacklog)
+        let folder = h.archiveRoot.appending(path: "recovery/pending")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for _ in 0..<2 {
+            try Data([1]).write(to: folder.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)"))
+        }
+        h.engine.refreshSummary()
+        let commands = h.radio.commands
+        XCTAssertFalse(h.engine.canFreeArchivedBacklog)
+        XCTAssertTrue(h.engine.manualFreeBlock?.contains("2 pending archive files") == true)
+        XCTAssertFalse(h.engine.syncToVerifyCopies)
+        h.engine.setAutoFreeAfterSync(true)
+        XCTAssertTrue(h.engine.syncToVerifyCopies)
+        XCTAssertFalse(h.engine.canFreeArchivedBacklog)
+        // A confirmation that was already on screen cannot silently switch to another operation.
+        h.engine.freeArchivedPendantStorage()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.message, h.engine.manualFreeBlock)
+        XCTAssertEqual(h.radio.commands, commands)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, 2)
+
+        // A recent unchanged status cannot prove the interrupted writes. An
+        // automatic check must collect a real batch before it can verify them.
+        h.clock.date += 60
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        h.radio.send(.payload(window()))
+        XCTAssertEqual(Array(h.radio.commands.dropFirst(commands.count)), [.status, .startBatch])
+        XCTAssertEqual(h.engine.phase, .receiving)
+    }
+
+    @MainActor
     func testPendingFilesExplainRepeatedCopiesWithoutChangingAutoFree() async throws {
         let h = try Harness(services: AutomationSpy())
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -13555,6 +13598,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
 
     func testStorageUsedLabelAlwaysNamesItsTime() async {
         XCTAssertEqual(AutoSyncScheduler.storageUsedLabel(fraction: nil, observed: nil), "Awaiting status")
+        XCTAssertTrue(AutoSyncScheduler.storageUsedLabel(fraction: 1, observed: nil).hasPrefix("100% "))
+        XCTAssertTrue(AutoSyncScheduler.storageUsedLabel(fraction: 95_200.0 / 95_232, observed: nil).hasPrefix(">99% "))
         XCTAssertEqual(AutoSyncScheduler.storageUsedLabel(fraction: 23_001.0 / 95_232, observed: nil), "24% as of the last completed sync")
         let label = AutoSyncScheduler.storageUsedLabel(fraction: 23_001.0 / 95_232, observed: Date(timeIntervalSince1970: 1_796_366_400))
         XCTAssertTrue(label.hasPrefix("24% as of "), label)

@@ -404,6 +404,29 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertEqual(drive.requests, 0)
     }
 
+    func testParallelIndexRechecksDatesAndPreservesPlaybackAcrossCheckpoints() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        for page in UInt32(1)...513 { try rig.capture(page, offset: UInt64(page) * 20) }
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let first = try index.refresh()
+        XCTAssertEqual(first.recordings.map(\.pageCount), [513])
+        XCTAssertEqual(try checkpointFiles(index).count, 5)
+        let cached = try index.refresh()
+        XCTAssertEqual(cached.recordings.map(\.playbackRevision), first.recordings.map(\.playbackRevision))
+        // The page checkpoint is intact, but a missing date receipt must split
+        // the trusted run and keep just that page off the calendar.
+        let receipts = rig.archive.root.appending(path: "clock-holds")
+        let folder = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: receipts, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent.hasPrefix("d") })
+        try FileManager.default.removeItem(at: folder.appending(path: "256"))
+        let changed = try index.refresh()
+        XCTAssertEqual(changed.recordings.filter(\.hasTrustedDate).map(\.pageCount), [257, 255])
+        XCTAssertEqual(changed.recordings.filter { !$0.hasTrustedDate }.map(\.firstIndex), [256])
+        XCTAssertEqual(changed.audioByDay[Recording.unknownDateLabel]?.audio, 1)
+        XCTAssertTrue(changed.issues.isEmpty)
+    }
+
     func testDeviceOnlyDayBecomesPlayableWhenAudioArrivesInSameSession() throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }
@@ -638,6 +661,45 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertEqual(migrated.playbackRevision, saved.playbackRevision)
         XCTAssertTrue(FileManager.default.fileExists(atPath: checkpoint.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+    }
+
+    func testCheckpointMigrationSeparatesSessionsAndRetiresOversizedLegacyIndex() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        _ = try index.refresh()
+        let original = try XCTUnwrap(checkpointFiles(index).first)
+        let oldName = hexDigest(Data("synthetic:initial:0".utf8)) + ".json"
+        let shared = original.deletingLastPathComponent().appending(path: oldName)
+        try FileManager.default.moveItem(at: original, to: shared)
+        let legacy = try index.workingDirectory().appending(path: "index.json")
+        try Data(repeating: 32, count: 4 * 1024 * 1024 + 1).write(to: legacy)
+        try rig.capture(1, offset: 5_000, scope: PageScope(device: "synthetic", session: 8, epoch: "initial"))
+
+        let rebuilt = try index.refresh()
+        XCTAssertTrue(rebuilt.issues.isEmpty)
+        XCTAssertEqual(rebuilt.recordings.count, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shared.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+        let files = try checkpointFiles(index)
+        XCTAssertEqual(files.count, 2)
+        let saved = try files.map { try Data(contentsOf: $0) }
+        XCTAssertEqual(try index.refresh().recordings.count, 2)
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, saved)
+    }
+
+    func testLegacyCleanupCannotDeleteADirectory() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let legacy = try index.workingDirectory().appending(path: "index.json")
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let marker = legacy.appending(path: "keep")
+        try Data([1]).write(to: marker)
+        _ = try index.refresh()
+        XCTAssertEqual(try Data(contentsOf: marker), Data([1]))
     }
 
     func testIncrementalRefreshInvalidatesChangedRawFiles() throws {

@@ -236,7 +236,9 @@ final class AutoSyncScheduler {
     /// The Sync tab's "Pendant storage used" value, always naming when it was read.
     static func storageUsedLabel(fraction: Double?, observed: Date?) -> String {
         guard let fraction else { return "Awaiting status" }
-        let percent = "\(Int((min(1, max(0, fraction)) * 100).rounded()))%"
+        let used = min(1, max(0, fraction))
+        // Even a confirmed 32-page release can be less than a tenth of a percent.
+        let percent = used < 1 && used >= 0.995 ? ">99%" : "\(Int((used * 100).rounded()))%"
         guard let observed else { return percent + " as of the last completed sync" }
         return percent + " as of " + observed.formatted(date: .abbreviated, time: .shortened)
     }

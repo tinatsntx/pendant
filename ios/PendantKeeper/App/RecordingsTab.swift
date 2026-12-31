@@ -21,6 +21,8 @@ final class KeeperMedia: ArchiveConsumer {
     private(set) var transcripts: TranscriptStore?
     private(set) var refreshID = 0
     private(set) var hasIndexed = false
+    var speechScanID: UUID?
+    var speechPagesChecked: Int?
     private(set) var audioByDay: [String: RecordingDayCoverage] = [:]
     private(set) var latestRecordingStart: Date?
     private var recordings: [String: Recording] = [:]
@@ -207,7 +209,8 @@ final class KeeperMedia: ArchiveConsumer {
 struct KeeperLibraryTab: View {
     enum Section { case today, recordings }
     private enum Destination: Hashable {
-        case search
+        case search(String)
+        case searchHit(String, TimeInterval)
         case passage(recordingID: String, offset: TimeInterval)
         /// Today's Starred list (phase 3b-2).
         case starred
@@ -236,9 +239,11 @@ struct KeeperLibraryTab: View {
                 root(media)
                     .navigationDestination(for: Destination.self) { destination in
                         switch destination {
-                        case .search:
+                        case let .search(query):
                             if let store = media.transcripts {
-                                TranscriptSearchView(store: store, onSelect: openPassage) { query, _ in
+                                TranscriptSearchView(store: store, query: query, onSelect: { id, offset in
+                                    path.append(Destination.searchHit(id, offset))
+                                }, recordingDate: { media.recording(id: $0)?.calendarStart }) { query, _ in
                                     if KeeperFeatures.transcriptExport {
                                         AskAppsMenu(selection: .search(query: query))
                                     }
@@ -249,6 +254,12 @@ struct KeeperLibraryTab: View {
                             }
                         case let .passage(id, offset):
                             KeeperPassageDestination(recordingID: id, offset: offset)
+                        case let .searchHit(id, offset):
+                            if !media.hasIndexed, let store = media.transcripts {
+                                SavedSearchPassage(store: store, id: id, offset: offset)
+                            } else {
+                                KeeperPassageDestination(recordingID: id, offset: offset)
+                            }
                         case .starred:
                             StarredPassagesView(privacyRevision: aiState.privacyRevision, onSelect: openPassage)
                         case .pauses:
@@ -327,8 +338,12 @@ struct KeeperLibraryTab: View {
                           openDay: { path.append($0) },
                           cards: TodayCards(loader: KeeperAutomation.todayCards(store: store),
                                             privacyRevision: aiState.privacyRevision, privacyReadable: aiState.privacyReadable),
+                          searchTranscripts: { path.append(Destination.search($0)) },
                           recent: { AnyView(Group {
                               RecentConversations(store: store, refresh: media.refreshID)
+                              TodayAskEntry(privacyRevision: aiState.privacyRevision, openStarred: { path.append(Destination.starred) },
+                                            openHistory: { path.appendLimitlessHistory() },
+                                            openRecaps: { path.append(RecapRoute.history) })
                               if !media.undated.isEmpty {
                                   SwiftUI.Section(Recording.unknownDateLabel) {
                                       NavigationLink {
@@ -362,15 +377,9 @@ struct KeeperLibraryTab: View {
                     List { RecentConversations(store: store, refresh: media.refreshID, earlierDay: date.day) }
                         .navigationTitle("Conversations")
                 }
-                // Ask with recent chats, the Starred list (phase 3b-2), the Limitless history (phase 6a-2) and Recaps
-                // (phase 4b-2). Pause comes first, so it is there without scrolling.
+                // A running privacy interval always has a visible way to resume.
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    VStack(spacing: 0) {
-                        PauseBar(openPauses: { path.append(Destination.pauses) })
-                        TodayAskEntry(privacyRevision: aiState.privacyRevision, openStarred: { path.append(Destination.starred) },
-                                      openHistory: { path.appendLimitlessHistory() },
-                                      openRecaps: { path.append(RecapRoute.history) })
-                    }
+                    PauseBar(openPauses: { path.append(Destination.pauses) })
                 }
                 // A recap alert's tap (`KeeperNavigation.openRecaps`): its pages go on top of whatever Today shows,
                 // so nothing open there, such as an unsaved schedule edit, is thrown away. Taken once.
@@ -389,10 +398,10 @@ struct KeeperLibraryTab: View {
             }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
-                    NavigationLink(value: Destination.search) {
+                    NavigationLink(value: Destination.search("")) {
                         Label("Search", systemImage: "magnifyingglass")
                     }
-                    .disabled(!media.hasIndexed)
+                    .disabled(media.transcripts == nil)
                 }
             }
         }
@@ -485,6 +494,56 @@ struct KeeperLibraryUnavailable: View {
             }
         } else {
             ProgressView(engine.archiveSetupMessage ?? "Opening library")
+        }
+    }
+}
+
+/// Explicit local transcript search can be read while playback is still
+/// indexing. Never substitute this text for a checked recording or an AI source.
+private struct SavedSearchPassage: View {
+    let store: TranscriptStore
+    let id: String
+    let offset: TimeInterval
+    @State private var segments: [TranscriptSegment] = []
+    @State private var match: Int?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let match {
+                ScrollViewReader { reader in
+                    List(segments.indices, id: \.self) { position in
+                        let line = segments[position]
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(Duration.seconds(line.startOffset).formatted(.time(pattern: .hourMinuteSecond)))
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text(verbatim: line.text).lineSpacing(4)
+                        }
+                        .listRowBackground(position == match ? Color.accentColor.opacity(0.12) : Color.clear)
+                    }
+                    .onAppear { reader.scrollTo(match, anchor: .center) }
+                }
+                .safeAreaInset(edge: .bottom) {
+                    Text("Playback is available once recordings finish indexing.").font(.footnote)
+                        .frame(maxWidth: .infinity).padding(8).background(.bar)
+                }
+            } else if failed {
+                ContentUnavailableView("Passage unavailable", systemImage: "text.magnifyingglass",
+                    description: Text("Return to search to check the latest transcript."))
+            } else {
+                ProgressView("Opening saved transcript")
+            }
+        }
+        .navigationTitle("Transcript")
+        .task(id: id) {
+            guard let saved = try? await store.transcript(for: id), saved.recordingID == id,
+                  let found = saved.segments.firstIndex(where: { $0.startOffset == offset }) else {
+                if !Task.isCancelled { failed = true }
+                return
+            }
+            guard !Task.isCancelled else { return }
+            segments = saved.segments
+            match = found
         }
     }
 }

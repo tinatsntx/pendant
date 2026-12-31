@@ -87,12 +87,21 @@ struct RecordingGroups {
 
     mutating func add(_ entry: LedgerEntry, result: PageOutcome, inCloud: Bool = false,
                       layout: FlashPage.PacketlessLayout? = nil) {
+        add(entry, result: result, inCloud: inCloud, layout: layout,
+            pageDate: Self.trustedDate(entry, result: result, root: root))
+    }
+
+    // Read the phone's receipt on every scan, including checkpoint hits. Large
+    // scans do this on the page worker before reducing results in ledger order.
+    static func trustedDate(_ entry: LedgerEntry, result: PageOutcome, root: URL) -> Date? {
+        guard case let .audio(milliseconds, _) = result, let milliseconds else { return nil }
+        let date = Date(timeIntervalSince1970: Double(milliseconds) / 1_000)
+        return RecordingTime.trusted(date, in: root, scope: entry.scope, index: entry.index) ? date : nil
+    }
+
+    mutating func add(_ entry: LedgerEntry, result: PageOutcome, inCloud: Bool,
+                      layout: FlashPage.PacketlessLayout?, pageDate: Date?) {
         // Preserve the archive route. A fallback day folder is not a recording date.
-        let pageDate: Date?
-        if case let .audio(milliseconds, _) = result, let milliseconds {
-            let date = Date(timeIntervalSince1970: Double(milliseconds) / 1_000)
-            pageDate = RecordingTime.trusted(date, in: root, scope: entry.scope, index: entry.index) ? date : nil
-        } else { pageDate = nil }
         if case .audio = result, pageDate == nil {
             audioByDay[Recording.unknownDateLabel, default: RecordingDayCoverage()].add(result, layout: layout)
         } else if entry.rawPath.hasPrefix("raw/") {

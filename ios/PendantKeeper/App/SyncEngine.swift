@@ -355,6 +355,9 @@ final class SyncEngine {
     private(set) var storageFreeingNotice: String?
     // Display only. Core always verifies the actual files at every write.
     private var lastVerifiedPendingCount = 0
+    // Replay at most once per recently verified window for pending evidence.
+    // A failed check must not start the entire download again on every wake.
+    private var pendingCheckSync: UUID?
     private(set) var backlogFreeingProgress: BacklogFreeingProgress?
     private var backlogSessionFreed = 0
     private var backlogSessionTarget: Int?
@@ -394,7 +397,35 @@ final class SyncEngine {
         foreground && archiveReady && protectedDataAvailable && pendant != nil &&
             !isBusy && !recoveryNeeded && !storagePending && !exporting &&
             !maintainingStorage && journalProblem == nil && libraryProblem == nil &&
-            summary.pages > 64
+            summary.pages > 64 && !summary.hasEvidence
+    }
+
+    // Manual freeing cannot supply a completed download's witnesses. Show the
+    // existing sync path instead of connecting just to cancel at reservation.
+    var syncToVerifyCopies: Bool {
+        usesBacklogAutoFree && summary.recoveredPendingFiles > 0 && !summary.hasNonPendingEvidence &&
+            !storagePending && !recoveryNeeded && !autoFreeWaitingForUnlock
+    }
+
+    var manualFreeBlock: String? {
+        guard summary.hasEvidence else { return nil }
+        if summary.hasNonPendingEvidence {
+            return "Freeing space is paused. Check Archive › Review skipped files for unverified or conflicting files."
+        }
+        let pending = summary.recoveredPendingFiles
+        if syncToVerifyCopies {
+            if pending == lastVerifiedPendingCount {
+                return "Keeper verified \(pending.formatted()) interrupted writes. Auto-free rechecks the copies after each full sync."
+            }
+            return "\(pending.formatted()) pending archive \(pending == 1 ? "file needs" : "files need") verification. "
+                + "Keep this iPhone unlocked through a full sync. Auto-free checks for identical copies and keeps the newest 64 pages."
+        }
+        if autoFreeWaitingForUnlock { return "Unlock this iPhone near the Pendant to retry verification." }
+        let reason = "Manual freeing is unavailable with \(pending.formatted()) pending archive \(pending == 1 ? "file" : "files")."
+        if !autoFreeAfterSync && !storageTrialPassed {
+            return reason + " Auto-free can check for identical copies after a complete sync. It is currently off."
+        }
+        return reason + " Check Archive › Review skipped files."
     }
     // An ordinary download can still opt out before the STOP reply chooses
     // storage work. Do not interrupt a trial, reconciliation or reserved link.
@@ -2350,7 +2381,10 @@ final class SyncEngine {
 
     func freeArchivedPendantStorage() {
         reloadJournal()
-        guard canFreeArchivedBacklog else { return }
+        guard canFreeArchivedBacklog else {
+            if phase == .idle, let reason = manualFreeBlock { message = reason }
+            return
+        }
         attempt = .manual
         automaticCleanupUsed = false
         lastInterruptionDetail = nil
@@ -2638,6 +2672,7 @@ final class SyncEngine {
                 // is confirmed recording beyond it, excluded by retry.limit and the margin.
                 let observedSync = self.backlogAutomatic && self.activeAutoFree?.completedBatch == true
                     ? self.activeAutoFree?.sync : nil
+                if let observedSync, self.summary.recoveredPendingFiles > 0 { self.pendingCheckSync = observedSync }
                 let plan: KeeperBacklogPlan = try await withCheckedThrowingContinuation { waiter in
                     self.work.submit({
                         try KeeperFreeing.prepareBacklogPlan(archive: library.archive, device: device,
@@ -2810,7 +2845,7 @@ final class SyncEngine {
             } catch is CancellationError {
                 finalMessage = self.backlogSessionFreed > 0
                     ? "Stopped after freeing \(self.backlogSessionFreed.formatted()) pages on Pendant."
-                    : "Stopped."
+                    : "Storage check stopped. No pages were confirmed freed."
                 self.storageFreeingNotice = finalMessage
             } catch StorageTransportError.timedOut {
                 if self.canAutoRetryBacklog {
@@ -2826,7 +2861,9 @@ final class SyncEngine {
                 }
             } catch StorageFreeingError.evidence where self.summary.recoveredPendingFiles > 0 {
                 self.lastVerifiedPendingCount = 0
-                finalMessage = "Auto-free paused. Keeper couldn’t verify all archive data. The interrupted files are still on this iPhone."
+                let progress = self.backlogSessionFreed == 0 ? "No pages were confirmed freed."
+                    : "\(self.backlogSessionFreed.formatted()) pages were freed before the check stopped."
+                finalMessage = "Auto-free paused. \(progress) Keeper couldn’t match all interrupted files to verified copies. Keep the files on this iPhone and check Archive › Review skipped files."
                 self.recordBluetoothDiagnostic(detail: finalMessage)
                 self.storageFreeingNotice = finalMessage
             } catch StorageFreeingError.unexpectedStatus where self.backlogSessionFreed == 0 {
@@ -3639,8 +3676,14 @@ final class SyncEngine {
             }
         }
         checkedSnapshot = snapshot
-        if attempt == .automatic, automation?.recentlyVerified(snapshot, recorder: target, now: now()) == true {
-            if clockAttempt != connection, usesBacklogAutoFree, archiveReady, protectedDataAvailable, !maintainingStorage, !exporting, !storagePending,
+        // An unchanged status cannot prove an interrupted write. The status-only
+        // path below has no current batch copies, so it would always be refused.
+        let needsBatch = syncToVerifyCopies && snapshot.totalPages - snapshot.freePages > 64 &&
+            (pendingCheckSync == nil || pendingCheckSync != journal.history.last?.id)
+        if attempt == .automatic, !needsBatch,
+           automation?.recentlyVerified(snapshot, recorder: target, now: now()) == true {
+            if clockAttempt != connection, usesBacklogAutoFree, !summary.hasEvidence, archiveReady,
+               protectedDataAvailable, !maintainingStorage, !exporting, !storagePending,
                !snapshot.isEmpty, let state = try? StorageState(snapshot: snapshot),
                let liveScope = try? PageScope(device: target.uuidString, session: state.session, epoch: KeeperArchive.epoch),
                let status = try? StorageFreeingStatus(backlogPayload: data, scope: liveScope, connection: connection, requestID: request),

@@ -47,11 +47,14 @@ final class PauseSourceGuardTests: XCTestCase {
         XCTAssertTrue(change.contains("if pause != nil {"), "a pause's holds are never replaced or released at the tap")
     }
 
-    /// The button is at the top of Today, also while the recording library can't open: a pause needs no archive.
-    func testTodayAlwaysHasPause() throws {
+    /// Idle Today leads with conversations. Resume must still work when the library cannot open.
+    func testTodayShowsActivePrivacyOnlyAndArchiveKeepsControls() throws {
         let tab = try source("RecordingsTab.swift")
-        XCTAssertLessThan(try offset("PauseBar(openPauses: { path.append(Destination.pauses) })", in: tab),
-                          try offset("TodayAskEntry(privacyRevision:", in: tab))
+        XCTAssertTrue(tab.contains("PauseBar(openPauses: { path.append(Destination.pauses) })"))
+        XCTAssertLessThan(try offset("RecentConversations(store:", in: tab), try offset("TodayAskEntry(privacyRevision:", in: tab))
+        let bar = try section(source("PauseViews.swift"), from: "struct PauseBar: View {", to: "\n}\n")
+        XCTAssertTrue(bar.contains("if state.runningPause != nil || state.marksProblem != nil || state.pauseProblem != nil {"))
+        XCTAssertTrue(try source("KeeperViews.swift").contains("PausesView()"))
         XCTAssertTrue(tab.contains("KeeperLibraryUnavailable()\n                    .pauseBar(shown: section == .today)"))
         XCTAssertTrue(tab.contains("transcriptsUnavailable\n                    .pauseBar(shown: true)"))
         XCTAssertTrue(tab.contains("case .pauses:\n                            PausesView()"))
@@ -78,7 +81,7 @@ final class PauseSourceGuardTests: XCTestCase {
         XCTAssertEqual(occurrences(of: "if pause.clockChanged {", in: views), 1)
         // The screen under the bar fills the space, so the bar is at the top. Large text scrolls in a fixed height.
         XCTAssertTrue(views.contains("frame(maxWidth: .infinity, maxHeight: .infinity).safeAreaInset(edge: .top"))
-        XCTAssertTrue(views.contains("if textSize.isAccessibilitySize {\n            ScrollView { content }.frame(height: 200)"))
+        XCTAssertTrue(views.contains("if textSize.isAccessibilitySize {\n                ScrollView { content }.frame(height: 200)"))
         for text in ["PauseWording.partly", "PauseWording.margin", "PauseWording.flatBattery"] {
             XCTAssertTrue(views.contains("Text(\(text))"), text)
         }

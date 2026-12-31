@@ -73,6 +73,7 @@ struct RecentConversations: View {
     @State private var retry = 0
     @State private var dayChange = 0
     @State private var earlier: [String] = []
+    @State private var showingOlderDay: String?
     @State private var queued = 0
     @State private var recentQueued: Int?
     @State private var lastTranscribedAt: Date?
@@ -136,6 +137,9 @@ struct RecentConversations: View {
                 Label("Unlock Keeper and check Private marks to see conversations.", systemImage: "lock")
             } else if loaded != key && preview != key {
                 ProgressView("Reading recent conversations")
+            } else if rows.isEmpty && earlierDay == nil && automation.recentRunning {
+                Text("Saved conversations will appear here as each transcript finishes.")
+                    .foregroundStyle(.secondary)
             } else if rows.isEmpty {
                 Text(earlierDay != nil ? "No conversations on this day." :
                     missingAudio.isEmpty ? "No conversations yet for today or yesterday. Check Recordings for a clip you can play." :
@@ -160,7 +164,7 @@ struct RecentConversations: View {
                 }
             }
         } header: {
-            Text(earlierDay ?? "Recent conversations")
+            Text(earlierDay ?? showingOlderDay.map { "Latest conversations · " + $0 } ?? "Recent conversations")
         } footer: {
             if unavailable || (idle && !automation.recentRunning && automation.recentStatus != nil) {
                 Button("Check again") {
@@ -176,6 +180,7 @@ struct RecentConversations: View {
                 rows = []
                 written = nil
                 earlier = []
+                showingOlderDay = nil
                 loaded = nil
             }
             unavailable = false
@@ -199,16 +204,34 @@ struct RecentConversations: View {
                         guard !Task.isCancelled, read == key else { return }
                         if loaded != key, preview != key, earlierDay == nil, !values.isEmpty {
                             rows = values
+                            showingOlderDay = nil
                             preview = key
                             unavailable = false
                         }
                     }
+                    var olderDays: [String] = []
+                    var fallback: String?
                     if earlierDay == nil {
                         let days = Set(try await store.daysWithSummaries()).union(try await store.daysNeedingSummary())
                         try Task.checkCancellation()
-                        earlier = days.subtracting(recent).sorted(by: >)
+                        olderDays = days.subtracting(recent).sorted(by: >)
+                        // A full Pendant may deliver old audio first. Show the last day
+                        // with saved speech, through the same privacy-checked reader.
+                        if values.isEmpty {
+                            for day in olderDays {
+                                guard !Task.isCancelled, read == key else { return }
+                                let conversations = try await reader.recent(on: day)
+                                guard !conversations.isEmpty else { continue }
+                                values = conversations
+                                fallback = day
+                                break
+                            }
+                            if let fallback { olderDays.removeAll { $0 == fallback } }
+                        }
                     }
                     guard !Task.isCancelled, read == key else { return }
+                    earlier = olderDays
+                    showingOlderDay = fallback
                     rows = values
                     loaded = key
                     preview = nil
@@ -287,6 +310,13 @@ struct RecentConversations: View {
             if let issue = speechIssue, !automation.recentRunning {
                 Label(issue, systemImage: "waveform.slash")
                 Button("Set up speech on this iPhone") { setup = true }
+            } else if let checked = automation.media?.speechPagesChecked, automation.recentRunning,
+                      automation.recentStatus == KeeperAutomation.checkingRecordings {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(checked > 0 ? "Indexing for transcription · \(checked.formatted()) pages checked" : "Reading the recording index…")
+                        .monospacedDigit()
+                }
             } else if let status = automation.recentStatus {
                 HStack {
                     if automation.recentRunning { ProgressView().controlSize(.small) }
@@ -497,7 +527,7 @@ private struct MeetingPage: View {
     @State private var asking = false
     @State private var askID = 0
     @State private var message: String?
-    @State private var transcriptOpen = false
+    @State private var transcriptOpen = true
     @State private var selectedSpeaker: SpeakerPassage?
     @State private var transfer: Transfer?
     @State private var preparing = false
@@ -538,6 +568,19 @@ private struct MeetingPage: View {
                     Text(item.start.formatted(date: .abbreviated, time: .shortened) + " – " + item.end.formatted(date: .omitted, time: .shortened))
                 } footer: {
                     Text((summary ?? item).modelWritten ? "On-device summary · Check against the transcript." : "Highlights from the transcript")
+                }
+            }
+            Section {
+                DisclosureGroup("Transcript (\(item.passages.count) passages)", isExpanded: $transcriptOpen) {
+                    ForEach(item.passages.indices, id: \.self) { index in
+                        let line = item.passages[index]
+                        VStack(alignment: .leading, spacing: 0) {
+                            passage(index, text: line.text)
+                            SpeakerButton(passage: SpeakerPassage(recordingID: line.recordingID,
+                                start: line.offset, end: line.endOffset, text: line.text),
+                                select: { selectedSpeaker = $0 })
+                        }
+                    }
                 }
             }
             #if KEEPER_AI_NETWORK
@@ -599,19 +642,6 @@ private struct MeetingPage: View {
                     }
                 } footer: {
                     Text("Check the quoted details before using this draft. Nothing is sent automatically.")
-                }
-            }
-            Section {
-                DisclosureGroup("Transcript (\(item.passages.count) passages)", isExpanded: $transcriptOpen) {
-                    ForEach(item.passages.indices, id: \.self) { index in
-                        let line = item.passages[index]
-                        VStack(alignment: .leading, spacing: 0) {
-                            passage(index, text: line.text)
-                            SpeakerButton(passage: SpeakerPassage(recordingID: line.recordingID,
-                                start: line.offset, end: line.endOffset, text: line.text),
-                                select: { selectedSpeaker = $0 })
-                        }
-                    }
                 }
             }
         }
@@ -683,6 +713,7 @@ private struct MeetingPage: View {
                 Label("[\(index + 1)]  " + line.start.formatted(date: .omitted, time: .standard), systemImage: "play.circle")
                     .font(.caption.monospacedDigit())
                 Text(verbatim: text).foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
             }
         }.buttonStyle(.borderless)
     }

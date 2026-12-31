@@ -112,6 +112,13 @@ struct RecentSpeechPass {
     /// A transcript couldn't be saved for lack of space, so the queue can't go on until there is more.
     var outOfSpace = false
 
+    // A large first index can take the whole foreground pass. Give speech
+    // its usual window once the index is ready, but never extend an iOS grant.
+    static func recognitionDeadline(_ deadline: Date, now: Date, foreground: Bool, systemGrant: Bool) -> Date {
+        guard foreground, !systemGrant else { return deadline }
+        return max(deadline, now.addingTimeInterval(4 * 60 - 45))
+    }
+
     var requestWake: Bool { ready && (progressed || expired) }
 
     func continueNow(active: Bool, continued: Bool = false, retried: Bool) -> Bool {
@@ -387,6 +394,7 @@ final class KeeperAutoTranscription {
     /// The live pass and iOS background deliveries share one writer with the charging pass.
     func runRecent(deadline: Date, expiration: ChargingExpiration?, extended: Bool,
                    mayStartClip: @escaping @MainActor @Sendable () -> Bool,
+                   statusChanged: @escaping @MainActor @Sendable (String) -> Void,
                    didSaveClip: @escaping @MainActor @Sendable (Int) -> Void) async throws -> RecentSpeechPass {
         defer { expiration?.finishedReadingArchive() }
         while running {
@@ -408,7 +416,8 @@ final class KeeperAutoTranscription {
         var expired = false
         do {
             try await process(deadline: deadline, expiration: expiration, recentSince: since,
-                              olderLimit: extended ? 200 : 24, mayStartClip: mayStartClip, didSaveClip: didSaveClip)
+                              olderLimit: extended ? 200 : 24, mayStartClip: mayStartClip,
+                              statusChanged: statusChanged, didSaveClip: didSaveClip)
         } catch TranscriptionWorkError.deadlineReached {
             expired = true
         }
@@ -448,6 +457,7 @@ final class KeeperAutoTranscription {
 
     private func process(deadline: Date, expiration: ChargingExpiration?, recentSince: Date? = nil,
                          olderLimit: Int = 24, mayStartClip: @escaping @MainActor @Sendable () -> Bool = { true },
+                         statusChanged: @escaping @MainActor @Sendable (String) -> Void = { _ in },
                          didSaveClip: @escaping @MainActor @Sendable (Int) -> Void = { _ in }) async throws {
         let snapshot = try await refresh()
         // All later input is a local file read. Neither recognition nor summaries
@@ -456,6 +466,7 @@ final class KeeperAutoTranscription {
         // A Bluetooth sync can start while an index scan is finishing.
         // Recheck before queue work. The queue checks again at WAV export.
         guard mayStartClip() else { return }
+        statusChanged("Checking which recordings need transcripts…")
         let recordings = snapshot.listedRecordings.map(Self.input)
         let byID = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         let index = media.index
@@ -463,13 +474,19 @@ final class KeeperAutoTranscription {
         // A charging wake can be the first chance to recognize the latest hour.
         // Repair interrupted notes before the older backlog can consume the rest.
         let hour = Date().addingTimeInterval(-3600)
-        try await queue.run(recordings, deadline: deadline, recentSince: recentSince, olderLimit: olderLimit,
+        let speechDeadline = RecentSpeechPass.recognitionDeadline(deadline, now: Date(),
+            foreground: UIApplication.shared.applicationState == .active, systemGrant: expiration != nil || recentSince == nil)
+        try await queue.run(recordings, deadline: speechDeadline, recentSince: recentSince, olderLimit: olderLimit,
                             chargingPrioritySince: recentSince == nil ? hour : nil,
                             beforeChargingBacklog: { [store] in try await summarizer.regenerateChangedDays(in: store) },
                             mayStartClip: { await mayStartClip() }, didSaveClip: { await didSaveClip($0) }) { id in
             try Task.checkCancellation()
             guard let recording = byID[id], !recording.inICloudDrive else { throw CocoaError(.fileReadNoSuchFile) }
-            return try await Self.background { try index.exportLocalWAV(recording) }
+            await statusChanged("Preparing audio for transcription…")
+            let url = try await Self.background { try index.exportLocalWAV(recording) }
+            try Task.checkCancellation()
+            await statusChanged("Transcribing speech on this iPhone…")
+            return url
         }
         if recentSince == nil { try await summarizer.regenerateChangedDays(in: store) }
     }
@@ -483,9 +500,28 @@ final class KeeperAutoTranscription {
     }
 
     private func scanArchive() async throws -> RecordingIndex.Snapshot {
+        let media = self.media
         let index = media.index
+        let scanID = UUID()
+        media.speechScanID = scanID
+        media.speechPagesChecked = 0
+        defer {
+            if media.speechScanID == scanID {
+                media.speechScanID = nil
+                media.speechPagesChecked = nil
+            }
+        }
         let snapshot = try await KeeperTranscriptionScan.scan(
-            read: { try await Self.background { try index.refresh() } }, finish: media.beginScan(),
+            read: {
+                try await Self.background {
+                    try index.refresh(progress: { count in
+                        Task { @MainActor in
+                            guard media.speechScanID == scanID else { return }
+                            media.speechPagesChecked = max(media.speechPagesChecked ?? 0, count)
+                        }
+                    })
+                }
+            }, finish: media.beginScan(),
             locked: { !UIApplication.shared.isProtectedDataAvailable },
             unreadablePage: { $0.issues.contains { $0.reason == .unreadablePage } })
         media.update(snapshot)
