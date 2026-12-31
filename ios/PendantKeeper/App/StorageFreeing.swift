@@ -3,14 +3,19 @@ import Foundation
 
 /// Read-only results. This cannot be converted into a storage-freeing plan.
 struct InterruptedCopyReview: Equatable, Sendable {
+    static let limit = Archive.maximumPendingFiles
     let recorder: UUID
     let copies: [Archive.PendingCopy]
 
     var matched: Int {
-        copies.count { $0 != .unmatched && $0 != .inaccessible }
+        copies.count { $0 == .page || $0 == .route || $0 == .lookup }
     }
 
     var matchesAll: Bool { !copies.isEmpty && matched == copies.count }
+    var unresolvedAfterComparison: Bool {
+        (copies.contains(.unmatched) || copies.contains(.empty)) &&
+        !copies.contains(.inaccessible) && !copies.contains(.notLocal)
+    }
     var title: String {
         if copies.count == 1 {
             return matchesAll ? "The interrupted file matches a saved copy" : "One interrupted file still needs verification"
@@ -24,6 +29,12 @@ struct InterruptedCopyReview: Equatable, Sendable {
         }
         if copies.contains(.inaccessible) {
             return "Keeper couldn’t read every file safely. Unlock this iPhone and check again. Auto-free stays paused."
+        }
+        if copies.contains(.notLocal) {
+            return "A recording has moved to iCloud Drive. Keeper needs the original page on this iPhone to compare it. Try a full sync with the same Pendant nearby, then check again."
+        }
+        if copies.contains(.empty) {
+            return "An interrupted save left no bytes to compare. Keeper can’t tell which recording it belonged to. Auto-free is paused. Keep these files and save a backup."
         }
         return "Keeper couldn’t confirm an identical saved copy for every file. A full sync can restore a missing page. If the files still don’t match, keep the archive and save a backup before investigating."
     }

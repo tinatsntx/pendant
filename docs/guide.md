@@ -25,7 +25,9 @@ After one complete sync, Keeper turns **Automatic sync** on and asks whether it 
 
 ## Today
 
-Today is the feed. It starts with **Recent conversations** from today and yesterday, then lists earlier days.
+Open **Today** for **Conversations**. The newest two days with saved speech come first, even if you haven’t recorded anything today. **All dates** opens earlier conversations. **Search transcripts** finds spoken words across dates. Daily notes and imported history have their own list below.
+
+Keeper groups nearby clips and adds new speech as each transcript is saved. It can show dates and the newest checked excerpts while working through a large library. On an unlocked phone, a read-only preview can appear before all the recordings have been checked. A Private mark, a pause, an uncertain recording date or a locked phone can delay that preview. Actions such as sharing wait for the full check.
 
 - **Pause**, at the top, marks time as Private until you resume. The Pendant keeps recording. See [Pause](#pause).
 - **A conversation** shows a summary or highlights, possible decisions and follow-ups, and the transcript. Tap any time to hear it. You can ask about just that conversation, or turn a follow-up into a reminder.
@@ -35,13 +37,17 @@ Today is the feed. It starts with **Recent conversations** from today and yester
 - **Starred** lists passages you starred.
 - **History** opens your [Limitless history](#limitless-history).
 
-Days follow when the words were spoken, not when they were synced. Two lines at the top help you tell what is happening: **Pendant checked** is the last time Keeper reached the recorder, even if there was nothing new. **Last automatic save** is the last time a clip became text by itself.
+The headings use the recording date. Open **Sync & transcription** to see when Keeper last reached the Pendant and when it last saved a transcript. A clip saved a minute ago may have been spoken yesterday.
 
 Keeper writes summaries with Apple's on-device model when the phone has it. Otherwise it picks sentences from the transcript. Check either against the recording before relying on it.
 
-**Catching up on a long queue.** Keeper transcribes the newest audio first, and works through older recordings while the iPhone charges. On iOS 26, **Start a longer run (optional)** asks iOS for more background time. Wait for it to start before you switch apps. It can't start during a sync, and it can pause for one or when the phone locks. Keeper carries on later by itself. If iOS shows **Task failed**, saved transcripts are still kept.
+**Catching up on a long queue.** Keeper starts with recent speech and takes older clips in batches. It can transcribe audio already on the phone during a verified repeat download. It yields when new pages arrive, the phone locks or a storage check needs the archive. A clip interrupted twice gets one longer chance while the phone is open, unlocked and cool, after the other ready clips. Charging runs can pick it up later.
 
-**TV mode** (iOS 26) tells Keeper you are watching something, so it is less likely to suggest to-dos or draft meeting notes from the dialogue. It ends after four hours. The TV mode screen also shows how to have Shortcuts switch it when an app such as Netflix opens and closes. Audio and transcripts are kept either way. A real conversation during a show can be missed as a suggestion.
+On iOS 26, **Start a longer run (optional)** asks iOS for additional background time. Wait for it to start before you switch apps. Saved transcripts remain available if iOS ends the run.
+
+**TV and other playback.** Keeper looks for broadcast phrases and can check short, matching sections of newly transcribed audio on this iPhone. Open **Likely playback** under a date to review a suspected show. Search and Recordings keep the originals. A real reply during a show can still be missed, and dialogue without clear clues can still appear in Conversations. The wording checks are strongest in English.
+
+An optional four-hour override and Shortcuts instructions are under **Pendant → Archive → TV & playback filtering** on iOS 26 when meeting setup is available. You can leave the override off.
 
 ## Ask
 
@@ -150,7 +156,9 @@ Both work from the oldest page forward. Before each group, Keeper reads its copy
 [Skipped files](#when-something-goes-wrong) can hold freeing back. Which kind you have is under **Archive → Review skipped files**:
 
 - **Unverified packets, differing copies or quarantined files** stop both kinds of freeing until they are dealt with.
-- **Interrupted writes** are leftovers from a save that was cut short. Auto-free compares each one with your saved recordings, and carries on if it finds an identical copy of every one. You don't need to delete them. **Free space on Pendant** doesn't make that comparison, so it won't run while any are there.
+- **Interrupted saves** are files left over from an unfinished write. Open **Pendant → Sync → Check saved copies** beside the Auto-free switch. **Check again on this iPhone** compares the files locally, even during a download. It keeps them all. If a file is empty or has no exact match, keep the app and save a backup before investigating. Clearing skipped files cannot resolve this warning.
+- If every file matches and Auto-free is enabled, a complete sync and a fresh check on the connected Pendant are still required. Use **Sync and verify for Auto-free** when offered. The local comparison alone never frees space.
+- After a complete sync with an unresolved mismatch, Keeper can skip downloading that identical range again for up to a day. It still checks for new pages. New data, a repaired copy or a manual sync can start a download sooner. If the download itself was interrupted, the Pendant may send already-saved pages again.
 
 There is no waiting period yet between copying a recording and freeing it, and Keeper cannot tell whether an iCloud backup has finished. If you want a second copy first, check your last iPhone backup or save one to Files before you free space. A 24-hour wait is on the [roadmap](../ROADMAP.md).
 
@@ -166,7 +174,7 @@ Keeper asks you to confirm each time and refuses if any part is Private or the t
 
 **Automatically, with ChatGPT and Shortcuts (iOS 26).** This is off until you set it up, and needs no computer or API key.
 
-1. In **Today → ChatGPT meeting notes**, follow the steps to sign in to ChatGPT in iPhone Settings. The menus differ between iOS versions, and the guide shows yours. Keeper can't see your account.
+1. In **Pendant → Archive → ChatGPT meeting notes**, follow the steps to sign in to ChatGPT in iPhone Settings. The menus differ between iOS versions, and the guide shows yours. Keeper can't see your account.
 2. In Shortcuts, make a shortcut called **Keeper Notes** that starts with **Get Next Keeper Meeting**. Add **If**, with the condition **has any value**.
 3. Inside the If, add **Use Model**, choose **ChatGPT**, and use the first action's result as the whole prompt. Set the output to **Text** and leave **Follow Up** off.
 4. Still inside the If, add **Save Keeper Meeting Notes**. Set **Original Meeting** to the first action's result and **Notes** to the model's response.
@@ -200,7 +208,7 @@ Deleting Keeper deletes everything in it, including the Exports folder.
 
 ## When something goes wrong
 
-**A sync finished, but Today is empty.** The new recordings may be from an earlier day; look at the recording date beside the last save. Or the pages held no speech Keeper could play. Today and Recordings say which.
+**A sync finished, but Today is empty.** Open **Today → Sync & transcription**. Check the recording date of the last save and any speech setup message. Try **Search transcripts** or **Recordings**. If you need to listen before a transcript is ready, open the original recording. Some pages have no playable speech.
 
 **A sync stopped midway.** Open Keeper with the same Pendant nearby and the phone unlocked. It first checks that the old download has stopped. If the warning stays, tap **Stop interrupted sync**, then **Sync now**. Pages already saved are not lost.
 
@@ -210,7 +218,7 @@ If Keeper still can't find a Pendant that is charged and right next to the phone
 
 **The phone is full.** Free some space, then tap **Retry after freeing space**.
 
-**Transcription isn't moving.** Look at **Archive → Transcription** for the reason. A missing speech model or permission is the usual one. Otherwise, leave the phone charging.
+**Transcription isn't moving.** Open **Today → Sync & transcription** and **Pendant → Archive → Transcription**. Check the speech language, model and permission. If a clip still needs a longer session, leave your phone charging with Background App Refresh enabled. [iOS controls when background processing runs](https://developer.apple.com/documentation/backgroundtasks/bgprocessingtask).
 
 **Archive shows "Review skipped files".** These are pages Keeper could not verify, or copies that differ. Your other recordings are unaffected, but these files can [hold back freeing](#freeing-space-on-the-pendant).
 

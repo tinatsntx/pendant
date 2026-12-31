@@ -282,8 +282,7 @@ final class AutoSyncScheduler {
               prior.isClean, prior.window == window, window.agreesWithOccupiedSlots, window.count > 64,
               prior.received == window.count, prior.needsCoverageReconciliation != true,
               state.failures == 0, (0..<(24 * 3600)).contains(now.timeIntervalSince(prior.finished)),
-              let review, review.recorder == recorder, review.copies.contains(.unmatched),
-              !review.copies.contains(.inaccessible) else { return false }
+              let review, review.recorder == recorder, review.unresolvedAfterComparison else { return false }
         return true
     }
 

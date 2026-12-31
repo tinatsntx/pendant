@@ -1746,8 +1746,11 @@ extension Archive {
     /// The result of comparing one interrupted write with published files on this phone.
     /// No names, bytes, tokens or durable authorization leave the archive.
     public enum PendingCopy: Equatable, Sendable {
-        case page, route, lookup, unmatched, inaccessible
+        case page, route, lookup, unmatched, empty, notLocal, inaccessible
     }
+
+    @_spi(KeeperStorageFreeing)
+    public static let maximumPendingFiles = 64
 
     fileprivate struct PendingDuplicate: Equatable, Sendable {
         let entry: LedgerEntry
@@ -1761,7 +1764,7 @@ extension Archive {
         guard try LocalFiles.exists(folder) else { return [] }
         guard try fileType(folder) == .typeDirectory else { throw StorageFreeingError.evidence }
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-        guard files.count <= 64 else { throw StorageFreeingError.evidence }
+        guard files.count <= Self.maximumPendingFiles else { throw StorageFreeingError.evidence }
         return files
     }
 
@@ -1779,7 +1782,16 @@ extension Archive {
             do {
                 return try matchInterruptedFile(file, ledger: ledger, device: device, epoch: epoch,
                                                 sessionLimit: .max, remainingBytes: &budget).kind
+            } catch ArchiveOffloadError.phoneCopyRequired {
+                return .notLocal
             } catch StorageFreeingError.evidence {
+                // This distinction is descriptive only. Even an empty file
+                // remains unaccounted for and blocks the real freeing plan.
+                if (try? LocalFiles.checkPath(file)) != nil,
+                   let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+                   attrs[.type] as? FileAttributeType == .typeRegular,
+                   (attrs[.referenceCount] as? NSNumber)?.intValue == 1,
+                   (attrs[.size] as? NSNumber)?.intValue == 0 { return .empty }
                 return .unmatched
             } catch {
                 return .inaccessible

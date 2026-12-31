@@ -139,7 +139,7 @@ struct SyncTab: View {
                         Button {
                             engine.syncNow()
                         } label: {
-                            Label(engine.syncToVerifyCopies ? "Sync and verify for Auto-free" : "Sync now",
+                            Label(engine.offerVerificationSync ? "Sync and verify for Auto-free" : "Sync now",
                                   systemImage: "arrow.down.circle.fill")
                                 .font(.headline)
                         }
@@ -294,6 +294,8 @@ private struct InterruptedCopiesView: View {
                     Label("No interrupted files", systemImage: "checkmark.circle")
                 } else if !engine.protectedDataAvailable {
                     Label("Unlock this iPhone to check the files.", systemImage: "lock")
+                } else if !engine.copyCheckWithinLimit {
+                    Text("There are too many interrupted files for one safe comparison. Keep them on this iPhone and save a backup. Auto-free is paused.")
                 } else if let review = engine.interruptedCopies {
                     Text(review.title).font(.headline)
                     ForEach(review.copies.indices, id: \.self) { index in
@@ -304,17 +306,24 @@ private struct InterruptedCopiesView: View {
                             case .route: Text("File location matched")
                             case .lookup: Text("Index entry matched")
                             case .unmatched: Text("No exact match")
+                            case .empty: Text("Empty file")
+                            case .notLocal: Text("Original in iCloud Drive")
                             case .inaccessible: Text("Couldn’t check safely")
                             }
                         }
                     }
-                    Text(review.explanation).font(.callout)
+                    if let last = engine.lastUnresolvedCopyCheck, !review.copies.contains(.empty) {
+                        Text("The full sync on \(last.formatted(date: .abbreviated, time: .shortened)) still couldn’t confirm every file. Repeating the same sync won’t help unless something changes. Keep the files and save a backup.")
+                            .font(.callout)
+                    } else {
+                        Text(review.explanation).font(.callout)
+                    }
                 } else if !engine.inspectingCopies {
                     Text("Keeper couldn’t check all the files. Make sure the archive is open and the original Pendant is selected.")
                 }
                 if engine.inspectingCopies {
                     ProgressView("Checking saved copies")
-                } else if engine.summary.recoveredPendingFiles > 0 {
+                } else if engine.copyCheckWithinLimit {
                     Button("Check again on this iPhone") { engine.inspectInterruptedCopies() }
                         .disabled(!engine.archiveReady || !engine.protectedDataAvailable || engine.pendant == nil)
                 }
@@ -337,15 +346,22 @@ private struct InterruptedCopiesView: View {
                     Text(engine.message)
                 } else if engine.phase == .receiving {
                     Text("A download is running. Keeper will check the saved pages again when it finishes.")
-                } else if engine.syncToVerifyCopies && engine.canSync {
+                } else if engine.lastUnresolvedCopyCheck != nil || engine.interruptedCopies?.copies.contains(.empty) == true ||
+                          engine.summary.recoveredPendingFiles > InterruptedCopyReview.limit {
+                    Text("Auto-free stays paused. You can still use Sync now on the Pendant screen after a repair.")
+                } else if engine.offerVerificationSync && engine.canSync {
                     Button("Sync and verify for Auto-free") {
-                        guard engine.syncToVerifyCopies, engine.canSync else { return }
+                        guard engine.offerVerificationSync, engine.canSync else { return }
                         engine.syncNow()
                     }
                 } else if let reason = engine.manualFreeBlock {
                     Text(reason)
                 }
                 if let notice = engine.storageFreeingNotice { Text(notice).font(.callout) }
+            }
+            if engine.exporting || (engine.protectedDataAvailable && engine.summary.recoveredPendingFiles > 0 &&
+                                    engine.interruptedCopies?.matchesAll != true) {
+                ArchiveBackupSection()
             }
         }
         .navigationTitle("Saved copies")
@@ -580,40 +596,7 @@ struct ArchiveTab: View {
 
                 KeeperSpeechLanguageSection()
 
-                Section {
-                    if engine.exporting {
-                        VStack(alignment: .leading, spacing: 6) {
-                            if let exp = engine.exportProgress, exp.total > 0 {
-                                ProgressView(value: Double(min(exp.completed, exp.total)), total: Double(exp.total))
-                                Text("\(exp.stage) \(exp.completed.formatted()) of \(exp.total.formatted()) pages")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                HStack {
-                                    ProgressView()
-                                    Text(engine.exportProgress?.stage ?? "Saving backup…")
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        Button("Cancel backup", role: .destructive) { engine.cancelExport() }
-                    } else {
-                        Button(exportLabel) {
-                            engine.exportArchive(documents: .documentsDirectory)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(engine.phase != .idle || engine.maintainingStorage || !engine.summary.canExport)
-                    }
-                    if let message = engine.exportMessage {
-                        Text(message)
-                            .font(.footnote)
-                            .foregroundStyle(message.hasPrefix("Export failed") ? Color.red : Color.secondary)
-                    }
-                } header: {
-                    Text("Backup & Export")
-                } footer: {
-                    Text("Saves a full copy of your recordings to Files › On My iPhone › \(KeeperAppName.display) › Exports.")
-                }
+                ArchiveBackupSection()
 
                 Section {
                     NavigationLink("AI settings") { AISettingsDestination() }
@@ -624,6 +607,47 @@ struct ArchiveTab: View {
             .navigationTitle("Archive")
             .refreshable { engine.refreshSummary() }
             .onAppear { engine.refreshSummary() }
+        }
+    }
+}
+
+private struct ArchiveBackupSection: View {
+    @Environment(SyncEngine.self) private var engine
+
+    var body: some View {
+        Section {
+            if engine.exporting {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let exp = engine.exportProgress, exp.total > 0 {
+                        ProgressView(value: Double(min(exp.completed, exp.total)), total: Double(exp.total))
+                        Text("\(exp.stage) \(exp.completed.formatted()) of \(exp.total.formatted()) pages")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        HStack {
+                            ProgressView()
+                            Text(engine.exportProgress?.stage ?? "Saving backup…")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Button("Cancel backup", role: .destructive) { engine.cancelExport() }
+            } else {
+                Button(exportLabel) {
+                    engine.exportArchive(documents: .documentsDirectory)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(engine.phase != .idle || engine.maintainingStorage || !engine.summary.canExport)
+            }
+            if let message = engine.exportMessage {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(message.hasPrefix("Export failed") ? Color.red : Color.secondary)
+            }
+        } header: {
+            Text("Backup & Export")
+        } footer: {
+            Text("Saves local recordings and interrupted files to Files › On My iPhone › \(KeeperAppName.display) › Exports. For audio moved to iCloud Drive, use Full backup with iCloud audio in Archive.")
         }
     }
 

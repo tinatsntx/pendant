@@ -1129,7 +1129,8 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
                      wrongRoute, noncanonical, Data(repeating: 0, count: 4_194_305)] {
             try data.write(to: item)
             let inspected = try archive.inspectPendingCopies(device: scope.device, epoch: scope.epoch)
-            XCTAssertEqual(inspected.filter { $0 == .unmatched || $0 == .inaccessible }.count, 1)
+            XCTAssertEqual(inspected.filter { $0 == .unmatched || $0 == .inaccessible || $0 == .empty }.count, 1)
+            XCTAssertEqual(inspected.contains(.empty), data.isEmpty)
             XCTAssertThrowsError(try plan([1000: raw]))
             expectEvidence()
             XCTAssertEqual(try Data(contentsOf: item), data)

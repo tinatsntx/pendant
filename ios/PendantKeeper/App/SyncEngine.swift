@@ -261,11 +261,29 @@ final class SyncEngine {
         return review
     }
 
+    /// Explain the last completed check, never predict the next radio result.
+    /// A new selection, a repair or another sync retires this message.
+    var lastUnresolvedCopyCheck: Date? {
+        guard let review = interruptedCopies, review.unresolvedAfterComparison,
+              let last = journal.history.last, last.isClean, last.peripheral == review.recorder,
+              last.id == automation?.state.interruptedMismatch else { return nil }
+        return last.finished
+    }
+
+    var copyCheckWithinLimit: Bool {
+        (1...InterruptedCopyReview.limit).contains(summary.recoveredPendingFiles)
+    }
+
+    var offerVerificationSync: Bool {
+        syncToVerifyCopies && copyCheckWithinLimit && lastUnresolvedCopyCheck == nil &&
+        interruptedCopies?.copies.contains(.empty) != true
+    }
+
     /// A direct local recheck is safe even during a long replay. Use the capture queue,
     /// without scheduling a sync, changing settings, or starting a maintenance job.
     func inspectInterruptedCopies() {
         guard !inspectingCopies, protectedDataAvailable, archiveReady, let library,
-              let recorder = pendant?.id, summary.recoveredPendingFiles > 0 else { return }
+              let recorder = pendant?.id, copyCheckWithinLimit else { return }
         inspectingCopies = true
         let generation = inspectionGeneration
         work.submit({ try KeeperFreeing.inspectCopies(archive: library.archive, recorder: recorder) }) { [weak self] result in
