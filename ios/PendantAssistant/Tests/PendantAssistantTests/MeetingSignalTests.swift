@@ -245,6 +245,11 @@ func concreteActionsRemainAvailable(_ line: String) {
 @Test(arguments: ["After the break we will finalize the forecast.",
                   "After the break we'll go over the headlines.",
                   "We’ll review the highlights after the break.",
+                  "After the break we'll show you the latest designs.",
+                  "We'll bring you the latest contract draft after the break.",
+                  "After the break we will show you the news feed redesign.",
+                  "We'll show you the forecast model after the break.",
+                  "After the break we'll show you the highlights of our proposal.",
                   "We'll meet our next guest at noon.",
                   "Stay tuned, we'll send the address tonight."])
 func workPlansStayPersonalEvenWithBackgroundSound(_ plan: String) {

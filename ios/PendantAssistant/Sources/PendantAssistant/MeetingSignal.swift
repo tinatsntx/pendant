@@ -134,12 +134,15 @@ public enum MeetingSignal {
                 line.contains(" we ll " + verb + " ") || line.contains(" we will " + verb + " ")
             }
         }
-        let addressingAudience = [" we ll show you ", " we will show you ", " we ll bring you ", " we will bring you "]
-            .contains(where: line.contains)
-        let broadcastTopic = [" the highlights ", " the forecast ", " the headlines ", " our coverage ",
-                              " more on this story ", " the latest ", " live footage ", " the news "]
-            .contains(where: line.contains)
-        return addressingAudience && broadcastTopic
+        guard [" we ll show you ", " we will show you ", " we ll bring you ", " we will bring you "]
+            .contains(where: line.contains) else { return false }
+        let topics = [" the highlights ", " the forecast ", " the headlines ", " our coverage ", " more on this story "]
+        if handoff {
+            return topics.contains(where: line.contains) || line.contains(" the latest updates ")
+        }
+        // “After the break” alone is weak evidence. “The forecast model”
+        // and “the highlights of our proposal” are ordinary work topics.
+        return topics.contains { line.hasSuffix($0) || line.hasSuffix($0 + "after the break ") }
     }
 
     /// Reject dangling auxiliaries, predictions and missing objects, including when the model rewrites them.
