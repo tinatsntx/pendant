@@ -121,10 +121,26 @@ public enum MeetingSignal {
         }
     }
 
+    /// A presenter promising the next segment is not making a personal
+    /// commitment. Check the sentence, so a separate reply can still count.
+    private static func hostAnnouncement(_ line: String) -> Bool {
+        guard line.contains(" we ll ") || line.contains(" we will "), !line.contains(" i ") else { return false }
+        if line.contains(" coming up next ") || line.contains(" stay tuned ") { return true }
+        // A break or a guest can also be part of an ordinary shared plan.
+        if line.contains(" our next guest ") {
+            return ["talk to", "talk with", "speak to", "welcome", "introduce", "meet", "be joined by"].contains { verb in
+                line.contains(" we ll " + verb + " ") || line.contains(" we will " + verb + " ")
+            }
+        }
+        return line.contains(" after the break ") &&
+            [" the highlights ", " the forecast ", " the headlines ", " our coverage ", " more on this story "]
+                .contains(where: line.contains)
+    }
+
     /// Reject dangling auxiliaries, predictions and missing objects, including when the model rewrites them.
     public static func hasActionDetail(_ text: String) -> Bool {
         let line = words(text)
-        if negated(line) || hasBackgroundCue(line) { return false }
+        if negated(line) || hasBackgroundCue(line) || hostAnnouncement(line) { return false }
         // Explanations of needs, predictions and stumbles are commonly misread as assignments.
         if [" need to be able to ", " need to know is ", " must be some ", " need to like "]
             .contains(where: line.contains) { return false }

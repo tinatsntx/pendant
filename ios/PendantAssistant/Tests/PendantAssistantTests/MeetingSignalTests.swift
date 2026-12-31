@@ -208,6 +208,40 @@ func concreteActionsRemainAvailable(_ line: String) {
     #expect(tv.supportsPlayback("Coming up next, an interview."))
 }
 
+@Test func hostAnnouncementsAreNotPersonalPromises() {
+    var music = MeetingSignal.SoundEvidence()
+    var tv = MeetingSignal.SoundEvidence()
+    for second in 0...1 {
+        music.observe("music", confidence: 0.97, second: second)
+        tv.observe("television", confidence: 0.97, second: second)
+    }
+    for announcement in ["Coming up next, we'll show you the highlights.",
+                         "After the break, we will talk to our next guest.",
+                         "We'll bring you the forecast after the break.",
+                         "Stay tuned, we’ll bring you the latest updates."] {
+        #expect(!MeetingSignal.commitment(announcement))
+        #expect(!MeetingSignal.isPersonalReply(announcement))
+        #expect(tv.supportsPlayback(announcement))
+        #expect(music.supportsPlayback(announcement))
+        #expect(TodoExtraction.extractive(sentence: announcement, passage: todoPassage(0, announcement),
+                                          timeZone: todoZone) == nil)
+    }
+    for personal in ["We’ll meet after the break.",
+                     "After the break we'll meet in the lobby.",
+                     "After the break we will talk to our manager.",
+                     "We'll show the buyers around after the break.",
+                     "We will pick up our next guest at the station.",
+                     "We’ll bring the food tonight.",
+                     "After the break I will call the office.",
+                     "Coming up next, we'll show you the highlights. I'll pick up the keys.",
+                     "Stay tuned. We’ll deliver the groceries tonight."] {
+        #expect(MeetingSignal.commitment(personal))
+        #expect(MeetingSignal.isPersonalReply(personal))
+        #expect(!tv.supportsPlayback(personal))
+        #expect(!music.supportsPlayback(personal))
+    }
+}
+
 @Test func personalPromisesAfterEverydayThanksReachCommitmentSearch() async throws {
     let world = AskWorld()
     world.index.add(askID(10), day: world.today, ["Thanks for watching the kids. I will pay you on Friday."])
