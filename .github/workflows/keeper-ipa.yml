@@ -7,20 +7,13 @@ run-name: "${{ github.event_name == 'pull_request' && format('TEST build for PR 
 # name "Pendant Keeper"), so every build is the same app. This workflow only checks that identity and stamps
 # the build number, commit and build time. Test builds also get the display name "PK TEST" after the check.
 #
-# Install only from a run on main, titled "Install: Pendant Keeper build <n>": open it, download the
+# Install only from a manual run on main, titled "Install: Pendant Keeper build <n>": open it, download the
 # "Pendant-Keeper-unsigned-ipa" artifact, unzip it in Files, and upload the extracted .ipa to Signulous.
-# Pull request runs (and manual runs on any other branch) only check that the IPA builds. They are titled
+# Manual runs on any other branch only check that the IPA builds. They are titled
 # "TEST build ... do not install", their artifact ends in "-TEST-do-not-install", the .ipa inside starts with
 # "TEST-do-not-install-", and the app shows as "PK TEST" on the home screen.
+# This workflow is manual only: pushes and pull requests must not start a macos-* runner.
 on:
-  push:
-    branches: [main]
-    paths: ['ios/**', '.github/workflows/keeper-ipa.yml']
-  # Pull requests get the same unsigned archive as a check that the app builds for iPhone and passes
-  # its networking checks (the Linux CI can't build the app). Their artifact is labelled do-not-install.
-  pull_request:
-    branches: [main]
-    paths: ['ios/**', '.github/workflows/keeper-ipa.yml']
   workflow_dispatch:
 
 permissions:
