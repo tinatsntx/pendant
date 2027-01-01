@@ -46,7 +46,8 @@ final class AutoSyncScheduler {
         /// An unsuccessful comparison after a real completed batch. This can only
         /// suppress a duplicate download. It never supplies evidence for freeing.
         var interruptedMismatch: UUID?
-        /// Historical display only. Never a storage or scheduling input.
+        /// For display and restoring ordinary clock maintenance only.
+        /// Never evidence for clearing pages or skipping downloads.
         var lastAutoFree: AutoFreeConfirmation?
         var storageFraction: Double?
         /// When `storageFraction` was last read from a correlated status reply. Nil for a value migrated from an
@@ -291,16 +292,37 @@ final class AutoSyncScheduler {
     /// page. Space automatic downloads from the actual completed batch, never
     /// from a status poll. This comparison is deliberately unavailable to the
     /// storage writer, which requires an exact live session match.
-    func deferFullReplay(_ live: SyncWindow, recorder: UUID, prior: SyncOutcome?, now: Date) -> Bool {
-        guard state.failures == 0, let prior, prior.peripheral == recorder, prior.isClean,
-              prior.needsCoverageReconciliation != true, prior.missingRanges?.isEmpty == true,
-              let start = prior.window, let stopSession = prior.fullWindowStopSession,
-              start.freePages == 0, start.count > 64, prior.received == start.count,
-              live.agreesWithOccupiedSlots, live.freePages == 0, live.totalPages == start.totalPages,
-              live.oldest == start.oldest, live.newest == start.newest,
-              start.session <= stopSession, stopSession <= live.session,
-              (0..<(24 * 3600)).contains(now.timeIntervalSince(prior.finished)) else { return false }
-        return true
+    func fullReplayDeferredUntil(_ live: SyncWindow, recorder: UUID, history: [SyncOutcome], now: Date) -> Date? {
+        func covered(_ current: SyncWindow, by prior: SyncOutcome) -> Bool {
+            guard prior.peripheral == recorder, prior.isClean,
+                  prior.needsCoverageReconciliation != true, prior.missingRanges?.isEmpty == true,
+                  let start = prior.window, let stop = prior.fullWindowStopSession else { return false }
+            return start.freePages == 0 && start.count > 64 && prior.received == start.count &&
+                current.agreesWithOccupiedSlots && current.freePages == 0 && current.totalPages == start.totalPages &&
+                current.oldest == start.oldest && current.newest == start.newest &&
+                start.session <= stop && stop <= current.session
+        }
+        guard state.failures == 0, let last = history.last, covered(live, by: last),
+              now >= last.finished else { return nil }
+        // A clean download does not prove that the storage check ran. A crash,
+        // lost link, changed session or missing unlock hint must be retryable.
+        // Only a recorded copy mismatch gets the longer pause. Otherwise use
+        // the persisted consecutive downloads of this range for 1/2/4 h waits.
+        var hours = 1
+        if state.interruptedMismatch == last.id {
+            hours = 24
+        } else {
+            var newer = last
+            for older in history.dropLast().reversed().prefix(2) {
+                guard let start = newer.window, covered(start, by: older),
+                      older.id != state.interruptedMismatch,
+                      (0..<86_400).contains(newer.started.timeIntervalSince(older.finished)) else { break }
+                hours *= 2
+                newer = older
+            }
+        }
+        let retry = last.finished.addingTimeInterval(TimeInterval(hours * 3600))
+        return now < retry ? retry : nil
     }
 
     /// When a completed batch could not resolve the same interrupted files, repeating

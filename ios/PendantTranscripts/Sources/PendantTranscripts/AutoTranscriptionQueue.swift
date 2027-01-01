@@ -385,6 +385,8 @@ public actor AutoTranscriptionQueue {
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
         let (work, coverage) = try await inventory(recordings, group: group)
         if let recentSince {
+            // Respect a full-disk pause even for the small status file. The
+            // next scan after space returns will refresh these counts.
             guard !(await store.isWaitingForSpace()) else { return }
             if work.isEmpty {
                 publish(servable: 0, ready: 0)
@@ -392,6 +394,12 @@ public actor AutoTranscriptionQueue {
                 return
             }
             if olderLimit <= 0, !work.contains(where: { $0.source.start.addingTimeInterval($0.source.duration) >= recentSince }) {
+                // A replay can consist entirely of older clips. Publish the
+                // inventory without claiming a speech run or spending a retry.
+                let cutoff = Date().addingTimeInterval(-Self.recentWindow)
+                let recent = work.filter { $0.source.start.addingTimeInterval($0.source.duration) >= cutoff }.count
+                try Task.checkCancellation()
+                try await store.updateQueuedCount(work.count, recent: recent, coverage: coverage)
                 return
             }
         }

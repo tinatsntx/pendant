@@ -280,8 +280,8 @@ final class SyncEngine {
         (1...InterruptedCopyReview.limit).contains(summary.recoveredPendingFiles)
     }
 
-    // Display only. A successful check keeps the recovery files in place.
-    // Never let their presence ask for an immediate repeat of a confirmed release.
+    // A successful check keeps the recovery files in place. Restore ordinary
+    // clock maintenance, but never use this receipt as permission to free space.
     private var confirmedAutoFree: AutoSyncScheduler.AutoFreeConfirmation?
     var lastConfirmedAutoFree: AutoSyncScheduler.AutoFreeConfirmation? {
         guard protectedDataAvailable, let result = confirmedAutoFree ?? automation?.state.lastAutoFree,
@@ -428,7 +428,7 @@ final class SyncEngine {
             return "Auto-free is paused. Keeper couldn’t finish updating the storage journal. Unlock this iPhone and check Archive."
         }
         if phase == .receiving && !sawUnresolvedFragment && !anomalyReported { return nil }
-        return "Auto-free paused because Keeper couldn’t verify the Bluetooth transfer. A complete, verified sync is needed before clearing space."
+        return "Keeper needs a complete, verified sync and a fresh Pendant check before Auto-free can clear space."
     }
 
     var verificationDownloadMessage: String? {
@@ -2996,7 +2996,7 @@ final class SyncEngine {
                 self.recordBluetoothDiagnostic(detail: finalMessage)
                 self.storageFreeingNotice = finalMessage
             } catch StorageFreeingError.noLongerEligible where self.backlogAutomatic && self.backlogSessionFreed == 0 {
-                finalMessage = "Auto-free paused. The fresh Pendant check didn’t match the completed sync. No pages were confirmed freed. Keep the Pendant nearby and this iPhone unlocked for a verification sync."
+                finalMessage = "Auto-free paused. The fresh Pendant check didn’t match the completed sync. No pages were confirmed freed. To retry now, sync manually with the Pendant nearby and this iPhone unlocked."
                 self.recordBluetoothDiagnostic(detail: finalMessage)
                 self.storageFreeingNotice = finalMessage
             } catch StorageFreeingError.unsafePage(let page), StorageFreeingError.missingPage(let page) {
@@ -3878,12 +3878,16 @@ final class SyncEngine {
            !sawUnresolvedFragment, !anomalyReported, !reconciliationBlocked, radio.unfinishedMessages.isEmpty,
            !ioFaulted, !diskFull, !summary.hasNonPendingEvidence,
            let prior = journal.history.last,
-           automation?.deferFullReplay(SyncWindow(state), recorder: target, prior: prior, now: receivedAt) == true,
+           let retry = automation?.fullReplayDeferredUntil(SyncWindow(state), recorder: target,
+                                                            history: journal.history, now: receivedAt),
            automation?.state.interruptedMismatch != prior.id || !protectedDataAvailable ||
                interruptedCopies?.unresolvedAfterComparison == true {
             skippedRecent = true
             recordBluetoothDiagnostic(detail: "Full Pendant range unchanged. Status only, no download or storage write.")
-            end("The Pendant is full. All \(prior.received.formatted()) pages were already saved. Keeper checked for changes without downloading them again. No space was freed during this check.")
+            let next = automation?.state.interruptedMismatch == prior.id
+                ? "Open Check saved copies for details."
+                : "Keeper can retry automatically after \(retry.formatted(date: .abbreviated, time: .shortened)). Sync manually while unlocked to try sooner."
+            end("The Pendant is full. All \(prior.received.formatted()) pages were already saved. No space was freed during this check. \(next)")
             return
         }
         // A fresh, correlated downloads-off status is required even when we don't need a batch.
@@ -3931,7 +3935,7 @@ final class SyncEngine {
             // interrupted save. An unexpected clock payload otherwise poisons
             // the whole download, including its hold and its local speech pass.
             let verifyingBacklog = usesBacklogAutoFree && SyncWindow(state).count > 64 &&
-                (state.freePages == 0 || summary.recoveredPendingFiles > 0)
+                (state.freePages == 0 || (summary.recoveredPendingFiles > 0 && !lastAutoFreeKeptTail))
             if !skipClock, !verifyingBacklog, clockAttempt != connection {
                 self.updateClockOnce { [weak self] in
                     self?.prepareDownload(readiness, state: state, target: target, receivedAt: receivedAt, generation: generation)

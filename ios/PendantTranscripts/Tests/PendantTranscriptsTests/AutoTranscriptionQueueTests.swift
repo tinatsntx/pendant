@@ -83,6 +83,50 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     #expect(growth.group.retryLimit == 0)
 }
 
+@Test func replayOfOlderAudioUpdatesCountsWithoutStartingSpeech() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let all = [recording("old", 1), recording("other", 2)]
+    let group = TranscriptionGroup(id: UUID(), recordingIDs: ["old"])
+    try await queue.run(all, deadline: .now + 30, recentSince: .now - 3600, group: group, exportWAV: wave)
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.coverage?.groupID == group.id)
+    #expect(status.coverage?.library.queued == 2)
+    #expect(status.coverage?.group.queued == 1)
+    #expect(status.queuedCount == 2 && status.recentQueuedCount == 0)
+    #expect(status.lastRun == nil && status.cursor == nil && status.attempts == nil)
+    #expect(await speech.calls.isEmpty)
+}
+
+@Test func interruptedFinalChargingAttemptDoesNotCountAsTranscribed() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let all = [recording("clip", 10)]
+    let group = TranscriptionGroup(id: UUID(), recordingIDs: ["clip"])
+    for _ in 1...2 {
+        await speech.fail("clip")
+        try await queue.run(all, deadline: .now + 30, group: group, exportWAV: wave)
+    }
+    await #expect(throws: CancellationError.self) {
+        try await queue.run(all, deadline: .now + 30, group: group,
+                            exportWAV: { _ in throw CancellationError() })
+    }
+    let reopened = try TranscriptStore(directory: root)
+    let status = try await reopened.autoTranscriptionStatus()
+    let coverage = try #require(status.coverage)
+    #expect(coverage.groupID == group.id)
+    #expect(coverage.group == coverage.library)
+    #expect(coverage.group.total == 1 && coverage.group.retryLimit == 1)
+    #expect(coverage.group.saved == 0 && status.queuedCount == 0)
+    #expect(try await reopened.transcript(for: "clip") == nil)
+}
+
 @Test func aThirdAttemptOnlyCountsASavedClipAfterCommit() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

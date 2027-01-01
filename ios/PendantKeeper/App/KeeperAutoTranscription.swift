@@ -4,9 +4,9 @@ import Observation
 /// The range is only a filter for displaying counts. Older recording sessions
 /// can occur within a single download. An open newest page is not part of it.
 extension SyncOutcome {
-    func includesAudio(device: String, first: UInt32, last: UInt32) -> Bool {
+    func includesAudio(device: String, session: UInt32, first: UInt32, last: UInt32) -> Bool {
         guard isClean, peripheral?.uuidString == device, let window, received == window.count,
-              let stored = window.stored, first <= last else { return false }
+              let stored = window.stored, first <= last, session <= window.session else { return false }
         return last >= stored.first && first <= stored.last
     }
 }
@@ -478,7 +478,8 @@ final class KeeperAutoTranscription {
     private func downloadGroup(in snapshot: RecordingIndex.Snapshot) -> TranscriptionGroup? {
         guard let download = lastDownload(), download.isClean else { return nil }
         let members = snapshot.recordings.lazy.filter {
-            download.includesAudio(device: $0.scope.device, first: $0.firstIndex, last: $0.lastIndex)
+            download.includesAudio(device: $0.scope.device, session: $0.scope.session,
+                                   first: $0.firstIndex, last: $0.lastIndex)
         }
         // The queue counts only listed recordings, even when the same pages
         // were saved twice under different Bluetooth identifiers.
