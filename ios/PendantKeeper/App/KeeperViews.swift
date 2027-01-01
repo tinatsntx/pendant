@@ -1,3 +1,4 @@
+import PendantTranscripts
 import PendantTranscriptsUI
 import SwiftUI
 
@@ -107,6 +108,9 @@ struct SyncTab: View {
                     if let progress = engine.displayedProgress, engine.phase != .idle || progress.received > 0 {
                         ProgressRows(progress: progress, running: engine.phase != .idle)
                     }
+                    if let message = engine.verificationDownloadMessage {
+                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                    }
                     if let freeing = engine.backlogFreeingProgress {
                         VStack(alignment: .leading, spacing: 6) {
                             ProgressView(value: Double(min(freeing.freed, max(1, freeing.target))), total: Double(max(1, freeing.target)))
@@ -175,6 +179,8 @@ struct SyncTab: View {
                     ArchiveRetryButton()
                 }
 
+                if engine.summary.pages > 0 { SyncSpeechSection() }
+
                 if let last = engine.lastOutcome {
                     Section("Last sync") {
                         LabeledContent("Finished", value: last.finished.formatted(date: .abbreviated, time: .shortened))
@@ -233,17 +239,30 @@ struct SyncTab: View {
                         } message: {
                             Text("After a complete sync, Keeper checks the recordings saved on this iPhone before clearing older pages from your Pendant. It keeps at least the newest 64 pages. If your iPhone locks, Keeper can check again after unlock.")
                         }
+                        if let last = engine.lastConfirmedAutoFree {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Last confirmed Auto-free").font(.subheadline.bold())
+                                Text("\(last.freed.formatted()) pages freed · \(last.remaining.formatted()) left on the Pendant")
+                                    .monospacedDigit()
+                                Text(last.confirmedAt.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
                         if engine.autoFreeWaitingForUnlock {
                             Text("Auto-free is waiting to recheck your saved recordings. Keep your Pendant nearby when you unlock your iPhone.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
-                        if engine.summary.recoveredPendingFiles > 0 {
+                        if engine.summary.recoveredPendingFiles > 0 && engine.phase != .idle {
                             InterruptedCopiesLink()
                         } else if let notice = engine.autoFreeEvidenceNotice, engine.phase != .idle {
                             Label(notice, systemImage: "exclamationmark.triangle")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
+                        }
+                        if engine.autoFreeAfterSync, engine.phase == .idle, !engine.autoFreeWaitingForUnlock,
+                           let notice = engine.storageNoticeForDisplay, !engine.syncStatusMessage.contains(notice) {
+                            Text(notice).font(.footnote).foregroundStyle(.secondary)
                         }
                         Toggle("Reopen reminder", isOn: Binding(
                             get: { auto.state.reopenReminderEnabled == true }, set: { auto.setReopenReminderEnabled($0) }))
@@ -263,6 +282,93 @@ struct SyncTab: View {
                 }
             }
             .navigationTitle(KeeperAppName.display)
+        }
+    }
+}
+
+/// Counts belong to listed clips, not flash pages. Never carry the previous
+/// download's group over to a new batch while its recording scan catches up.
+private struct SyncSpeechSection: View {
+    @Environment(SyncEngine.self) private var engine
+    @Environment(KeeperAutomation.self) private var automation
+    @Environment(\.scenePhase) private var scene
+    @State private var progress: SpeechProgress?
+
+    private var store: TranscriptStore? {
+        guard scene == .active, engine.protectedDataAvailable, KeeperMedia.isUnlocked else { return nil }
+        return automation.media?.transcripts
+    }
+
+    var body: some View {
+        Section("Transcription") {
+            if !engine.protectedDataAvailable {
+                Label("Unlock this iPhone to check transcription.", systemImage: "lock")
+            } else if !engine.recordingDatesComplete {
+                Text("Keeper is checking recording dates before counting clips.")
+            } else if store == nil {
+                Text("Transcript counts are unavailable until the recording library opens.")
+            } else {
+                if let counts = progress?.counts(for: engine.speechDownload) {
+                    coverage(counts, title: "Last download")
+                } else if engine.speechDownload != nil {
+                    Text("Waiting for the next clip count for this download.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if let counts = progress?.library {
+                    coverage(counts, title: "All recordings at last check")
+                } else if let progress {
+                    Text("\(progress.queued.formatted()) clips waiting at the last check")
+                }
+                if let saved = progress?.lastSave {
+                    LabeledContent("Last auto-save", value: saved.formatted(date: .abbreviated, time: .standard))
+                }
+                if automation.recentRunning, let status = automation.recentStatus {
+                    HStack { ProgressView().controlSize(.small); Text(status) }
+                } else if progress?.engineUnavailable == true, (progress?.queued ?? 0) > 0 {
+                    Label("Speech recognition is unavailable. Open Today to check speech setup.", systemImage: "waveform.slash")
+                } else if automation.problem != nil || (progress?.hadFailure == true && (progress?.queued ?? 0) > 0) {
+                    Text("Some clips couldn’t be transcribed. Open Today for details.")
+                } else if (progress?.queued ?? 0) > 0 {
+                    Text(automation.speechAccess(engine) == .betweenClips
+                         ? "Transcription will resume after the sync or storage check."
+                         : "Keeper works on saved clips automatically. Open Today to follow progress.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else if progress?.library == nil {
+                    Text("Waiting for the first transcript count.").foregroundStyle(.secondary)
+                }
+                if let progress, progress.queued > 0, !progress.engineUnavailable, !automation.recentRunning,
+                   automation.speechAccess(engine) == .ready {
+                    Button("Resume transcription") {
+                        guard !automation.recentRunning, automation.speechAccess(engine) == .ready else { return }
+                        automation.retryRecent()
+                    }
+                }
+            }
+        }
+        .task(id: store.map(ObjectIdentifier.init)) {
+            progress = nil
+            guard let store else { return }
+            for await _ in await store.updates() {
+                guard !Task.isCancelled, self.store === store else { return }
+                let current = await automation.speechProgress()
+                guard !Task.isCancelled, self.store === store else { return }
+                progress = current
+            }
+        }
+    }
+
+    private func coverage(_ counts: SpeechProgress.Counts, title: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.subheadline.bold())
+            if counts.total > 0 {
+                Text("\(counts.saved.formatted()) of \(counts.total.formatted()) clips have saved transcripts")
+                    .monospacedDigit()
+                if counts.saved != counts.total {
+                    Text(counts.detail).font(.footnote).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("No listed audio clips in this count.").foregroundStyle(.secondary)
+            }
         }
     }
 }
@@ -346,7 +452,9 @@ private struct InterruptedCopiesView: View {
                 } else if engine.isFreeingBacklog {
                     Text(engine.message)
                 } else if engine.phase == .receiving {
-                    Text("A download is running. Keeper will check the saved pages again when it finishes.")
+                    Text(engine.verificationDownloadMessage ?? "Keeper is downloading pages from the Pendant.")
+                } else if engine.lastAutoFreeKeptTail {
+                    Label("The last storage check verified the files and left the newest 64 pages on the Pendant.", systemImage: "checkmark.circle")
                 } else if engine.lastUnresolvedCopyCheck != nil || engine.interruptedCopies?.requiresLocalRepair == true ||
                           engine.summary.recoveredPendingFiles > InterruptedCopyReview.limit {
                     Text("Auto-free stays paused. You can still use Sync now on the Pendant screen after a repair.")
@@ -358,7 +466,9 @@ private struct InterruptedCopiesView: View {
                 } else if let reason = engine.manualFreeBlock {
                     Text(reason)
                 }
-                if let notice = engine.storageFreeingNotice { Text(notice).font(.callout) }
+                if let notice = engine.storageNoticeForDisplay, engine.phase == .idle, !engine.autoFreeWaitingForUnlock {
+                    Text(notice).font(.callout)
+                }
             }
             if engine.exporting || (engine.protectedDataAvailable && engine.summary.recoveredPendingFiles > 0 &&
                                     engine.interruptedCopies?.matchesAll != true) {
@@ -466,11 +576,6 @@ struct ArchiveTab: View {
     @Environment(KeeperAutomation.self) private var automation
     @AppStorage("keeper.transcription.minimumDurationSeconds") private var minTranscriptionSeconds: Double = 0
 
-    private var skippedFileCount: Int {
-        engine.summary.unverifiedFiles + engine.summary.conflictFiles +
-            engine.summary.quarantinedFiles + engine.summary.recoveredPendingFiles
-    }
-
     var body: some View {
         NavigationStack {
             List {
@@ -517,11 +622,12 @@ struct ArchiveTab: View {
                                        canStartTrial: engine.canStartStorageTrial,
                                        canFreeBacklog: engine.canFreeArchivedBacklog,
                                        manualFreeBlock: engine.manualFreeBlock,
+                                       matchedCopies: engine.interruptedCopies?.matchesAll == true && !engine.summary.hasNonPendingEvidence,
                                        isFreeingBacklog: engine.isFreeingBacklog,
                                        backlogFreed: engine.backlogFreeingProgress?.freed,
                                        backlogTarget: engine.backlogFreeingProgress?.target,
                                        backlogPercentFree: engine.backlogFreeingProgress?.percentFree,
-                                       notice: engine.storageFreeingNotice,
+                                       notice: engine.storageNoticeForDisplay,
                                        setAutoFree: engine.setAutoFreeAfterSync,
                                        setAutomatic: engine.setAutomaticStorageFreeing,
                                        startTrial: engine.startStorageTrial,
@@ -534,12 +640,12 @@ struct ArchiveTab: View {
                     }
                 }
 
-                if engine.summary.hasEvidence {
+                if engine.summary.hasNonPendingEvidence {
                     Section {
                         NavigationLink {
                             EvidenceReviewView()
                         } label: {
-                            LabeledContent("Review skipped files", value: skippedFileCount.formatted())
+                            LabeledContent("Review skipped files", value: engine.summary.skippedFileCount.formatted())
                         }
                     } header: {
                         Text("Skipped files")
@@ -741,7 +847,9 @@ private struct EvidenceReviewView: View {
                 LabeledContent("Unverified packets", value: (review?.unverifiedCount ?? engine.summary.unverifiedFiles).formatted())
                 LabeledContent("Differing copies", value: (review?.conflictCount ?? engine.summary.conflictFiles).formatted())
                 LabeledContent("Quarantined", value: (review?.quarantineCount ?? engine.summary.quarantinedFiles).formatted())
-                LabeledContent("Interrupted writes", value: (review?.pendingCount ?? engine.summary.recoveredPendingFiles).formatted())
+                if engine.summary.recoveredPendingFiles > 0 {
+                    LabeledContent("Separate interrupted saves", value: (review?.pendingCount ?? engine.summary.recoveredPendingFiles).formatted())
+                }
             }
 
             if let review, !review.groups.isEmpty {

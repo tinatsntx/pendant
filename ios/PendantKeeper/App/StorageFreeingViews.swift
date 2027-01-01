@@ -12,6 +12,7 @@ struct StorageFreeingSettings: View {
     let canStartTrial: Bool
     let canFreeBacklog: Bool
     let manualFreeBlock: String?
+    let matchedCopies: Bool
     let isFreeingBacklog: Bool
     let backlogFreed: Int?
     let backlogTarget: Int?
@@ -25,14 +26,6 @@ struct StorageFreeingSettings: View {
     @State private var confirming = false
     @State private var confirmingBacklog = false
     @State private var confirmingAutoFree = false
-
-    private var visibleNotice: String? {
-        guard let notice, !notice.isEmpty else { return nil }
-        if autoFreeAfterSync && !hasPassedTrial && !pending && notice.contains("Run the first storage-free trial again") {
-            return nil
-        }
-        return notice
-    }
 
     var body: some View {
         Section {
@@ -53,7 +46,7 @@ struct StorageFreeingSettings: View {
                 }
                 Button("Stop freeing", role: .destructive, action: stopBacklogFree)
             } else if let manualFreeBlock {
-                Label(manualFreeBlock, systemImage: "exclamationmark.triangle").font(.footnote)
+                Label(manualFreeBlock, systemImage: matchedCopies ? "info.circle" : "exclamationmark.triangle").font(.footnote)
                 Text("Use Sync on the Pendant tab to check for new recordings.").font(.footnote)
             } else {
                 Button("Free space on Pendant") { confirmingBacklog = true }
@@ -94,8 +87,8 @@ struct StorageFreeingSettings: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            if let visibleNotice {
-                Text(visibleNotice)
+            if let notice {
+                Text(notice)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

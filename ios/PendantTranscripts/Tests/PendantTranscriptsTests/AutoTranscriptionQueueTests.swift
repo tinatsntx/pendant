@@ -31,6 +31,127 @@ private func recording(_ id: String, _ time: Double, _ duration: Double = 1,
 
 private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWithPath: "/synthetic.wav") }
 
+@Test func downloadCountsFollowSavedRevisionsAndDoNotChangeQueueOrder() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data(#"{"queuedCount":8}"#.utf8).write(to: root.appending(path: "auto-transcription.json"))
+    let store = try TranscriptStore(directory: root)
+    #expect(try await store.autoTranscriptionStatus().coverage == nil)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech, minimumDuration: { 2 }) { nil }
+    let group = TranscriptionGroup(id: UUID(), recordingIDs: ["ready", "small", "cloud", "bad", "unlisted"])
+    let all = [recording("other", 1, 3), recording("ready", 2, 3), recording("bad", 3, 3),
+               recording("small", 4, 1),
+               TranscriptionRecording(id: "cloud", start: .now, duration: 8, revision: "a", inICloudDrive: true)]
+    #expect(try await queue.refresh(all, group: group) == 3)
+    let initial = try #require(try await store.autoTranscriptionStatus().coverage)
+    #expect(initial.library.total == 5)
+    #expect(initial.groupID == group.id)
+    #expect(initial.group.total == 4)
+    #expect(initial.group.queued == 2)
+    #expect(initial.group.inCloud == 1)
+    #expect(initial.group.tooShort == 1)
+    #expect(initial.group.saved == 0)
+    for _ in 1...3 {
+        await speech.fail("bad")
+        try await queue.run(all, deadline: .now + 30, group: group, exportWAV: wave)
+    }
+    #expect(await speech.calls == ["other", "ready", "bad", "bad", "bad"])
+    let checked = try await store.autoTranscriptionStatus()
+    let saved = try #require(checked.coverage)
+    #expect(saved.library.total == 5)
+    #expect(saved.library.saved == 2)
+    #expect(saved.library.queued == checked.queuedCount)
+    #expect(saved.group.saved == 1)
+    #expect(saved.group.queued == 0)
+    #expect(saved.group.retryLimit == 1)
+    #expect(try await store.transcript(for: "ready") != nil)
+    #expect(try await store.transcript(for: "bad") == nil)
+    // Another all-replay download must get its own counts even if waiting is unchanged.
+    let next = TranscriptionGroup(id: UUID(), recordingIDs: ["ready"])
+    #expect(try await queue.refresh(all, group: next) == 0)
+    let reopened = try TranscriptStore(directory: root)
+    let replay = try #require(try await reopened.autoTranscriptionStatus().coverage)
+    #expect(replay.groupID == next.id)
+    #expect(replay.group.total == 1)
+    #expect(replay.group.saved == 1)
+    let changed = [recording("ready", 2, 4, "b"), recording("bad", 3, 4, "b")]
+    #expect(try await queue.refresh(changed, group: group) == 2)
+    let growth = try #require(try await store.autoTranscriptionStatus().coverage)
+    #expect(growth.group.saved == 0)
+    #expect(growth.group.queued == 2)
+    #expect(growth.group.retryLimit == 0)
+}
+
+@Test func replayOfOlderAudioUpdatesCountsWithoutStartingSpeech() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let all = [recording("old", 1), recording("other", 2)]
+    let group = TranscriptionGroup(id: UUID(), recordingIDs: ["old"])
+    try await queue.run(all, deadline: .now + 30, recentSince: .now - 3600, group: group, exportWAV: wave)
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.coverage?.groupID == group.id)
+    #expect(status.coverage?.library.queued == 2)
+    #expect(status.coverage?.group.queued == 1)
+    #expect(status.queuedCount == 2 && status.recentQueuedCount == 0)
+    #expect(status.lastRun == nil && status.cursor == nil && status.attempts == nil)
+    #expect(await speech.calls.isEmpty)
+}
+
+@Test func interruptedFinalChargingAttemptDoesNotCountAsTranscribed() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let all = [recording("clip", 10)]
+    let group = TranscriptionGroup(id: UUID(), recordingIDs: ["clip"])
+    for _ in 1...2 {
+        await speech.fail("clip")
+        try await queue.run(all, deadline: .now + 30, group: group, exportWAV: wave)
+    }
+    await #expect(throws: CancellationError.self) {
+        try await queue.run(all, deadline: .now + 30, group: group,
+                            exportWAV: { _ in throw CancellationError() })
+    }
+    let reopened = try TranscriptStore(directory: root)
+    let status = try await reopened.autoTranscriptionStatus()
+    let coverage = try #require(status.coverage)
+    #expect(coverage.groupID == group.id)
+    #expect(coverage.group == coverage.library)
+    #expect(coverage.group.total == 1 && coverage.group.retryLimit == 1)
+    #expect(coverage.group.saved == 0 && status.queuedCount == 0)
+    #expect(try await reopened.transcript(for: "clip") == nil)
+}
+
+@Test func aThirdAttemptOnlyCountsASavedClipAfterCommit() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let group = TranscriptionGroup(id: UUID(), recordingIDs: ["clip"])
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let all = [recording("clip", 10)]
+    for _ in 1...2 {
+        await speech.fail("clip")
+        try await queue.run(all, deadline: .now + 30, group: group, exportWAV: wave)
+        #expect(try await store.autoTranscriptionStatus().coverage?.group.queued == 1)
+    }
+    try await queue.run(all, deadline: .now + 30, group: group, exportWAV: wave)
+    let done = try #require(try await store.autoTranscriptionStatus().coverage)
+    #expect(done.group.total == 1)
+    #expect(done.group.saved == 1)
+    #expect(done.group.retryLimit == 0)
+    #expect(done.group.queued == 0)
+    #expect(done.library == done.group)
+    try await queue.run(all, deadline: .now + 30, recentSince: .distantPast, group: group, exportWAV: wave)
+    #expect(try await store.autoTranscriptionStatus().coverage == done)
+    #expect(await speech.calls.count == 3)
+}
+
 @Test func playbackInspectionOnlyReceivesSuccessfullyCommittedLocalSpeech() async throws {
     actor Observed {
         var ids: [String] = []
@@ -864,6 +985,12 @@ private final class FullAfterWrites: @unchecked Sendable {
     #expect(await queue.servableCount == 1)
     #expect(await store.isWaitingForSpace())
     #expect(try await !queue.needsCharging())
+    // A different download with identical counts is display-only. The
+    // checkpoint still throws on every write, so this must not hit the disk.
+    let replay = TranscriptionGroup(id: UUID(), recordingIDs: ["english"])
+    #expect(try await queue.refresh([spanish, recording("english", 2)], group: replay) == 2)
+    #expect(try await store.autoTranscriptionStatus().coverage?.groupID == nil)
+    #expect(await store.isWaitingForSpace())
     space.value += TranscriptStore.retryGrowth
     #expect(await !store.isWaitingForSpace())
     #expect(try await store.autoTranscriptionStatus().queuedCount == 2)

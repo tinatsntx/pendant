@@ -198,6 +198,7 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         // Phase 4b-2: a tap on a recap alert, including one that launched Keeper, opens its entry on Today. Other
         // alerts' taps open Keeper as before. Set before launch finishes, so the launching tap is delivered.
         KeeperRecapAlerts.routeTaps(to: self)
+        automation.lastDownload = { [weak engine] in engine?.speechDownload }
         engine.onArchiveNeedsScheduling = automation.schedule(in:)
         engine.onKeepScreenAwakeChanged = { [weak self] active in
             self?.setEngineKeepAwake(active)

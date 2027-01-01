@@ -30,7 +30,10 @@ struct ArchiveSummary: Equatable {
     var interruptedReview: InterruptedCopyReview?
     var hasOnlyReceipts = false
     var state = "Checking the recording archive…"
-    var hasNonPendingEvidence: Bool { unverifiedFiles + conflictFiles + quarantinedFiles > 0 }
+    // Interrupted writes have a separate comparison. They are preserved
+    // even when matched and are never part of Clear skipped files.
+    var skippedFileCount: Int { unverifiedFiles + conflictFiles + quarantinedFiles }
+    var hasNonPendingEvidence: Bool { skippedFileCount > 0 }
     var hasEvidence: Bool { hasNonPendingEvidence || recoveredPendingFiles > 0 }
     var canExport: Bool { pages > 0 || hasEvidence || hasOnlyReceipts }
 }

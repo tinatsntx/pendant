@@ -53,6 +53,41 @@ public struct TranscriptionRecording: Sendable {
     }
 }
 
+/// A display-only subset of the listed clips, such as the last download.
+/// Membership never changes recognition, priority, retries or storage policy.
+public struct TranscriptionGroup: Sendable {
+    let id: UUID
+    let recordingIDs: Set<String>
+
+    public init(id: UUID, recordingIDs: Set<String>) {
+        self.id = id
+        self.recordingIDs = recordingIDs
+    }
+}
+
+/// Count matching source revisions during the normal queue pass. No transcript
+/// text, recording identifiers or file paths are needed in this summary.
+public struct TranscriptionCounts: Codable, Equatable, Sendable {
+    public internal(set) var saved = 0
+    public internal(set) var queued = 0
+    public internal(set) var inCloud = 0
+    public internal(set) var tooShort = 0
+    public internal(set) var retryLimit = 0
+    public var total: Int { saved + queued + inCloud + tooShort + retryLimit }
+}
+
+public struct TranscriptionCoverage: Codable, Equatable, Sendable {
+    public internal(set) var library = TranscriptionCounts()
+    public let groupID: UUID?
+    public internal(set) var group = TranscriptionCounts()
+
+    fileprivate mutating func count(_ field: WritableKeyPath<TranscriptionCounts, Int>,
+                                    inGroup: Bool, by delta: Int = 1) {
+        library[keyPath: field] += delta
+        if inGroup { group[keyPath: field] += delta }
+    }
+}
+
 public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
     struct Cursor: Codable, Equatable, Sendable {
         let start: Date
@@ -79,6 +114,8 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
         return prior.count
     }
     public internal(set) var queuedCount = 0
+    /// Nil until a queue pass made by a build which counts saved revisions.
+    public internal(set) var coverage: TranscriptionCoverage?
     public internal(set) var recentQueuedCount: Int?
     public internal(set) var lastTranscribedAt: Date?
     /// May be days older than the time an automatic backlog save finished.
@@ -161,7 +198,7 @@ public actor AutoTranscriptionQueue {
     /// The newest recordings a refresh was asked about while a run owned the counts. The run's engine
     /// snapshot predates that request (an engine may have been installed since), so the run refreshes
     /// again with them when it ends.
-    private var refreshAfterRun: [TranscriptionRecording]?
+    private var refreshAfterRun: (recordings: [TranscriptionRecording], group: TranscriptionGroup?)?
 
     public init(store: TranscriptStore, transcriber: any Transcriber,
                 minimumDuration: @escaping @Sendable () -> TimeInterval = { 0 },
@@ -198,28 +235,47 @@ public actor AutoTranscriptionQueue {
 
     /// Each entry describes one distinct recording in the same immutable index snapshot.
     public func pending(in recordings: [TranscriptionRecording]) async throws -> [TranscriptionRecording] {
+        try await inventory(recordings, group: nil).work
+    }
+
+    private func inventory(_ recordings: [TranscriptionRecording], group: TranscriptionGroup?) async throws
+        -> (work: [TranscriptionRecording], coverage: TranscriptionCoverage) {
         let saved = try await store.indexedRevisions()
         let status = try await store.autoTranscriptionStatus()
         let floor = max(0, minimumDuration())
+        var coverage = TranscriptionCoverage(groupID: group?.id)
         let eligible = recordings.filter { recording in
-            guard !recording.inICloudDrive, recording.source.duration >= floor,
-                  saved[recording.id]?.recognitionInput != recording.source.recognitionInput else { return false }
+            let member = group?.recordingIDs.contains(recording.id) == true
+            if saved[recording.id]?.recognitionInput == recording.source.recognitionInput {
+                coverage.count(\.saved, inGroup: member)
+                return false
+            }
+            if recording.inICloudDrive {
+                coverage.count(\.inCloud, inGroup: member)
+                return false
+            }
+            guard recording.source.duration >= floor else {
+                coverage.count(\.tooShort, inGroup: member)
+                return false
+            }
             let prior = status.attempts?[recording.id]
-            return prior?.revision != recording.source.recognitionInput || (prior?.count ?? 0) < Self.attemptLimit
+            let ready = prior?.revision != recording.source.recognitionInput || (prior?.count ?? 0) < Self.attemptLimit
+            coverage.count(ready ? \.queued : \.retryLimit, inGroup: member)
+            return ready
         }.sorted { ($0.source.start, $0.id) < ($1.source.start, $1.id) }
         guard let cursor = status.cursor,
               let split = eligible.firstIndex(where: { ($0.source.start, $0.id) > (cursor.start, cursor.id) })
-        else { return eligible }
-        return Array(eligible[split...] + eligible[..<split])
+        else { return (eligible, coverage) }
+        return (Array(eligible[split...] + eligible[..<split]), coverage)
     }
 
     /// Refresh the displayed backlog after a sync, without starting recognition.
     @discardableResult
-    public func refresh(_ recordings: [TranscriptionRecording]) async throws -> Int {
+    public func refresh(_ recordings: [TranscriptionRecording], group: TranscriptionGroup? = nil) async throws -> Int {
         countEpoch += 1
         let epoch = countEpoch
-        if running { refreshAfterRun = recordings }
-        let work = try await pending(in: recordings)
+        if running { refreshAfterRun = (recordings, group) }
+        let (work, coverage) = try await inventory(recordings, group: group)
         let servable = try await servable(work)
         try Task.checkCancellation()
         // A newer refresh or run has fresher counts; this one's snapshot is stale.
@@ -227,7 +283,7 @@ public actor AutoTranscriptionQueue {
         publish(servable: servable.servable, ready: servable.ready, deferred: servable.deferred)
         let cutoff = Date().addingTimeInterval(-Self.recentWindow)
         let recent = work.filter { $0.source.start.addingTimeInterval($0.source.duration) >= cutoff }
-        try await store.updateQueuedCount(work.count, recent: recent.count)
+        try await store.updateQueuedCount(work.count, recent: recent.count, coverage: coverage)
         return work.count
     }
 
@@ -276,6 +332,7 @@ public actor AutoTranscriptionQueue {
     /// Counts, retry limits and the charging cursor still describe the full archive.
     public func run(_ recordings: [TranscriptionRecording], deadline: Date, recentSince: Date? = nil,
                     olderLimit: Int = 0, chargingPrioritySince: Date? = nil,
+                    group: TranscriptionGroup? = nil,
                     recoverOneDeferred: Bool = false,
                     beforeChargingBacklog: @escaping @Sendable () async throws -> Void = {},
                     mayStartClip: @escaping @Sendable () async -> Bool = { true },
@@ -289,7 +346,7 @@ public actor AutoTranscriptionQueue {
         refreshAfterRun = nil
         do {
             try await withTranscriptionDeadline(deadline) {
-                try await self.process(recordings, recentSince: recentSince, olderLimit: olderLimit,
+                try await self.process(recordings, group: group, recentSince: recentSince, olderLimit: olderLimit,
                                        chargingPrioritySince: chargingPrioritySince, recoverOneDeferred: recoverOneDeferred,
                                        beforeChargingBacklog: beforeChargingBacklog,
                                        mayStartClip: mayStartClip, didSaveClip: didSaveClip, afterCommit: afterCommit, exportWAV: exportWAV)
@@ -303,7 +360,7 @@ public actor AutoTranscriptionQueue {
                 hasReadySpeech = false
                 hasDeferredSpeech = false
                 temporaryRetryAt = nil
-                _ = try? await refresh(latest)
+                _ = try? await refresh(latest.recordings, group: latest.group)
             }
             throw error
         }
@@ -316,25 +373,33 @@ public actor AutoTranscriptionQueue {
             hasReadySpeech = false
             hasDeferredSpeech = false
             temporaryRetryAt = nil
-            try await refresh(latest)
+            try await refresh(latest.recordings, group: latest.group)
         }
     }
 
-    private func process(_ recordings: [TranscriptionRecording], recentSince: Date?, olderLimit: Int,
+    private func process(_ recordings: [TranscriptionRecording], group: TranscriptionGroup?, recentSince: Date?, olderLimit: Int,
                          chargingPrioritySince: Date?, recoverOneDeferred: Bool,
                          beforeChargingBacklog: @Sendable () async throws -> Void,
                          mayStartClip: @Sendable () async -> Bool, didSaveClip: @Sendable (Int) async -> Void,
                          afterCommit: @Sendable (Transcript, URL) async -> Void,
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
-        let work = try await pending(in: recordings)
+        let (work, coverage) = try await inventory(recordings, group: group)
         if let recentSince {
+            // Respect a full-disk pause even for the small status file. The
+            // next scan after space returns will refresh these counts.
             guard !(await store.isWaitingForSpace()) else { return }
             if work.isEmpty {
                 publish(servable: 0, ready: 0)
-                try await store.updateQueuedCount(0, recent: 0)
+                try await store.updateQueuedCount(0, recent: 0, coverage: coverage)
                 return
             }
             if olderLimit <= 0, !work.contains(where: { $0.source.start.addingTimeInterval($0.source.duration) >= recentSince }) {
+                // A replay can consist entirely of older clips. Publish the
+                // inventory without claiming a speech run or spending a retry.
+                let cutoff = Date().addingTimeInterval(-Self.recentWindow)
+                let recent = work.filter { $0.source.start.addingTimeInterval($0.source.duration) >= cutoff }.count
+                try Task.checkCancellation()
+                try await store.updateQueuedCount(work.count, recent: recent, coverage: coverage)
                 return
             }
         }
@@ -344,6 +409,7 @@ public actor AutoTranscriptionQueue {
             status.recentInterruptions = status.recentInterruptions?.filter { pendingIDs.contains($0.key) }
         }
         status.queuedCount = work.count
+        status.coverage = coverage
         let cutoff = Date().addingTimeInterval(-Self.recentWindow)
         var recentCount = work.filter { $0.source.start.addingTimeInterval($0.source.duration) >= cutoff }.count
         status.recentQueuedCount = recentCount
@@ -463,14 +529,29 @@ public actor AutoTranscriptionQueue {
             if status.attempts == nil { status.attempts = [:] }
             if recentSince == nil { status.attempts?[recording.id] = .init(revision: input, count: count) }
             let lastAttempt = recentSince == nil && count >= Self.attemptLimit
+            let member = group?.recordingIDs.contains(recording.id) == true
             func adjustQueue(_ delta: Int) {
                 status.queuedCount += delta
+                status.coverage?.count(\.queued, inGroup: member, by: delta)
                 if recording.source.start.addingTimeInterval(recording.source.duration) >= cutoff {
                     recentCount += delta
                     status.recentQueuedCount = recentCount
                 }
             }
-            if lastAttempt { adjustQueue(-1) }
+            if lastAttempt {
+                adjustQueue(-1)
+                status.coverage?.count(\.retryLimit, inGroup: member)
+            }
+            func countSaved() {
+                if lastAttempt { status.coverage?.count(\.retryLimit, inGroup: member, by: -1) }
+                else { adjustQueue(-1) }
+                status.coverage?.count(\.saved, inGroup: member)
+            }
+            func restoreLastAttempt() {
+                guard lastAttempt else { return }
+                status.coverage?.count(\.retryLimit, inGroup: member, by: -1)
+                adjustQueue(1)
+            }
             track()
             // Persist rotation and charge the attempt before any slow call. Expiration
             // or process death can otherwise restart the same recording indefinitely.
@@ -497,7 +578,7 @@ public actor AutoTranscriptionQueue {
                 let previous = try await store.automaticRead(for: recording.id)
                 if previous.transcript?.sourceRevision?.recognitionInput == input {
                     status.attempts?[recording.id] = nil
-                    if !lastAttempt { adjustQueue(-1) }
+                    countSaved()
                     track()
                     try await store.saveStatus(status)
                     continue
@@ -529,12 +610,12 @@ public actor AutoTranscriptionQueue {
                         completedClips &+= 1
                         status.lastTranscribedAt = Date()
                         status.lastTranscribedRecordingStart = recording.source.start
-                        if !lastAttempt { adjustQueue(-1) }
-                    } else if lastAttempt { adjustQueue(1) }
+                        countSaved()
+                    } else { restoreLastAttempt() }
                 case .unavailable(let reason):
                     status.engineUnavailableReason = reason
                     status.attempts?[recording.id] = prior
-                    if lastAttempt { adjustQueue(1) }
+                    restoreLastAttempt()
                 }
             } catch is CancellationError {
                 throw CancellationError()

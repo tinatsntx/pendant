@@ -414,6 +414,8 @@ enum KeeperDiagnosticReport {
                       buildInfo: KeeperBuildInfo = .current,
                       device: DeviceSnapshot? = nil,
                       automationProblem: String? = nil,
+                      speech: SpeechProgress? = nil,
+                      speechRunning: Bool = false,
                       audioCoverage: [String: String] = [:],
                       now: Date = Date()) -> String {
         let iso = ISO8601DateFormatter()
@@ -470,6 +472,30 @@ enum KeeperDiagnosticReport {
             lines.append("Pages archived: \(engine.summary.pages), Days covered: \(engine.summary.days.count), Sessions: \(engine.summary.sessions)")
         }
         lines.append("Evidence counts: unverified=\(engine.summary.unverifiedFiles), conflicts=\(engine.summary.conflictFiles), quarantine=\(engine.summary.quarantinedFiles), pending=\(engine.summary.recoveredPendingFiles)")
+        if engine.phase == .receiving, let active = engine.progress {
+            lines.append("Current download: received=\(active.received)/\(active.window.count) new=\(active.newPages) replay=\(active.replayed) conflicts=\(active.conflicts) unverified=\(active.unverified)")
+        }
+        if engine.protectedDataAvailable, device?.protectedDataAvailable != false {
+            if let review = engine.interruptedCopies {
+                lines.append("Interrupted files: local matches=\(review.matched)/\(review.copies.count) lastChecked=\(engine.lastCopyInspection.map(ts) ?? "unknown")")
+            }
+            lines.append("Auto-free: waitingForUnlock=\(engine.autoFreeWaitingForUnlock) checkingStorage=\(engine.isFreeingBacklog) lastFullStopSession=\(engine.lastOutcome?.fullWindowStopSession.map(String.init) ?? "none")")
+            if let result = engine.lastConfirmedAutoFree {
+                lines.append("Last confirmed Auto-free: \(ts(result.confirmedAt)) freed=\(result.freed) remaining=\(result.remaining) interruptedVerified=\(result.verifiedFiles)")
+            }
+            lines.append("Transcription: recentWorker=\(speechRunning) localSpeechDuringReplay=\(engine.localSpeechDuringReplay)")
+            if let speech {
+                lines.append("Speech queue: waiting=\(speech.queued) recent=\(speech.recent.map(String.init) ?? "unknown") lastRun=\(speech.lastRun.map(ts) ?? "none") lastAutoSave=\(speech.lastSave.map(ts) ?? "none") engineUnavailable=\(speech.engineUnavailable) lastFailure=\(speech.hadFailure)")
+                lines.append("Transcript library: \(speech.library?.diagnostic ?? "awaiting count")")
+                if let download = engine.speechDownload {
+                    lines.append("Last download transcripts: \(speech.counts(for: download)?.diagnostic ?? "awaiting count")")
+                }
+            } else {
+                lines.append("Speech queue: unavailable")
+            }
+        } else {
+            lines.append("Saved copy checks and transcription counts unavailable while locked.")
+        }
         if let v = engine.libraryProblem { lines.append("libraryProblem: \(v)") }
         if let v = engine.journalProblem { lines.append("journalProblem: \(v)") }
         if let v = engine.diagnosticsProblem { lines.append("diagnosticsProblem: \(v)") }

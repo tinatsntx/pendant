@@ -16,6 +16,7 @@ final class KeeperAutomation {
     private(set) var problem: String?
     private var archive: KeeperArchive?
     private var auto: KeeperAutoTranscription?
+    var lastDownload: @MainActor () -> SyncOutcome? = { nil }
     private var scheduling: Task<Void, Never>?
     private let requestCharging: @MainActor (_ earliest: Date?) throws -> Void
     var requestRecent: (@MainActor (Date?) throws -> Void)?
@@ -54,7 +55,8 @@ final class KeeperAutomation {
         }
         if let auto { return auto }
         let shared = try KeeperMedia(library: library)
-        let coordinator = try KeeperAutoTranscription(media: shared, requestCharging: requestCharging)
+        let coordinator = try KeeperAutoTranscription(media: shared, requestCharging: requestCharging,
+                                                      lastDownload: lastDownload)
         media = shared
         auto = coordinator
         return coordinator
@@ -95,6 +97,17 @@ final class KeeperAutomation {
     private(set) var notesRevision = 0
 
     func retryRecent() { recentRetry &+= 1 }
+
+    /// Read the queue's small status record, without opening another store,
+    /// starting speech, loading words, or re-indexing the archive.
+    func speechProgress() async -> SpeechProgress? {
+        guard KeeperMedia.isUnlocked, let store = media?.transcripts else { return nil }
+        let revision = KeeperMedia.protectedDataChanges
+        guard let status = try? await store.autoTranscriptionStatus(),
+              !Task.isCancelled, KeeperMedia.isUnlocked, revision == KeeperMedia.protectedDataChanges,
+              store === media?.transcripts else { return nil }
+        return SpeechProgress(status: status)
+    }
 
     fileprivate func startCatchUpIfIdle(_ engine: SyncEngine) {
         // An existing pass adopts the grant on its next save or pass

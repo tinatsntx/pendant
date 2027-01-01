@@ -3267,6 +3267,21 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testInterruptedSavesAreSeparateFromSkippedFilesAndStayInBackups() async {
+        var summary = ArchiveSummary()
+        summary.recoveredPendingFiles = 2
+        XCTAssertEqual(summary.skippedFileCount, 0)
+        XCTAssertFalse(summary.hasNonPendingEvidence)
+        XCTAssertTrue(summary.hasEvidence)
+        XCTAssertTrue(summary.canExport)
+        summary.conflictFiles = 1
+        summary.unverifiedFiles = 4
+        summary.quarantinedFiles = 3
+        XCTAssertEqual(summary.skippedFileCount, 8)
+        XCTAssertTrue(summary.hasNonPendingEvidence)
+    }
+
+    @MainActor
     func testPendingFilesExplainRepeatedCopiesWithoutChangingAutoFree() async throws {
         let h = try Harness(services: AutomationSpy())
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -7494,6 +7509,135 @@ private final class StorageSyncFixture {
 
 @MainActor
 final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
+    func testClockTrafficKeepsTheHoldAndACleanRecoveryCanVerifyTheSameFiles() async throws {
+        let f = try StorageSyncFixture()
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...65).map { ($0, realPage($0, session: 3)) })
+        h.radio.replyToClock = false
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 1, newest: 65)
+        XCTAssertEqual(h.radio.clocks.count, 1)
+        h.radio.send(.payload(status(oldest: 1, newest: 65, request: nil)))
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, Array(1...65), override: frames)
+        XCTAssertEqual(h.engine.journal.active?.startConfirmed, true)
+        XCTAssertEqual(h.engine.journal.active?.held, true)
+        XCTAssertFalse(h.engine.localSpeechDuringReplay)
+        h.radio.send(.wrote(.stopBatch))
+        f.reply(oldest: 1, newest: 65)
+        try await f.until("first STOP") { h.engine.phase == .idle }
+        XCTAssertTrue(f.writes.isEmpty)
+        XCTAssertEqual(h.engine.lastOutcome?.received, 65)
+        XCTAssertNil(h.engine.lastOutcome?.fullWindowStopSession)
+        XCTAssertTrue(h.engine.diagnostics.storageFreeing.contains { $0.detail.contains("clock") })
+        XCTAssertTrue(h.engine.diagnostics.storageFreeing.contains { $0.detail.contains("never verified") })
+        let pending = h.archiveRoot.appending(path: "recovery/pending")
+        try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+        let file = pending.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)")
+        try XCTUnwrap(frames[2]).write(to: file)
+        h.engine.refreshSummary()
+        h.engine.setAutoFreeAfterSync(true)
+        XCTAssertEqual(h.engine.interruptedCopies?.matched, 1)
+        XCTAssertTrue(h.engine.offerVerificationSync)
+
+        startSync(h, oldest: 1, newest: 66, free: 0, total: 65)
+        XCTAssertEqual(h.radio.clocks.count, 1, "Verification must not repeat the failed clock exchange")
+        XCTAssertFalse(h.engine.storageNoticeForDisplay?.contains("trial") == true)
+        XCTAssertTrue(h.engine.verificationDownloadMessage?.contains("fresh Pendant storage check") == true)
+        deliver(h, Array(1...40), override: frames)
+        XCTAssertEqual(h.engine.journal.active?.held, false)
+        XCTAssertTrue(h.engine.localSpeechDuringReplay)
+        let during = KeeperDiagnosticReport.build(engine: h.engine)
+        XCTAssertTrue(during.contains("Current download: received=40/65 new=0 replay=40"))
+        XCTAssertTrue(during.contains("Interrupted files: local matches=1/1"))
+        deliver(h, Array(41...65), override: frames)
+        h.radio.send(.wrote(.stopBatch))
+        let stop = h.radio.commands.count
+        h.radio.send(.payload(status(oldest: 1, newest: 66, request: h.radio.lastRequest, free: 0, total: 65)))
+        let pre = try await f.waitForGET(after: stop)
+        XCTAssertTrue(f.writes.isEmpty, "A local match and a clean STOP alone cannot free space")
+        h.radio.send(.statusWritten(pre))
+        h.radio.send(.payload(status(oldest: 1, newest: 66, request: pre, free: 0, total: 65)))
+        try await f.until("fresh status and verified first page") { f.writes == [1] }
+        h.radio.send(.storageFreeWritten)
+        let post = try await f.waitForGET(after: Int(pre))
+        h.radio.send(.statusWritten(post))
+        h.radio.send(.payload(status(oldest: 2, newest: 66, request: post, free: 1, total: 65)))
+        try await f.until("one page confirmed") { h.engine.phase == .idle }
+        XCTAssertEqual(f.writes, [1])
+        XCTAssertTrue(h.engine.storageNoticeForDisplay?.contains("64 pages remain") == true)
+        XCTAssertTrue(h.engine.lastAutoFreeKeptTail)
+        XCTAssertFalse(h.engine.offerVerificationSync)
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        XCTAssertEqual(try Data(contentsOf: file), frames[2])
+
+        // The interrupted file is still here. It must not disable normal clock
+        // maintenance indefinitely once verification has released the backlog.
+        h.radio.replyToClock = true
+        startSync(h, oldest: 2, newest: 67, free: 35, total: 100)
+        XCTAssertEqual(h.radio.clocks.count, 2)
+        XCTAssertEqual(f.writes, [1])
+    }
+
+    func testClockResumesAfterGrowthAndInterruptedSyncAcrossRelaunch() async throws {
+        let services = AutomationSpy()
+        let f = try StorageSyncFixture(services: services)
+        let h = f.h
+        defer { try? FileManager.default.removeItem(at: h.root) }
+        try h.store.remember(.init(id: device, name: "Synthetic"))
+        h.engine.reloadJournal()
+        h.engine.setAutoFreeAfterSync(true)
+        let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...65).map { ($0, realPage($0, session: 3)) })
+        let saved = try XCTUnwrap(frames[5])
+        _ = try XCTUnwrap(h.engine.library).ingest(saved, device: device)
+        let pending = h.archiveRoot.appending(path: "recovery/pending")
+        try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+        let file = pending.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)")
+        try saved.write(to: file)
+        h.engine.refreshSummary()
+        startSync(h, oldest: 1, newest: 66, free: 35, total: 100)
+        XCTAssertTrue(h.radio.clocks.isEmpty, "Protect the first verification")
+        deliver(h, Array(1...65), override: frames)
+        h.radio.send(.wrote(.stopBatch))
+        let count = h.radio.commands.count
+        h.radio.send(.payload(status(oldest: 1, newest: 66, request: h.radio.lastRequest, free: 35, total: 100)))
+        let pre = try await f.waitForGET(after: count)
+        h.radio.send(.statusWritten(pre))
+        // One newly sealed page must be kept in addition to the original 64.
+        h.radio.send(.payload(status(oldest: 1, newest: 67, request: pre, free: 34, total: 100)))
+        try await f.until("first write") { f.writes == [1] }
+        h.radio.send(.storageFreeWritten)
+        let post = try await f.waitForGET(after: Int(pre))
+        h.radio.send(.statusWritten(post))
+        h.radio.send(.payload(status(oldest: 2, newest: 67, request: post, free: 35, total: 100)))
+        try await f.until("growth confirmed") { h.engine.phase == .idle }
+        XCTAssertEqual(h.engine.lastConfirmedAutoFree?.remaining, 65)
+        XCTAssertEqual(h.engine.lastConfirmedAutoFree?.verifiedFiles, 1)
+        XCTAssertFalse(h.engine.lastAutoFreeKeptTail)
+        startSync(h, oldest: 2, newest: 67, free: 35, total: 100)
+        XCTAssertEqual(h.radio.clocks.count, 1)
+        h.engine.cancel()
+        confirmStop(h)
+        try await f.until("cancelled") { h.engine.phase == .idle }
+        XCTAssertNotEqual(h.engine.lastOutcome?.id, h.engine.lastConfirmedAutoFree?.sync)
+        XCTAssertEqual(f.writes, [1])
+        h.close()
+        services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(services.state))
+        let next = try Harness(root: h.root, services: services)
+        defer { next.close() }
+        next.radio.storageWriter = { _ in XCTFail("A clock hint cannot authorize a write") }
+        next.engine.setStorageForeground(true)
+        next.engine.refreshSummary()
+        XCTAssertEqual(next.engine.lastConfirmedAutoFree?.remaining, 65)
+        startSync(next, oldest: 2, newest: 67, free: 35, total: 100)
+        XCTAssertEqual(next.radio.clocks.count, 1)
+        XCTAssertEqual(try Data(contentsOf: file), saved)
+        XCTAssertEqual(f.writes, [1])
+    }
+
     func testRecentVerifiedBacklogGoesStraightToFreeingWithoutClock() async throws {
         let f = try StorageSyncFixture()
         let h = f.h
@@ -14607,6 +14751,398 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         try await runAutoFree(.automatic, interrupted: .duplicates, replayCount: min(100_000, max(385, requested)))
     }
 
+    #endif
+
+    @MainActor
+    func testFullStatusShortcutCannotFreeAnOlderCaptureWithoutAVerifiedStop() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        h.engine.setStorageForeground(true)
+        h.radio.storageWriter = { _ in XCTFail("A legacy capture cannot authorize a storage request") }
+        startSync(h, oldest: 1, newest: 66, free: 0, total: 65)
+        let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...65).map { ($0, realPage($0, session: 3)) })
+        deliver(h, Array(1...65), override: frames)
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(status(oldest: 1, newest: 66, request: h.radio.lastRequest, free: 0, total: 65)))
+        XCTAssertEqual(h.engine.lastOutcome?.isClean, true)
+        XCTAssertNil(h.engine.lastOutcome?.fullWindowStopSession)
+        h.engine.setAutoFreeAfterSync(true)
+        let before = h.radio.commands.count
+        h.clock.date += 11
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1, newest: 66, request: h.radio.lastRequest, free: 0, total: 65)))
+        XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.status, .startBatch])
+        XCTAssertFalse(h.engine.isFreeingBacklog)
+        XCTAssertEqual(h.engine.phase, .receiving)
+    }
+
+    @MainActor
+    func testUnresolvedNonFullVerificationGivesClockATurnAfterRelaunch() async throws {
+        let services = AutomationSpy()
+        var h = try Harness(services: services)
+        let root = h.root
+        defer { h.close(); try? FileManager.default.removeItem(at: root) }
+        h.engine.setStorageForeground(true)
+        try h.store.remember(.init(id: device, name: "Synthetic"))
+        h.engine.reloadJournal()
+        h.engine.setAutoFreeAfterSync(true)
+        let pending = h.archiveRoot.appending(path: "recovery/pending")
+        try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+        let file = pending.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)")
+        let saved = realPage(1, session: 3)
+        try saved.write(to: file)
+        h.engine.refreshSummary()
+        for (i, count) in [0, 1, 0, 1].enumerated() {
+            if i > 0 {
+                h.close()
+                services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(services.state))
+                h = try Harness(root: root, services: services)
+                h.engine.setStorageForeground(true)
+                h.engine.refreshSummary()
+            }
+            h.radio.storageWriter = { _ in XCTFail("A deferred clock never authorizes a write") }
+            if i == 1 {
+                h.radio.replyToClock = false
+                h.engine.syncNow()
+                h.radio.send(.found(device, "Synthetic"))
+                h.radio.ready()
+                h.radio.send(.payload(status(oldest: 1, newest: 66, request: h.radio.lastRequest, free: 35, total: 100)))
+                h.radio.send(.payload(status(oldest: 1, newest: 66, request: nil, free: 35, total: 100)))
+                h.scheduler.fire()
+                XCTAssertTrue(h.engine.journal.active?.held == true)
+            } else {
+                startSync(h, oldest: 1, newest: 66, free: 35, total: 100)
+            }
+            XCTAssertEqual(h.radio.clocks.count, count)
+            h.engine.cancel()
+            confirmStop(h)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(try Data(contentsOf: file), saved)
+        }
+    }
+
+    @MainActor
+    func testRecentFullStatusWithSkippedFilesOrWaitingForUnlockIsReadOnly() async throws {
+        for waiting in [false, true] {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            h.engine.setStorageForeground(true)
+            try h.store.remember(.init(id: device, name: "Synthetic"))
+            h.engine.reloadJournal()
+            if waiting { h.engine.setAutoFreeAfterSync(true) }
+            h.radio.storageWriter = { _ in XCTFail("Status only") }
+            startSync(h, oldest: 1, newest: 66, free: 0, total: 65)
+            if waiting {
+                h.engine.setStorageForeground(false)
+                h.engine.setProtectedDataAvailable(false)
+            }
+            let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...65).map { ($0, realPage($0, session: 3)) })
+            deliver(h, Array(1...65), override: frames)
+            h.radio.send(.wrote(.stopBatch))
+            func answer() {
+                h.radio.send(.payload(status(oldest: 1, newest: 66, request: h.radio.lastRequest, free: 0, total: 65)))
+            }
+            answer()
+            XCTAssertEqual(h.engine.phase, .idle)
+            if waiting {
+                XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
+            } else {
+                let conflicting = realPage(1, session: 3, packets: 25)
+                _ = try XCTUnwrap(h.engine.library).ingest(conflicting, device: device)
+                h.engine.refreshSummary()
+                XCTAssertTrue(h.engine.summary.hasNonPendingEvidence)
+                h.engine.setAutoFreeAfterSync(true)
+            }
+            let count = h.radio.commands.count
+            let last = h.engine.lastOutcome
+            h.clock.date += 301
+            h.engine.wakeAutomatic(.foreground)
+            h.radio.send(.found(device, "Synthetic"))
+            h.radio.ready()
+            answer()
+            XCTAssertEqual(Array(h.radio.commands.dropFirst(count)), [.status], h.engine.message)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(h.engine.lastOutcome?.id, last?.id)
+            XCTAssertEqual(h.engine.autoFreeWaitingForUnlock, waiting)
+        }
+    }
+
+    @MainActor
+    func testFullManualReplayWithMatchedFilesAndOldGapsDoesNotLoopAcrossSessions() async throws {
+        let services = AutomationSpy()
+        var h = try Harness(services: services)
+        let root = h.root
+        defer { h.close(); try? FileManager.default.removeItem(at: root) }
+        h.engine.launch()
+        h.engine.setStorageForeground(true)
+        // An older interrupted window has no binding for its gaps. It must
+        // survive even when the latest complete range no longer needs copying.
+        startSync(h, oldest: 1, newest: 101, free: 0, total: 100, session: 7)
+        deliver(h, [1], override: [1: realPage(1, session: 3)])
+        h.engine.cancel()
+        confirmStop(h)
+        XCTAssertFalse(h.engine.outstanding.isEmpty)
+        h.engine.setAutoFreeAfterSync(true)
+        let library = try XCTUnwrap(h.engine.library)
+        let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...100).map { ($0, realPage($0, session: 3)) })
+        for i in UInt32(2)...100 { _ = try library.ingest(try XCTUnwrap(frames[i]), device: device) }
+        let pending = h.archiveRoot.appending(path: "recovery/pending")
+        try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+        let file = pending.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)")
+        try XCTUnwrap(frames[5]).write(to: file)
+        h.engine.refreshSummary()
+        XCTAssertTrue(h.engine.interruptedCopies?.matchesAll == true)
+        h.radio.storageWriter = { _ in XCTFail("A changed session cannot free pages") }
+        func answer(_ session: UInt32, oldest: UInt32 = 1) {
+            h.radio.send(.payload(status(oldest: oldest, newest: oldest + 100, request: h.radio.lastRequest,
+                                         free: 0, total: 100, session: session)))
+        }
+        startSync(h, oldest: 1, newest: 101, free: 0, total: 100, session: 8)
+        deliver(h, Array(1...100), override: frames)
+        h.radio.send(.wrote(.stopBatch))
+        answer(9)
+        let completed = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(completed.origin, .manual)
+        XCTAssertEqual(completed.replayed, 100)
+        XCTAssertEqual(completed.newPages, 0)
+        XCTAssertEqual(completed.fullWindowStopSession, 9)
+        let before = h.radio.commands.count
+        for _ in 0..<200 where h.radio.commands.count == before { await Task.yield() }
+        XCTAssertEqual(h.radio.commands.count, before + 1)
+        h.radio.send(.statusWritten(h.radio.lastRequest))
+        answer(10) // The fresh status no longer matches STOP. Refuse the write.
+        for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.storageNoticeForDisplay?.contains("didn’t match the completed sync") == true)
+        XCTAssertFalse(h.engine.outstanding.isEmpty)
+        let gaps = h.engine.outstanding
+        for (i, elapsed) in [11, 301, 3599].enumerated() {
+            if i == 2 {
+                h.close()
+                h = try Harness(root: root, services: services)
+                h.radio.storageWriter = { _ in XCTFail("No write after relaunch") }
+            }
+            h.clock.date = completed.finished + Double(elapsed)
+            if i == 2 { h.engine.launch() }
+            let prior = h.radio.commands.count
+            if h.engine.phase == .idle { h.engine.wakeAutomatic(.foreground) }
+            h.radio.send(.found(device, "Synthetic"))
+            h.radio.ready()
+            answer(11 + UInt32(i))
+            XCTAssertEqual(Array(h.radio.commands.dropFirst(prior)), [.status])
+            XCTAssertEqual(h.engine.phase, .idle)
+            guard h.engine.phase == .idle else { return }
+            XCTAssertEqual(h.engine.lastOutcome?.id, completed.id)
+            XCTAssertEqual(h.engine.outstanding, gaps)
+            XCTAssertEqual(RecentSpeechObserver.access(engine: h.engine, available: true), .ready)
+            XCTAssertEqual(try Data(contentsOf: file), frames[5])
+        }
+        // The fresh status refused the first write. Don't turn that into a
+        // day-long hold, and don't move the retry deadline on each poll.
+        h.clock.date = completed.finished + 3600
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        answer(14)
+        XCTAssertEqual(h.engine.phase, .receiving)
+        guard h.engine.phase == .receiving else { return }
+        deliver(h, Array(1...100), override: frames)
+        h.radio.send(.wrote(.stopBatch))
+        answer(14)
+        let count = h.radio.commands.count
+        for _ in 0..<200 where h.radio.commands.count == count { await Task.yield() }
+        XCTAssertEqual(h.radio.commands.count, count + 1)
+        h.radio.send(.statusWritten(h.radio.lastRequest))
+        answer(15)
+        for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.storageNoticeForDisplay?.contains("didn’t match the completed sync") == true)
+        let retried = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertNotEqual(retried.id, completed.id)
+        XCTAssertEqual(retried.fullWindowStopSession, 14)
+        h.clock.date = retried.finished + 3601
+        for oldest in [UInt32(1), 2] {
+            h.engine.wakeAutomatic(.foreground)
+            h.radio.send(.found(device, "Synthetic"))
+            h.radio.ready()
+            answer(16, oldest: oldest)
+            if oldest == 1 { XCTAssertEqual(h.engine.phase, .idle, "Repeated refusal backs off") }
+        }
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(try Data(contentsOf: file), frames[5])
+    }
+
+    @MainActor
+    func testFullDownloadRetriesAfterHintWriteFailureOrMatchedCopyEvidenceError() async throws {
+        for failHint in [false, true] {
+            let services = AutomationSpy()
+            let work = BufferedWork()
+            let h = try Harness(work: work, services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            h.engine.setStorageForeground(true)
+            try h.store.remember(.init(id: device, name: "Synthetic"))
+            h.engine.reloadJournal()
+            h.engine.setAutoFreeAfterSync(true)
+            let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...65).map { ($0, realPage($0, session: 3)) })
+            let saved = try XCTUnwrap(frames[1])
+            _ = try XCTUnwrap(h.engine.library).ingest(saved, device: device)
+            let pending = h.archiveRoot.appending(path: "recovery/pending")
+            try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+            let file = pending.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)")
+            try saved.write(to: file)
+            h.engine.refreshSummary()
+            XCTAssertEqual(h.engine.interruptedCopies?.matched, 1)
+            h.radio.storageWriter = { _ in XCTFail("Refused checks must not free any pages") }
+            func answer() {
+                h.radio.send(.payload(status(oldest: 1, newest: 66, request: h.radio.lastRequest, free: 0, total: 65)))
+            }
+            startSync(h, oldest: 1, newest: 66, free: 0, total: 65)
+            let setting = h.store.directory.appending(path: "auto-free-setting.json")
+            let backup = h.root.appending(path: "setting-copy")
+            if failHint {
+                h.engine.setStorageForeground(false)
+                h.engine.setProtectedDataAvailable(false)
+                // Deterministic failure of just the deferred check's rename,
+                // even if the synthetic tests are running as root.
+                try FileManager.default.moveItem(at: setting, to: backup)
+                try FileManager.default.createDirectory(at: setting, withIntermediateDirectories: false)
+            }
+            deliver(h, Array(1...65), override: frames)
+            h.radio.send(.wrote(.stopBatch))
+            answer()
+            let completed = try XCTUnwrap(h.engine.lastOutcome)
+            XCTAssertEqual(completed.fullWindowStopSession, 3)
+            if failHint {
+                XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
+                XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Couldn’t save") == true)
+                try FileManager.default.removeItem(at: setting)
+                try FileManager.default.moveItem(at: backup, to: setting)
+                h.engine.setStorageForeground(true)
+                h.engine.setProtectedDataAvailable(true)
+            } else {
+                let count = h.radio.commands.count
+                for _ in 0..<200 where h.radio.commands.count == count { await Task.yield() }
+                XCTAssertEqual(h.radio.commands.count, count + 1)
+                h.radio.send(.statusWritten(h.radio.lastRequest))
+                work.nextError = StorageFreeingError.evidence
+                answer()
+                for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+                XCTAssertTrue(h.engine.storageFreeingNotice?.contains("interrupted files match") == true)
+            }
+            XCTAssertNil(services.state.interruptedMismatch)
+            for elapsed in [301, 3600] {
+                h.clock.date = completed.finished + Double(elapsed)
+                if h.engine.phase == .idle { h.engine.wakeAutomatic(.foreground) }
+                h.radio.send(.found(device, "Synthetic"))
+                h.radio.ready()
+                answer()
+                XCTAssertEqual(h.engine.phase, elapsed == 301 ? .idle : .receiving, h.engine.message)
+                if elapsed == 301 { XCTAssertTrue(h.engine.message.contains("retry")) }
+                XCTAssertEqual(try Data(contentsOf: file), saved)
+            }
+        }
+    }
+
+    @MainActor
+    func testTranscriptCountsAreBoundToOneCompleteDownloadAndHiddenWhileLocked() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 50, newest: 53, free: 0, total: 3, session: 10)
+        deliver(h, [50, 51, 52])
+        confirmStop(h)
+        let first = try XCTUnwrap(h.engine.speechDownload)
+        XCTAssertTrue(first.includesAudio(device: device.uuidString, session: 3, first: 40, last: 50))
+        XCTAssertTrue(first.includesAudio(device: device.uuidString, session: 10, first: 52, last: 60))
+        XCTAssertFalse(first.includesAudio(device: device.uuidString, session: 11, first: 50, last: 51))
+        XCTAssertFalse(first.includesAudio(device: device.uuidString, session: 3, first: 53, last: 54))
+        XCTAssertFalse(first.includesAudio(device: UUID().uuidString, session: 3, first: 50, last: 51))
+        XCTAssertFalse(first.includesAudio(device: device.uuidString, session: 3, first: 51, last: 50))
+        let all = SpeechProgress.Counts(saved: 400, queued: 2, inCloud: 1, tooShort: 3, retryLimit: 1)
+        let clips = SpeechProgress.Counts(saved: 1, queued: 2, inCloud: 0, tooShort: 1, retryLimit: 0)
+        let speech = SpeechProgress(library: all, downloadID: first.id, download: clips, queued: 2, recent: 0,
+                                    lastRun: h.clock.date, lastSave: h.clock.date, engineUnavailable: false, hadFailure: true)
+        let ready = KeeperDiagnosticReport.build(engine: h.engine, speech: speech, speechRunning: true)
+        XCTAssertTrue(ready.contains("Transcript library: clips=407 saved=400 queued=2 inCloud=1 short=3 retryLimit=1"))
+        XCTAssertTrue(ready.contains("Last download transcripts: clips=4 saved=1 queued=2"))
+        XCTAssertTrue(ready.contains("recentWorker=true"))
+        XCTAssertTrue(ready.contains("lastFailure=true"))
+        XCTAssertTrue(clips.detail.contains("below the minimum length"))
+        startSync(h, oldest: 50, newest: 53, free: 0, total: 3, session: 11)
+        deliver(h, [50, 51, 52])
+        confirmStop(h)
+        XCTAssertNotNil(h.engine.speechDownload)
+        XCTAssertNil(speech.counts(for: h.engine.speechDownload))
+        let waiting = KeeperDiagnosticReport.build(engine: h.engine, speech: speech)
+        XCTAssertTrue(waiting.contains("Last download transcripts: awaiting count"))
+        h.engine.setProtectedDataAvailable(false)
+        let locked = KeeperDiagnosticReport.build(engine: h.engine, speech: speech)
+        XCTAssertFalse(locked.contains("clips=407"))
+        XCTAssertFalse(locked.contains("lastAutoSave="))
+        XCTAssertTrue(locked.contains("transcription counts unavailable while locked"))
+    }
+
+    @MainActor
+    func testFullReplaySpacingRequiresVerifiedStopAndExpiresFromTheActualDownload() async {
+        let scheduler = AutoSyncScheduler(services: AutomationSpy())
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        func window(_ session: UInt32 = 7, _ oldest: UInt32 = 1, _ newest: UInt32 = 95_233,
+                    free: UInt64 = 0, total: UInt64 = 95_232) -> SyncWindow {
+            SyncWindow(oldest: oldest, newest: newest, session: session, freePages: free, totalPages: total)
+        }
+        var prior = SyncOutcome(id: UUID(), peripheral: device, window: window(), started: date - 3600,
+                                finished: date, result: .complete, received: 95_232, replayed: 95_232, missingRanges: [])
+        func deferred(_ live: SyncWindow, elapsed: Double = 11, recorder: UUID = device) -> Bool {
+            scheduler.fullReplayDeferredUntil(live, recorder: recorder, history: [prior], now: date + elapsed) != nil
+        }
+        XCTAssertFalse(deferred(window()), "A legacy complete capture could have an unverified START hold")
+        prior.fullWindowStopSession = 9
+        XCTAssertTrue(deferred(window(9)))
+        XCTAssertTrue(deferred(window(200), elapsed: 3599))
+        XCTAssertFalse(deferred(window(200), elapsed: 3600))
+        var repeated: [SyncOutcome] = []
+        for (i, hours) in [1, 2, 4, 4].enumerated() {
+            let end = date + Double(i) * 18_000
+            let outcome = SyncOutcome(id: UUID(), peripheral: device, window: window(9), started: end - 3600,
+                                      finished: end, result: .complete, received: 95_232, replayed: 95_232,
+                                      fullWindowStopSession: 9, missingRanges: [])
+            repeated.append(outcome)
+            let deadline = end + Double(hours * 3600)
+            XCTAssertEqual(scheduler.fullReplayDeferredUntil(window(10), recorder: device, history: repeated, now: end),
+                           deadline)
+            XCTAssertNil(scheduler.fullReplayDeferredUntil(window(10), recorder: device, history: repeated, now: deadline))
+        }
+        scheduler.noteInterruptedMismatch(after: prior.id)
+        XCTAssertTrue(deferred(window(200), elapsed: 86_399))
+        XCTAssertFalse(deferred(window(200), elapsed: 86_400))
+        XCTAssertFalse(deferred(window(9), elapsed: -1))
+        XCTAssertFalse(deferred(window(8)))
+        XCTAssertFalse(deferred(window(9), recorder: UUID()))
+        XCTAssertFalse(deferred(window(9, 2, 95_234)))
+        XCTAssertFalse(deferred(window(9, 1, 95_233, total: 95_233)))
+        XCTAssertFalse(deferred(window(9, 1, 95_232, free: 1)))
+        prior.received -= 1
+        XCTAssertFalse(deferred(window(9)))
+        prior.received += 1
+        prior.unverified = 1
+        XCTAssertFalse(deferred(window(9)))
+        prior.unverified = 0
+        prior.missingRanges = [PageGap(first: 7, last: 9)]
+        XCTAssertFalse(deferred(window(9)))
+        prior.missingRanges = nil
+        XCTAssertFalse(deferred(window(9)))
+        prior.missingRanges = []
+        prior.needsCoverageReconciliation = true
+        XCTAssertFalse(deferred(window(9)))
+    }
+
+    #if SWIFT_PACKAGE
     @MainActor
     func testMismatchHoldRequiresACompleteExactWindowAndAStillUnmatchedCopy() async throws {
         let services = AutomationSpy()
@@ -14718,6 +15254,14 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                 var bytes = makePage(index, session: 50)
                 // Exercise a fresh replay for both pages, not just a first-time capture.
                 _ = try XCTUnwrap(h.engine.library).ingest(bytes, device: device)
+                if index == 1001 && verifiedReplay {
+                    // One interrupted page and one interrupted lookup, exactly as on the Saved copies screen.
+                    let indexRoot = h.archiveRoot.appending(path: "ledger/index")
+                    let folders = try FileManager.default.contentsOfDirectory(at: indexRoot, includingPropertiesForKeys: nil)
+                    let lookup = try XCTUnwrap(folders.map { $0.appending(path: "1001.json") }
+                        .first { FileManager.default.fileExists(atPath: $0.path) })
+                    bytes = try Data(contentsOf: lookup)
+                }
                 if index == 1001 && interrupted == .different { bytes.removeLast() }
                 if index == 1001 && interrupted == .oversized { bytes = Data(repeating: 0x7b, count: 4_194_305) }
                 try bytes.write(to: file)
@@ -14766,11 +15310,26 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         } else {
             h.engine.syncNow()
         }
+        let priorClockWrites = h.radio.clocks.count
+        if verifiedReplay { h.radio.replyToClock = false }
         h.radio.send(.found(device, "Real Pendant"))
         h.radio.ready()
         h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
+        if verifiedReplay {
+            XCTAssertEqual(h.engine.interruptedCopies?.matched, 2)
+            XCTAssertTrue(h.engine.interruptedCopies?.copies.contains(.lookup) == true)
+            // Reproduce the old failure if a clock write is made. This unrelated
+            // synthetic status is not a clock response and must never be accepted as one.
+            if h.radio.clocks.count != priorClockWrites {
+                h.radio.send(.payload(status(oldest: simOldest, newest: simNewest, request: nil,
+                                             free: 0, total: simTotal, session: 52)))
+                h.scheduler.fire()
+            }
+            XCTAssertEqual(h.radio.clocks.count, priorClockWrites)
+        }
         XCTAssertEqual(h.engine.phase, .receiving)
         h.radio.send(.wrote(.startBatch))
+        if verifiedReplay { XCTAssertEqual(h.engine.journal.active?.held, false) }
 
         for i in UInt32(1000)..<simNewest {
             if i == 1050 && scenario == .optOutDuringDownload {
@@ -14794,6 +15353,10 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             }
             let s: UInt32 = i < 1050 ? 50 : 51
             h.radio.send(.payload(notification([makePage(i, session: s)])))
+            if verifiedReplay && i == 1049 {
+                XCTAssertEqual(RecentSpeechObserver.access(engine: h.engine, available: true), .ready)
+                XCTAssertFalse(h.engine.linkReadsAllowed)
+            }
         }
         // Sync finishes the required range and requests STOP.
         if fullReplay {
@@ -14863,6 +15426,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             if scenario != .earlyUnlock {
                 XCTAssertEqual(h.engine.phase, .idle)
                 XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
+                if verifiedReplay && !h.engine.autoFreeWaitingForUnlock { return }
                 if scenario == .disabled || scenario == .manualFree { h.engine.setAutoFreeAfterSync(false) }
                 if scenario == .changedRecorder {
                     try h.store.remember(.init(id: UUID(), name: "Other"))
@@ -14953,6 +15517,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
             XCTAssertEqual(h.engine.phase, .idle)
             XCTAssertTrue(acks.isEmpty, "Unmatched bytes or a stale retry alone must never authorize a write")
+            XCTAssertNil(h.engine.lastConfirmedAutoFree)
+            XCTAssertFalse(h.engine.lastAutoFreeKeptTail)
             XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Auto-free paused") == true)
             if scenario == .automatic, unresolved {
                 let outcome = try XCTUnwrap(h.engine.lastOutcome)
@@ -15043,6 +15609,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(acks.last, simNewest - 65)
             XCTAssertEqual(confirmed, acks.count)
             XCTAssertEqual(simOldest, simNewest - 64)
+            XCTAssertTrue(h.engine.lastAutoFreeKeptTail)
+            XCTAssertFalse(h.engine.offerVerificationSync)
             XCTAssertEqual(h.engine.interruptedCopies?.matched, 2)
             XCTAssertNil(h.engine.lastUnresolvedCopyCheck)
             XCTAssertTrue(h.engine.storageFreeingNotice?.contains("64 pages remain") == true,
@@ -15051,6 +15619,35 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             if replayCount > 385 {
                 print("Synthetic matched replay confirmed \(confirmed) steps, \(simOldest - 1000) freed, \(simNewest - simOldest) retained, at \(start.duration(to: .now))")
             }
+            // A confirmed release must remain visible across a relaunch without
+            // becoming permission to clear, change or re-use any file.
+            h.close()
+            services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self,
+                from: JSONEncoder().encode(services.state))
+            h = try Harness(root: root, services: services)
+            h.engine.refreshSummary()
+            XCTAssertTrue(h.engine.syncToVerifyCopies)
+            XCTAssertTrue(h.engine.lastAutoFreeKeptTail)
+            XCTAssertFalse(h.engine.offerVerificationSync)
+            XCTAssertEqual(h.engine.lastConfirmedAutoFree?.freed, replayCount - 64)
+            XCTAssertEqual(h.engine.lastConfirmedAutoFree?.remaining, 64)
+            XCTAssertEqual(h.engine.lastConfirmedAutoFree?.verifiedFiles, 2)
+            XCTAssertTrue(h.engine.manualFreeBlock?.contains("left the newest 64") == true)
+            let report = KeeperDiagnosticReport.build(engine: h.engine)
+            XCTAssertTrue(report.contains("freed=\(replayCount - 64) remaining=64 interruptedVerified=2"))
+            XCTAssertFalse(h.engine.canFreeArchivedBacklog)
+            XCTAssertFalse(h.engine.canClearReviewEvidence)
+            XCTAssertEqual(h.engine.interruptedCopies?.matched, 2)
+            XCTAssertTrue(h.radio.commands.isEmpty)
+            for (file, original) in originals { XCTAssertEqual(try Data(contentsOf: file), original) }
+            h.engine.setProtectedDataAvailable(false)
+            XCTAssertNil(h.engine.lastConfirmedAutoFree)
+            XCTAssertFalse(KeeperDiagnosticReport.build(engine: h.engine).contains("Last confirmed Auto-free:"))
+            h.engine.setProtectedDataAvailable(true)
+            try h.store.remember(.init(id: UUID(), name: "Other recorder"))
+            h.engine.reloadJournal()
+            XCTAssertNil(h.engine.lastConfirmedAutoFree)
+            XCTAssertFalse(h.engine.lastAutoFreeKeptTail)
             return
         }
 
