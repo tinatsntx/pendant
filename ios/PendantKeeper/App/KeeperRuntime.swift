@@ -480,6 +480,9 @@ enum KeeperDiagnosticReport {
                 lines.append("Interrupted files: local matches=\(review.matched)/\(review.copies.count) lastChecked=\(engine.lastCopyInspection.map(ts) ?? "unknown")")
             }
             lines.append("Auto-free: waitingForUnlock=\(engine.autoFreeWaitingForUnlock) checkingStorage=\(engine.isFreeingBacklog) lastFullStopSession=\(engine.lastOutcome?.fullWindowStopSession.map(String.init) ?? "none")")
+            if let result = engine.lastConfirmedAutoFree {
+                lines.append("Last confirmed Auto-free: \(ts(result.confirmedAt)) freed=\(result.freed) remaining=\(result.remaining) interruptedVerified=\(result.verifiedFiles)")
+            }
             lines.append("Transcription: recentWorker=\(speechRunning) localSpeechDuringReplay=\(engine.localSpeechDuringReplay)")
             if let speech {
                 lines.append("Speech queue: waiting=\(speech.queued) recent=\(speech.recent.map(String.init) ?? "unknown") lastRun=\(speech.lastRun.map(ts) ?? "none") lastAutoSave=\(speech.lastSave.map(ts) ?? "none") engineUnavailable=\(speech.engineUnavailable) lastFailure=\(speech.hadFailure)")

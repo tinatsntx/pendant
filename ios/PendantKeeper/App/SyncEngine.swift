@@ -282,11 +282,18 @@ final class SyncEngine {
 
     // Display only. A successful check keeps the recovery files in place.
     // Never let their presence ask for an immediate repeat of a confirmed release.
-    private var confirmedTailSync: UUID?
+    private var confirmedAutoFree: AutoSyncScheduler.AutoFreeConfirmation?
+    var lastConfirmedAutoFree: AutoSyncScheduler.AutoFreeConfirmation? {
+        guard protectedDataAvailable, let result = confirmedAutoFree ?? automation?.state.lastAutoFree,
+              result.recorder == pendant?.id else { return nil }
+        return result
+    }
+
     var lastAutoFreeKeptTail: Bool {
-        guard let confirmedTailSync, let lastOutcome, confirmedTailSync == lastOutcome.id,
-              lastOutcome.peripheral == pendant?.id, interruptedCopies?.matchesAll == true else { return false }
-        return true
+        guard let result = lastConfirmedAutoFree, result.sync == lastOutcome?.id,
+              result.remaining == 64, result.verifiedFiles > 0,
+              !summary.hasNonPendingEvidence, let review = interruptedCopies else { return false }
+        return review.matchesAll && review.copies.count == result.verifiedFiles
     }
 
     var offerVerificationSync: Bool {
@@ -493,6 +500,9 @@ final class SyncEngine {
         }
         let pending = summary.recoveredPendingFiles
         if syncToVerifyCopies {
+            if lastAutoFreeKeptTail {
+                return "Auto-free verified the files and left the newest 64 pages on the Pendant. Keeper preserves the interrupted saves on this iPhone."
+            }
             if let review = interruptedCopies {
                 return review.title + ". " + review.explanation
             }
@@ -2187,8 +2197,7 @@ final class SyncEngine {
 
     var canClearReviewEvidence: Bool {
         phase == .idle && archiveReady && protectedDataAvailable && !exporting &&
-            !maintainingStorage && !clearingReviewEvidence &&
-            (summary.unverifiedFiles + summary.conflictFiles + summary.quarantinedFiles > 0)
+            !maintainingStorage && !clearingReviewEvidence && summary.hasNonPendingEvidence
     }
 
     func inspectReviewEvidence() async -> KeeperArchive.ReviewEvidenceSummary {
@@ -2293,8 +2302,10 @@ final class SyncEngine {
                         self.maintenanceMessage = "Offloaded \(outcome.offloaded.formatted()) pages to cloud."
                     } else if outcome.awaitingUpload > 0 {
                         self.maintenanceMessage = "Staged \(outcome.awaitingUpload.formatted()) pages for iCloud Drive upload. Once iCloud finishes uploading, tap Offload older recordings now again to free their iPhone space."
-                    } else if self.summary.hasEvidence {
-                        self.maintenanceMessage = "Offload paused while files wait in Archive › Needs review. Clear reviewed files first, then retry."
+                    } else if self.summary.recoveredPendingFiles > 0 {
+                        self.maintenanceMessage = "No recordings moved. Keep the interrupted saves on this iPhone. Open Archive › Check saved copies to see their status."
+                    } else if self.summary.hasNonPendingEvidence {
+                        self.maintenanceMessage = "No recordings moved. Check Archive › Review skipped files."
                     } else {
                         self.maintenanceMessage = "No recordings older than your retention window needed offloading."
                     }
@@ -2937,9 +2948,13 @@ final class SyncEngine {
                 } else {
                     noticeText = "\(verb) \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(remainingStored.formatted()) pages remain (\(percentFree)% free)."
                 }
-                if haltNotice == nil, self.backlogSessionFreed > 0, remainingStored == Int(keepMargin),
-                   plan.verifiedPendingCount > 0, let observedSync {
-                    self.confirmedTailSync = observedSync
+                if haltNotice == nil, self.backlogSessionFreed > 0, !self.backlogWriteUnconfirmed,
+                   let observedSync, self.activeAutoFree?.matches(currentStatus) == true {
+                    let confirmation = AutoSyncScheduler.AutoFreeConfirmation(
+                        sync: observedSync, recorder: target, confirmedAt: self.now(), freed: self.backlogSessionFreed,
+                        remaining: remainingStored, verifiedFiles: plan.verifiedPendingCount)
+                    self.confirmedAutoFree = confirmation
+                    self.automation?.noteAutoFree(confirmation)
                 }
                 self.storageFreeingNotice = noticeText
                 if let prefix = self.autoBacklogFreePrefix, !prefix.isEmpty {

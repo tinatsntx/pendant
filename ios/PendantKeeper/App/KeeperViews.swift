@@ -239,6 +239,15 @@ struct SyncTab: View {
                         } message: {
                             Text("After a complete sync, Keeper checks the recordings saved on this iPhone before clearing older pages from your Pendant. It keeps at least the newest 64 pages. If your iPhone locks, Keeper can check again after unlock.")
                         }
+                        if let last = engine.lastConfirmedAutoFree {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Last confirmed Auto-free").font(.subheadline.bold())
+                                Text("\(last.freed.formatted()) pages freed · \(last.remaining.formatted()) left on the Pendant")
+                                    .monospacedDigit()
+                                Text(last.confirmedAt.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
                         if engine.autoFreeWaitingForUnlock {
                             Text("Auto-free is waiting to recheck your saved recordings. Keep your Pendant nearby when you unlock your iPhone.")
                                 .font(.footnote)
@@ -567,11 +576,6 @@ struct ArchiveTab: View {
     @Environment(KeeperAutomation.self) private var automation
     @AppStorage("keeper.transcription.minimumDurationSeconds") private var minTranscriptionSeconds: Double = 0
 
-    private var skippedFileCount: Int {
-        engine.summary.unverifiedFiles + engine.summary.conflictFiles +
-            engine.summary.quarantinedFiles + engine.summary.recoveredPendingFiles
-    }
-
     var body: some View {
         NavigationStack {
             List {
@@ -618,6 +622,7 @@ struct ArchiveTab: View {
                                        canStartTrial: engine.canStartStorageTrial,
                                        canFreeBacklog: engine.canFreeArchivedBacklog,
                                        manualFreeBlock: engine.manualFreeBlock,
+                                       matchedCopies: engine.interruptedCopies?.matchesAll == true && !engine.summary.hasNonPendingEvidence,
                                        isFreeingBacklog: engine.isFreeingBacklog,
                                        backlogFreed: engine.backlogFreeingProgress?.freed,
                                        backlogTarget: engine.backlogFreeingProgress?.target,
@@ -635,12 +640,12 @@ struct ArchiveTab: View {
                     }
                 }
 
-                if engine.summary.hasEvidence {
+                if engine.summary.hasNonPendingEvidence {
                     Section {
                         NavigationLink {
                             EvidenceReviewView()
                         } label: {
-                            LabeledContent("Review skipped files", value: skippedFileCount.formatted())
+                            LabeledContent("Review skipped files", value: engine.summary.skippedFileCount.formatted())
                         }
                     } header: {
                         Text("Skipped files")
@@ -842,7 +847,9 @@ private struct EvidenceReviewView: View {
                 LabeledContent("Unverified packets", value: (review?.unverifiedCount ?? engine.summary.unverifiedFiles).formatted())
                 LabeledContent("Differing copies", value: (review?.conflictCount ?? engine.summary.conflictFiles).formatted())
                 LabeledContent("Quarantined", value: (review?.quarantineCount ?? engine.summary.quarantinedFiles).formatted())
-                LabeledContent("Interrupted writes", value: (review?.pendingCount ?? engine.summary.recoveredPendingFiles).formatted())
+                if engine.summary.recoveredPendingFiles > 0 {
+                    LabeledContent("Separate interrupted saves", value: (review?.pendingCount ?? engine.summary.recoveredPendingFiles).formatted())
+                }
             }
 
             if let review, !review.groups.isEmpty {

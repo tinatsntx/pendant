@@ -3267,6 +3267,21 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testInterruptedSavesAreSeparateFromSkippedFilesAndStayInBackups() async {
+        var summary = ArchiveSummary()
+        summary.recoveredPendingFiles = 2
+        XCTAssertEqual(summary.skippedFileCount, 0)
+        XCTAssertFalse(summary.hasNonPendingEvidence)
+        XCTAssertTrue(summary.hasEvidence)
+        XCTAssertTrue(summary.canExport)
+        summary.conflictFiles = 1
+        summary.unverifiedFiles = 4
+        summary.quarantinedFiles = 3
+        XCTAssertEqual(summary.skippedFileCount, 8)
+        XCTAssertTrue(summary.hasNonPendingEvidence)
+    }
+
+    @MainActor
     func testPendingFilesExplainRepeatedCopiesWithoutChangingAutoFree() async throws {
         let h = try Harness(services: AutomationSpy())
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -15231,6 +15246,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
             XCTAssertEqual(h.engine.phase, .idle)
             XCTAssertTrue(acks.isEmpty, "Unmatched bytes or a stale retry alone must never authorize a write")
+            XCTAssertNil(h.engine.lastConfirmedAutoFree)
+            XCTAssertFalse(h.engine.lastAutoFreeKeptTail)
             XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Auto-free paused") == true)
             if scenario == .automatic, unresolved {
                 let outcome = try XCTUnwrap(h.engine.lastOutcome)
@@ -15331,6 +15348,35 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             if replayCount > 385 {
                 print("Synthetic matched replay confirmed \(confirmed) steps, \(simOldest - 1000) freed, \(simNewest - simOldest) retained, at \(start.duration(to: .now))")
             }
+            // A confirmed release must remain visible across a relaunch without
+            // becoming permission to clear, change or re-use any file.
+            h.close()
+            services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self,
+                from: JSONEncoder().encode(services.state))
+            h = try Harness(root: root, services: services)
+            h.engine.refreshSummary()
+            XCTAssertTrue(h.engine.syncToVerifyCopies)
+            XCTAssertTrue(h.engine.lastAutoFreeKeptTail)
+            XCTAssertFalse(h.engine.offerVerificationSync)
+            XCTAssertEqual(h.engine.lastConfirmedAutoFree?.freed, replayCount - 64)
+            XCTAssertEqual(h.engine.lastConfirmedAutoFree?.remaining, 64)
+            XCTAssertEqual(h.engine.lastConfirmedAutoFree?.verifiedFiles, 2)
+            XCTAssertTrue(h.engine.manualFreeBlock?.contains("left the newest 64") == true)
+            let report = KeeperDiagnosticReport.build(engine: h.engine)
+            XCTAssertTrue(report.contains("freed=\(replayCount - 64) remaining=64 interruptedVerified=2"))
+            XCTAssertFalse(h.engine.canFreeArchivedBacklog)
+            XCTAssertFalse(h.engine.canClearReviewEvidence)
+            XCTAssertEqual(h.engine.interruptedCopies?.matched, 2)
+            XCTAssertTrue(h.radio.commands.isEmpty)
+            for (file, original) in originals { XCTAssertEqual(try Data(contentsOf: file), original) }
+            h.engine.setProtectedDataAvailable(false)
+            XCTAssertNil(h.engine.lastConfirmedAutoFree)
+            XCTAssertFalse(KeeperDiagnosticReport.build(engine: h.engine).contains("Last confirmed Auto-free:"))
+            h.engine.setProtectedDataAvailable(true)
+            try h.store.remember(.init(id: UUID(), name: "Other recorder"))
+            h.engine.reloadJournal()
+            XCTAssertNil(h.engine.lastConfirmedAutoFree)
+            XCTAssertFalse(h.engine.lastAutoFreeKeptTail)
             return
         }
 

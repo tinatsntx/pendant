@@ -46,6 +46,8 @@ final class AutoSyncScheduler {
         /// An unsuccessful comparison after a real completed batch. This can only
         /// suppress a duplicate download. It never supplies evidence for freeing.
         var interruptedMismatch: UUID?
+        /// Historical display only. Never a storage or scheduling input.
+        var lastAutoFree: AutoFreeConfirmation?
         var storageFraction: Double?
         /// When `storageFraction` was last read from a correlated status reply. Nil for a value migrated from an
         /// older build's sync history.
@@ -57,6 +59,19 @@ final class AutoSyncScheduler {
         var alerts: Set<Alert> = []
         var audioDay: Date?
         var audioSeconds: Double = 0
+    }
+
+    struct AutoFreeConfirmation: Codable, Equatable {
+        let sync: UUID
+        let recorder: UUID
+        let confirmedAt: Date
+        let freed: Int
+        let remaining: Int
+        let verifiedFiles: Int
+    }
+
+    func noteAutoFree(_ confirmation: AutoFreeConfirmation) {
+        state.lastAutoFree = confirmation
     }
 
     struct BackgroundDownload: Codable {
