@@ -315,7 +315,7 @@ private struct SyncSpeechSection: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 if let counts = progress?.library {
-                    coverage(counts, title: "All recordings")
+                    coverage(counts, title: "All recordings at last check")
                 } else if let progress {
                     Text("\(progress.queued.formatted()) clips waiting at the last check")
                 }

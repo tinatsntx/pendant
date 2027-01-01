@@ -415,7 +415,11 @@ public actor TranscriptStore {
 
     func updateQueuedCount(_ count: Int, recent: Int, coverage: TranscriptionCoverage) throws {
         var status = try autoTranscriptionStatus()
-        guard status.queuedCount != count || status.recentQueuedCount != recent || status.coverage != coverage else { return }
+        if status.queuedCount == count, status.recentQueuedCount == recent {
+            // A new download ID alone must not retry a failed disk write or
+            // move the existing threshold for resuming after a full volume.
+            guard status.coverage != coverage, !isWaitingForSpace() else { return }
+        }
         status.queuedCount = count
         status.coverage = coverage
         status.recentQueuedCount = recent

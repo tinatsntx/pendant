@@ -580,6 +580,7 @@ final class SyncEngine {
     private let background: (any KeeperBackgroundTask)?
     private var connection = UUID()
     private var clockAttempt: UUID?
+    private var localClockHint: AutoSyncScheduler.ClockHint?
     private var clockRequest: UInt32?
     private var clockWritten = false
     private var clockRetryPending = false
@@ -2955,6 +2956,7 @@ final class SyncEngine {
                         remaining: remainingStored, verifiedFiles: plan.verifiedPendingCount)
                     self.confirmedAutoFree = confirmation
                     self.automation?.noteAutoFree(confirmation)
+                    self.rememberClockHint(nil)
                 }
                 self.storageFreeingNotice = noticeText
                 if let prefix = self.autoBacklogFreePrefix, !prefix.isEmpty {
@@ -3431,6 +3433,9 @@ final class SyncEngine {
             return
         }
         if afterClock != nil, case .payload = event {
+            if let target, usesBacklogAutoFree, summary.recoveredPendingFiles > 0 {
+                rememberClockHint(.init(recorder: target, updateNext: false))
+            }
             unresolvedTraffic("Unexpected traffic while setting the Pendant clock")
         }
         let releasing = holdRelease != nil && !replayingHeldTraffic
@@ -3663,6 +3668,34 @@ final class SyncEngine {
         try radio.write(command)
     }
 
+    private func rememberClockHint(_ hint: AutoSyncScheduler.ClockHint?) {
+        localClockHint = hint
+        automation?.noteClockHint(hint)
+    }
+
+    /// A full recorder needs a quiet verification before it can record again.
+    /// For a non-full one, protect the first interrupted-file check, then give
+    /// the clock a turn even if the files never pass. Once verified, restore
+    /// ordinary clock updates regardless of growth or a later interrupted sync.
+    /// The file count is only a scheduling hint, never proof for Auto-free.
+    private func postponeClock(_ state: StorageState, recorder: UUID) -> Bool {
+        guard usesBacklogAutoFree, SyncWindow(state).count > 64 else { return false }
+        if state.freePages == 0 { return true }
+        let pending = summary.recoveredPendingFiles
+        guard pending > 0 else { return false }
+        if let hint = localClockHint ?? automation?.state.pendingClock, hint.recorder == recorder {
+            if hint.updateNext {
+                rememberClockHint(nil)
+                return false
+            }
+        } else if let receipt = confirmedAutoFree ?? automation?.state.lastAutoFree,
+                  receipt.recorder == recorder, receipt.verifiedFiles == pending {
+            return false
+        }
+        rememberClockHint(.init(recorder: recorder, updateNext: true))
+        return true
+    }
+
     // Only a download that passed archive readiness gets a clock write.
     // The transport callback and the Pendant's reply can arrive in either order.
     private func updateClockOnce(then resume: @escaping () -> Void) {
@@ -3832,9 +3865,12 @@ final class SyncEngine {
         let checkingFullStorage = usesBacklogAutoFree && snapshot.freePages == 0 && snapshot.totalPages > 64
         let needsBatch = syncToVerifyCopies && snapshot.totalPages - snapshot.freePages > 64 &&
             (pendingCheckSync == nil || pendingCheckSync != journal.history.last?.id)
-        if attempt == .automatic, !checkingFullStorage, !needsBatch,
+        // While the archive needs attention or an unlock check is pending,
+        // keep the short exact-session deduplication but only for status.
+        let statusOnly = checkingFullStorage && (summary.hasNonPendingEvidence || autoFreeWaitingForUnlock)
+        if attempt == .automatic, (!checkingFullStorage || statusOnly), !needsBatch,
            automation?.recentlyVerified(snapshot, recorder: target, now: now()) == true {
-            if clockAttempt != connection, usesBacklogAutoFree, !summary.hasEvidence, archiveReady,
+            if !checkingFullStorage, clockAttempt != connection, usesBacklogAutoFree, !summary.hasEvidence, archiveReady,
                protectedDataAvailable, !maintainingStorage, !exporting, !storagePending,
                !snapshot.isEmpty, let state = try? StorageState(snapshot: snapshot),
                let liveScope = try? PageScope(device: target.uuidString, session: state.session, epoch: KeeperArchive.epoch),
@@ -3929,21 +3965,15 @@ final class SyncEngine {
                 try requestPreflightStatus()
                 return
             }
-            // The clock write is optional and cannot change the dates already
-            // recorded on flash. Don't put a separate exchange between the OFF
-            // check and START when recovering a full recorder or verifying an
-            // interrupted save. An unexpected clock payload otherwise poisons
-            // the whole download, including its hold and its local speech pass.
-            let verifyingBacklog = usesBacklogAutoFree && SyncWindow(state).count > 64 &&
-                (state.freePages == 0 || (summary.recoveredPendingFiles > 0 && !lastAutoFreeKeptTail))
-            if !skipClock, !verifyingBacklog, clockAttempt != connection {
-                self.updateClockOnce { [weak self] in
-                    self?.prepareDownload(readiness, state: state, target: target, receivedAt: receivedAt, generation: generation)
+            if !skipClock, clockAttempt != connection {
+                if postponeClock(state, recorder: target) {
+                    recordBluetoothDiagnostic(detail: "Checking archived pages without a clock update")
+                } else {
+                    self.updateClockOnce { [weak self] in
+                        self?.prepareDownload(readiness, state: state, target: target, receivedAt: receivedAt, generation: generation)
+                    }
+                    return
                 }
-                return
-            }
-            if verifyingBacklog, !skipClock, clockAttempt != connection {
-                recordBluetoothDiagnostic(detail: "Checking archived pages without a clock update")
             }
             try startBatch(state: state, target: target)
         } catch {

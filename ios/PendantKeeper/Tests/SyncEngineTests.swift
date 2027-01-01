@@ -7582,6 +7582,62 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(f.writes, [1])
     }
 
+    func testClockResumesAfterGrowthAndInterruptedSyncAcrossRelaunch() async throws {
+        let services = AutomationSpy()
+        let f = try StorageSyncFixture(services: services)
+        let h = f.h
+        defer { try? FileManager.default.removeItem(at: h.root) }
+        try h.store.remember(.init(id: device, name: "Synthetic"))
+        h.engine.reloadJournal()
+        h.engine.setAutoFreeAfterSync(true)
+        let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...65).map { ($0, realPage($0, session: 3)) })
+        let saved = try XCTUnwrap(frames[5])
+        _ = try XCTUnwrap(h.engine.library).ingest(saved, device: device)
+        let pending = h.archiveRoot.appending(path: "recovery/pending")
+        try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+        let file = pending.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)")
+        try saved.write(to: file)
+        h.engine.refreshSummary()
+        startSync(h, oldest: 1, newest: 66, free: 35, total: 100)
+        XCTAssertTrue(h.radio.clocks.isEmpty, "Protect the first verification")
+        deliver(h, Array(1...65), override: frames)
+        h.radio.send(.wrote(.stopBatch))
+        let count = h.radio.commands.count
+        h.radio.send(.payload(status(oldest: 1, newest: 66, request: h.radio.lastRequest, free: 35, total: 100)))
+        let pre = try await f.waitForGET(after: count)
+        h.radio.send(.statusWritten(pre))
+        // One newly sealed page must be kept in addition to the original 64.
+        h.radio.send(.payload(status(oldest: 1, newest: 67, request: pre, free: 34, total: 100)))
+        try await f.until("first write") { f.writes == [1] }
+        h.radio.send(.storageFreeWritten)
+        let post = try await f.waitForGET(after: Int(pre))
+        h.radio.send(.statusWritten(post))
+        h.radio.send(.payload(status(oldest: 2, newest: 67, request: post, free: 35, total: 100)))
+        try await f.until("growth confirmed") { h.engine.phase == .idle }
+        XCTAssertEqual(h.engine.lastConfirmedAutoFree?.remaining, 65)
+        XCTAssertEqual(h.engine.lastConfirmedAutoFree?.verifiedFiles, 1)
+        XCTAssertFalse(h.engine.lastAutoFreeKeptTail)
+        startSync(h, oldest: 2, newest: 67, free: 35, total: 100)
+        XCTAssertEqual(h.radio.clocks.count, 1)
+        h.engine.cancel()
+        confirmStop(h)
+        try await f.until("cancelled") { h.engine.phase == .idle }
+        XCTAssertNotEqual(h.engine.lastOutcome?.id, h.engine.lastConfirmedAutoFree?.sync)
+        XCTAssertEqual(f.writes, [1])
+        h.close()
+        services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(services.state))
+        let next = try Harness(root: h.root, services: services)
+        defer { next.close() }
+        next.radio.storageWriter = { _ in XCTFail("A clock hint cannot authorize a write") }
+        next.engine.setStorageForeground(true)
+        next.engine.refreshSummary()
+        XCTAssertEqual(next.engine.lastConfirmedAutoFree?.remaining, 65)
+        startSync(next, oldest: 2, newest: 67, free: 35, total: 100)
+        XCTAssertEqual(next.radio.clocks.count, 1)
+        XCTAssertEqual(try Data(contentsOf: file), saved)
+        XCTAssertEqual(f.writes, [1])
+    }
+
     func testRecentVerifiedBacklogGoesStraightToFreeingWithoutClock() async throws {
         let f = try StorageSyncFixture()
         let h = f.h
@@ -14722,6 +14778,99 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.status, .startBatch])
         XCTAssertFalse(h.engine.isFreeingBacklog)
         XCTAssertEqual(h.engine.phase, .receiving)
+    }
+
+    @MainActor
+    func testUnresolvedNonFullVerificationGivesClockATurnAfterRelaunch() async throws {
+        let services = AutomationSpy()
+        var h = try Harness(services: services)
+        let root = h.root
+        defer { h.close(); try? FileManager.default.removeItem(at: root) }
+        h.engine.setStorageForeground(true)
+        try h.store.remember(.init(id: device, name: "Synthetic"))
+        h.engine.reloadJournal()
+        h.engine.setAutoFreeAfterSync(true)
+        let pending = h.archiveRoot.appending(path: "recovery/pending")
+        try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+        let file = pending.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)")
+        let saved = realPage(1, session: 3)
+        try saved.write(to: file)
+        h.engine.refreshSummary()
+        for (i, count) in [0, 1, 0, 1].enumerated() {
+            if i > 0 {
+                h.close()
+                services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(services.state))
+                h = try Harness(root: root, services: services)
+                h.engine.setStorageForeground(true)
+                h.engine.refreshSummary()
+            }
+            h.radio.storageWriter = { _ in XCTFail("A deferred clock never authorizes a write") }
+            if i == 1 {
+                h.radio.replyToClock = false
+                h.engine.syncNow()
+                h.radio.send(.found(device, "Synthetic"))
+                h.radio.ready()
+                h.radio.send(.payload(status(oldest: 1, newest: 66, request: h.radio.lastRequest, free: 35, total: 100)))
+                h.radio.send(.payload(status(oldest: 1, newest: 66, request: nil, free: 35, total: 100)))
+                h.scheduler.fire()
+                XCTAssertTrue(h.engine.journal.active?.held == true)
+            } else {
+                startSync(h, oldest: 1, newest: 66, free: 35, total: 100)
+            }
+            XCTAssertEqual(h.radio.clocks.count, count)
+            h.engine.cancel()
+            confirmStop(h)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(try Data(contentsOf: file), saved)
+        }
+    }
+
+    @MainActor
+    func testRecentFullStatusWithSkippedFilesOrWaitingForUnlockIsReadOnly() async throws {
+        for waiting in [false, true] {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            h.engine.setStorageForeground(true)
+            try h.store.remember(.init(id: device, name: "Synthetic"))
+            h.engine.reloadJournal()
+            if waiting { h.engine.setAutoFreeAfterSync(true) }
+            h.radio.storageWriter = { _ in XCTFail("Status only") }
+            startSync(h, oldest: 1, newest: 66, free: 0, total: 65)
+            if waiting {
+                h.engine.setStorageForeground(false)
+                h.engine.setProtectedDataAvailable(false)
+            }
+            let frames = Dictionary(uniqueKeysWithValues: (UInt32(1)...65).map { ($0, realPage($0, session: 3)) })
+            deliver(h, Array(1...65), override: frames)
+            h.radio.send(.wrote(.stopBatch))
+            func answer() {
+                h.radio.send(.payload(status(oldest: 1, newest: 66, request: h.radio.lastRequest, free: 0, total: 65)))
+            }
+            answer()
+            XCTAssertEqual(h.engine.phase, .idle)
+            if waiting {
+                XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
+            } else {
+                let conflicting = realPage(1, session: 3, packets: 25)
+                _ = try XCTUnwrap(h.engine.library).ingest(conflicting, device: device)
+                h.engine.refreshSummary()
+                XCTAssertTrue(h.engine.summary.hasNonPendingEvidence)
+                h.engine.setAutoFreeAfterSync(true)
+            }
+            let count = h.radio.commands.count
+            let last = h.engine.lastOutcome
+            h.clock.date += 301
+            h.engine.wakeAutomatic(.foreground)
+            h.radio.send(.found(device, "Synthetic"))
+            h.radio.ready()
+            answer()
+            XCTAssertEqual(Array(h.radio.commands.dropFirst(count)), [.status], h.engine.message)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(h.engine.lastOutcome?.id, last?.id)
+            XCTAssertEqual(h.engine.autoFreeWaitingForUnlock, waiting)
+        }
     }
 
     @MainActor

@@ -985,6 +985,12 @@ private final class FullAfterWrites: @unchecked Sendable {
     #expect(await queue.servableCount == 1)
     #expect(await store.isWaitingForSpace())
     #expect(try await !queue.needsCharging())
+    // A different download with identical counts is display-only. The
+    // checkpoint still throws on every write, so this must not hit the disk.
+    let replay = TranscriptionGroup(id: UUID(), recordingIDs: ["english"])
+    #expect(try await queue.refresh([spanish, recording("english", 2)], group: replay) == 2)
+    #expect(try await store.autoTranscriptionStatus().coverage?.groupID == nil)
+    #expect(await store.isWaitingForSpace())
     space.value += TranscriptStore.retryGrowth
     #expect(await !store.isWaitingForSpace())
     #expect(try await store.autoTranscriptionStatus().queuedCount == 2)

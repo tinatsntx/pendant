@@ -79,6 +79,7 @@ Recordings are grouped by day. Open one to play it, change speed, transcribe it,
 ## The Pendant tab
 
 - **Sync** shows the connection, battery and signal, how full the Pendant is, the last sync, and the automatic sync settings.
+- In **Sync → Transcription**, check how many clips have saved transcripts, how many are waiting, and which need attention. A download of thousands of pages can contain far fewer clips. **Last download** counts clips overlapping the latest complete transfer, including clips already saved before it. **All recordings at last check** covers the library.
 - **Archive** shows what is saved, Pendant storage, transcription, the speech model and language, **Save backup to Files**, AI settings, Diagnostics and About.
 
 **AI settings** lets you add a key for Claude or OpenAI, or a model on your Mac. In this version that only tests the connection: no feature sends your recordings or text to a provider.
@@ -153,11 +154,14 @@ The Pendant holds [about 38 hours](pendant.md#how-much-it-holds). Copying record
 
 Both work from the oldest page forward. Before each group, Keeper reads its copy on this iPhone again and checks it. It stops at a gap or a copy it can't verify, and always keeps at least the newest 64 pages, about a minute and a half, on the Pendant. If the phone locks first, Auto-free checks again after you unlock it with the Pendant nearby.
 
-[Skipped files](#when-something-goes-wrong) can hold freeing back. Which kind you have is under **Archive → Review skipped files**:
+Look for **Last confirmed Auto-free** in **Sync** to see how many pages were freed and how many remained at that check. A completed download alone does not confirm that any space was freed.
+
+Keeper separates [skipped files](#when-something-goes-wrong) from interrupted saves. Check **Archive → Review skipped files** for the first group and **Sync → Check saved copies** for the second.
 
 - **Unverified packets, differing copies or quarantined files** stop both kinds of freeing until they are dealt with.
 - **Interrupted saves** are files left over from an unfinished write. Open **Pendant → Sync → Check saved copies** beside the Auto-free switch. **Check again on this iPhone** compares the files locally, even during a download. It keeps them all. If a file is empty or has no exact match, keep the app and save a backup before investigating. Clearing skipped files cannot resolve this warning.
 - If every file matches and Auto-free is enabled, a complete sync and a fresh check on the connected Pendant are still required. Use **Sync and verify for Auto-free** when offered. The local comparison alone never frees space.
+- If that check fails and the Pendant is still full, automatic checks can skip downloading the same range again for an hour. Repeated unsuccessful attempts increase that wait to two hours and then four. Keep the iPhone unlocked with Keeper open and the Pendant nearby if you want to try manually sooner.
 - After a complete sync with an unresolved mismatch, Keeper can skip downloading that identical range again for up to a day. It still checks for new pages. New data, a repaired copy or a manual sync can start a download sooner. If the download itself was interrupted, the Pendant may send already-saved pages again.
 
 There is no waiting period yet between copying a recording and freeing it, and Keeper cannot tell whether an iCloud backup has finished. If you want a second copy first, check your last iPhone backup or save one to Files before you free space. A 24-hour wait is on the [roadmap](../ROADMAP.md).

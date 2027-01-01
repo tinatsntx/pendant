@@ -49,6 +49,7 @@ final class AutoSyncScheduler {
         /// For display and restoring ordinary clock maintenance only.
         /// Never evidence for clearing pages or skipping downloads.
         var lastAutoFree: AutoFreeConfirmation?
+        var pendingClock: ClockHint?
         var storageFraction: Double?
         /// When `storageFraction` was last read from a correlated status reply. Nil for a value migrated from an
         /// older build's sync history.
@@ -73,6 +74,17 @@ final class AutoSyncScheduler {
 
     func noteAutoFree(_ confirmation: AutoFreeConfirmation) {
         state.lastAutoFree = confirmation
+    }
+
+    /// For the optional clock exchange only. A noisy exchange protects the
+    /// next verification. Postponing it once leaves the next clock update due.
+    struct ClockHint: Codable, Equatable {
+        let recorder: UUID
+        let updateNext: Bool
+    }
+
+    func noteClockHint(_ hint: ClockHint?) {
+        if state.pendingClock != hint { state.pendingClock = hint }
     }
 
     struct BackgroundDownload: Codable {
