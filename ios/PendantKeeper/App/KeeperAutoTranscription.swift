@@ -1,6 +1,56 @@
 import Foundation
 import Observation
 
+/// The range is only a filter for displaying counts. Older recording sessions
+/// can occur within a single download. An open newest page is not part of it.
+extension SyncOutcome {
+    func includesAudio(device: String, first: UInt32, last: UInt32) -> Bool {
+        guard isClean, peripheral?.uuidString == device, let window, received == window.count,
+              let stored = window.stored, first <= last else { return false }
+        return last >= stored.first && first <= stored.last
+    }
+}
+
+/// Only counts and queue events can reach diagnostics. In particular, never
+/// forward the queue's raw error strings, recording IDs or transcription text.
+struct SpeechProgress: Equatable, Sendable {
+    struct Counts: Equatable, Sendable {
+        let saved: Int
+        let queued: Int
+        let inCloud: Int
+        let tooShort: Int
+        let retryLimit: Int
+        var total: Int { saved + queued + inCloud + tooShort + retryLimit }
+
+        var detail: String {
+            var items = ["\(queued.formatted()) waiting"]
+            if inCloud > 0 { items.append("\(inCloud.formatted()) in iCloud") }
+            if tooShort > 0 { items.append("\(tooShort.formatted()) below the minimum length") }
+            if retryLimit > 0 { items.append("\(retryLimit.formatted()) reached the retry limit") }
+            return items.joined(separator: " · ")
+        }
+
+        var diagnostic: String {
+            "clips=\(total) saved=\(saved) queued=\(queued) inCloud=\(inCloud) short=\(tooShort) retryLimit=\(retryLimit)"
+        }
+    }
+
+    let library: Counts?
+    let downloadID: UUID?
+    let download: Counts?
+    let queued: Int
+    let recent: Int?
+    let lastRun: Date?
+    let lastSave: Date?
+    let engineUnavailable: Bool
+    let hadFailure: Bool
+
+    func counts(for outcome: SyncOutcome?) -> Counts? {
+        guard let downloadID, downloadID == outcome?.id else { return nil }
+        return download
+    }
+}
+
 /// Owned by the application delegate. A Bluetooth or protected-data event can
 /// deliver work without SwiftUI rendering another frame. Observe again after
 /// the mutation, coalescing a burst of changes into one current decision.
@@ -389,6 +439,20 @@ import PendantAudio
 import PendantTranscripts
 import UIKit
 
+extension SpeechProgress {
+    init(status: AutoTranscriptionStatus) {
+        func counts(_ data: TranscriptionCounts) -> Counts {
+            Counts(saved: data.saved, queued: data.queued, inCloud: data.inCloud,
+                   tooShort: data.tooShort, retryLimit: data.retryLimit)
+        }
+        self.init(library: status.coverage.map { counts($0.library) },
+                  downloadID: status.coverage?.groupID, download: status.coverage.map { counts($0.group) },
+                  queued: status.queuedCount, recent: status.recentQueuedCount, lastRun: status.lastRun,
+                  lastSave: status.lastTranscribedAt, engineUnavailable: status.engineUnavailableReason != nil,
+                  hadFailure: status.lastFailure != nil)
+    }
+}
+
 /// Own one instance alongside the shared KeeperMedia for the current archive.
 @MainActor
 final class KeeperAutoTranscription {
@@ -396,23 +460,37 @@ final class KeeperAutoTranscription {
     private let media: KeeperMedia
     private let store: TranscriptStore
     private let queue: AutoTranscriptionQueue
+    private let lastDownload: @MainActor () -> SyncOutcome?
     private let requestCharging: @MainActor (_ earliest: Date?) throws -> Void
     private var running = false
     private let chargingStart = KeeperChargingStart()
 
-    init(media: KeeperMedia, requestCharging: @escaping @MainActor (_ earliest: Date?) throws -> Void) throws {
+    init(media: KeeperMedia, requestCharging: @escaping @MainActor (_ earliest: Date?) throws -> Void,
+         lastDownload: @escaping @MainActor () -> SyncOutcome? = { nil }) throws {
         let store = try media.openTranscriptStore()
         self.media = media
+        self.lastDownload = lastDownload
         self.store = store
         self.queue = OnDeviceTranscriber.automaticQueue(store: store) { TranscriptionLanguageSettings.shared.transcriptionLocale(for: $0) }
         self.requestCharging = requestCharging
+    }
+
+    private func downloadGroup(in snapshot: RecordingIndex.Snapshot) -> TranscriptionGroup? {
+        guard let download = lastDownload(), download.isClean else { return nil }
+        let members = snapshot.recordings.lazy.filter {
+            download.includesAudio(device: $0.scope.device, first: $0.firstIndex, last: $0.lastIndex)
+        }
+        // The queue counts only listed recordings, even when the same pages
+        // were saved twice under different Bluetooth identifiers.
+        return TranscriptionGroup(id: download.id, recordingIDs: Set(members.map(\.id)))
     }
 
     /// Call after the archive commits a sync. The owner submits its existing charging request.
     func scheduleIfNeeded() async throws -> Bool {
         let queue = queue
         try await KeeperTranscriptionScan.schedule(scan: { try await refresh() },
-                                                   refreshQueue: { try await queue.refresh($0.listedRecordings.map(Self.input)) },
+                                                   refreshQueue: { try await queue.refresh($0.listedRecordings.map(Self.input),
+                                                                                           group: self.downloadGroup(in: $0)) },
                                                    needsCharging: { try await needsCharging() }, request: { try requestChargingRun() })
         return await queue.hasReadySpeech
     }
@@ -513,6 +591,7 @@ final class KeeperAutoTranscription {
         guard mayStartClip() else { return }
         statusChanged("Checking which recordings need transcripts…")
         let recordings = snapshot.listedRecordings.map(Self.input)
+        let group = downloadGroup(in: snapshot)
         let byID = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         let index = media.index
         let summarizer = DailySummarizer()
@@ -523,7 +602,7 @@ final class KeeperAutoTranscription {
             foreground: UIApplication.shared.applicationState == .active, systemGrant: expiration != nil || recentSince == nil)
         func recognize(until end: Date, recover: Bool = false) async throws {
             try await queue.run(recordings, deadline: end, recentSince: recentSince, olderLimit: olderLimit,
-                                chargingPrioritySince: recentSince == nil ? hour : nil, recoverOneDeferred: recover,
+                                chargingPrioritySince: recentSince == nil ? hour : nil, group: group, recoverOneDeferred: recover,
                                 beforeChargingBacklog: { [store] in try await summarizer.regenerateChangedDays(in: store) },
                                 mayStartClip: {
                                     guard await mayStartClip() else { return false }

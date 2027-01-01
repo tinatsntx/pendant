@@ -26,14 +26,6 @@ struct StorageFreeingSettings: View {
     @State private var confirmingBacklog = false
     @State private var confirmingAutoFree = false
 
-    private var visibleNotice: String? {
-        guard let notice, !notice.isEmpty else { return nil }
-        if autoFreeAfterSync && !hasPassedTrial && !pending && notice.contains("Run the first storage-free trial again") {
-            return nil
-        }
-        return notice
-    }
-
     var body: some View {
         Section {
             if let freed = backlogFreed, let target = backlogTarget {
@@ -94,8 +86,8 @@ struct StorageFreeingSettings: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            if let visibleNotice {
-                Text(visibleNotice)
+            if let notice {
+                Text(notice)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

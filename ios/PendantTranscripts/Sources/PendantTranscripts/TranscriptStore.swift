@@ -413,10 +413,11 @@ public actor TranscriptStore {
         }
     }
 
-    func updateQueuedCount(_ count: Int, recent: Int) throws {
+    func updateQueuedCount(_ count: Int, recent: Int, coverage: TranscriptionCoverage) throws {
         var status = try autoTranscriptionStatus()
-        guard status.queuedCount != count || status.recentQueuedCount != recent else { return }
+        guard status.queuedCount != count || status.recentQueuedCount != recent || status.coverage != coverage else { return }
         status.queuedCount = count
+        status.coverage = coverage
         status.recentQueuedCount = recent
         if count == 0 {
             status.engineUnavailableReason = nil

@@ -165,6 +165,10 @@ struct SyncOutcome: Codable, Equatable, Identifiable {
     var outsideWindow = 0
     var origin: SyncOrigin?
     var confirmedRecordingGrowth: Bool?
+    /// Scheduling only. Older builds could finish capturing every page while an
+    /// unverified START hold suppressed the storage check. A legacy "complete"
+    /// must not postpone the first clean verification after an upgrade.
+    var fullWindowStopSession: UInt32?
     var missingRanges: [PageGap]?
     var needsCoverageReconciliation: Bool?
     var missing = 0

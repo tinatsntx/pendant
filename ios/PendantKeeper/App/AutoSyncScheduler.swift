@@ -272,6 +272,22 @@ final class AutoSyncScheduler {
         state.interruptedMismatch = sync
     }
 
+    /// A full recorder can advance its current session without sealing another
+    /// page. Space automatic downloads from the actual completed batch, never
+    /// from a status poll. This comparison is deliberately unavailable to the
+    /// storage writer, which requires an exact live session match.
+    func deferFullReplay(_ live: SyncWindow, recorder: UUID, prior: SyncOutcome?, now: Date) -> Bool {
+        guard state.failures == 0, let prior, prior.peripheral == recorder, prior.isClean,
+              prior.needsCoverageReconciliation != true, prior.missingRanges?.isEmpty == true,
+              let start = prior.window, let stopSession = prior.fullWindowStopSession,
+              start.freePages == 0, start.count > 64, prior.received == start.count,
+              live.agreesWithOccupiedSlots, live.freePages == 0, live.totalPages == start.totalPages,
+              live.oldest == start.oldest, live.newest == start.newest,
+              start.session <= stopSession, stopSession <= live.session,
+              (0..<(24 * 3600)).contains(now.timeIntervalSince(prior.finished)) else { return false }
+        return true
+    }
+
     /// When a completed batch could not resolve the same interrupted files, repeating
     /// it every five minutes prevents speech from catching up on a full Pendant. A
     /// changed status, a repaired file or a new journal outcome ends the hold. Check

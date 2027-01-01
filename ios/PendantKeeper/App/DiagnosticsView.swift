@@ -9,28 +9,31 @@ struct DiagnosticsView: View {
     @Environment(KeeperAutomation.self) private var automation
     @State private var sharedReport: DiagnosticReportFile?
     @State private var exportStatus: String?
+    @State private var preparingReport = false
 
     var body: some View {
         Form {
             Section {
                 Button {
-                    exportAndShareReport()
+                    prepareReport(share: true)
                 } label: {
                     Label("Export & share diagnostic report", systemImage: "square.and.arrow.up")
                 }
                 Button {
-                    copyReportToClipboard()
+                    prepareReport(share: false)
                 } label: {
                     Label("Copy report to clipboard", systemImage: "doc.on.doc")
                 }
                 if let exportStatus {
                     Text(exportStatus).font(.footnote).foregroundStyle(.secondary)
                 }
+                if preparingReport { ProgressView("Preparing report") }
             } header: {
                 Text("Diagnostic report")
             } footer: {
-                Text("Saves a plain-text report to Files › On My iPhone › \(KeeperAppName.display) › Exports and opens the share sheet. Includes app state, archive health, fault details, sync history, and Bluetooth events. Contains no audio, transcripts, or AI notes.")
+                Text("Saves a plain-text report to Files › On My iPhone › \(KeeperAppName.display) › Exports and opens the share sheet. Includes app state, archive health, fault details, sync history, transcription counts, and Bluetooth events. Contains no audio, transcripts, or AI notes.")
             }
+            .disabled(preparingReport)
 
             if engine.archiveStoppedForProtection || ((engine.ioFaulted || engine.archivePausedUnlocked) && engine.phase == .idle) {
                 Section(engine.archiveStoppedForProtection ? "Archive stopped" : "Archive recovery") {
@@ -131,7 +134,20 @@ struct DiagnosticsView: View {
         }
     }
 
-    private func buildReportText() -> String {
+    private func prepareReport(share: Bool) {
+        guard !preparingReport else { return }
+        preparingReport = true
+        Task {
+            defer { preparingReport = false }
+            let progress = await automation.speechProgress()
+            guard !Task.isCancelled else { return }
+            let text = buildReportText(speech: progress)
+            if share { exportAndShareReport(text) }
+            else { copyReportToClipboard(text) }
+        }
+    }
+
+    private func buildReportText(speech: SpeechProgress?) -> String {
         let freeSpace = (try? URL.documentsDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage
         let device = KeeperDiagnosticReport.DeviceSnapshot(
@@ -147,14 +163,15 @@ struct DiagnosticsView: View {
             buildInfo: .current,
             device: device,
             automationProblem: automation.problem,
+            speech: speech,
+            speechRunning: automation.recentRunning,
             audioCoverage: device.protectedDataAvailable
                 ? automation.media?.audioByDay.mapValues { $0.diagnosticCounts } ?? [:] : [:]
         )
     }
 
-    private func exportAndShareReport() {
+    private func exportAndShareReport(_ text: String) {
         do {
-            let text = buildReportText()
             let url = try KeeperDiagnosticReport.writeFile(text, in: .documentsDirectory)
             exportStatus = "Saved \(url.lastPathComponent) to Exports."
             sharedReport = DiagnosticReportFile(url: url)
@@ -163,8 +180,7 @@ struct DiagnosticsView: View {
         }
     }
 
-    private func copyReportToClipboard() {
-        let text = buildReportText()
+    private func copyReportToClipboard(_ text: String) {
         UIPasteboard.general.setItems(
             [["public.utf8-plain-text": text]],
             options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(600)]

@@ -28,7 +28,7 @@ struct InterruptedCopyReview: Equatable, Sendable {
 
     var explanation: String {
         if matchesAll {
-            return "Keeper found identical copies on this iPhone. Auto-free still needs a complete download and a fresh storage check. It keeps the newest 64 pages."
+            return "These files match saved copies on this iPhone. Keeper keeps the interrupted files for recovery. Before clearing older pages, Auto-free checks the complete download and the Pendant’s current storage. It keeps the newest 64 pages."
         }
         if copies.contains(.inaccessible) {
             return "Keeper couldn’t read every file safely. Unlock this iPhone and check again. Auto-free stays paused."
