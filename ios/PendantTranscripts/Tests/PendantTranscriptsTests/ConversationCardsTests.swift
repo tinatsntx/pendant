@@ -280,6 +280,46 @@ func seedCardsLibrary(_ store: TranscriptStore) async throws {
     #expect(await split.find("harbor weather").isEmpty)
 }
 
+@Test func highlightTermsKeepInternalApostrophesAndUnicode() {
+    let terms = ExtractiveConversationNotes.words("''' 'L'été' it's 'April' 88 ''123'' café acción 東京駅 O'Neil")
+    #expect(terms == ["l'été", "april", "café", "acción", "東京駅", "o'neil"])
+}
+
+@Test func existingHighlightsRefreshWithoutDiscardingTheSavedTranscriptOrChangingPrivateCards() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    let id = cardsID(10)
+    try await world.store.save(cardsTranscript(id, start: cardsDate(cardsDay1, "09:00:00"), [
+        (0, 2, "Can we approve"), (2, 4, "the $49.95 invoice?"),
+        (4, 6, "Do not pay"), (6.1, 7, "until Thursday.")
+    ]))
+    let versions = await world.store.versions(of: [id])
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let day = try #require(try await world.cache.day(cardsDay1))
+    let row = try #require(day.conversations.first)
+    let old = StoredConversation(id: row.id, day: row.day, start: row.start, end: row.end, sources: row.sources,
+        firstPassage: row.firstPassage, sourceFingerprint: row.sourceFingerprint, isPrivate: false,
+        notes: ConversationNotes(title: "Old", summary: "Can we approve. until Thursday.", topics: []),
+        engine: .extractive, writer: "extractive#extractive-1", modelID: nil, promptVersion: "extractive-1",
+        generatedAt: row.generatedAt)
+    try await world.cache.replaceDay(StoredDay(day: day.day, timeZone: day.timeZone, fingerprint: day.fingerprint,
+                                               generatedAt: day.generatedAt, conversations: [old]))
+    let target = "Can we approve the $49.95 invoice? Do not pay until Thursday."
+    let reader = world.reader()
+    #expect(try await reader.conversation(on: cardsDay1, containing: row.firstPassage)?.notes?.summary == target)
+    let card = try #require(try await reader.cards(for: cardsDay1).cards.first)
+    guard case .ready(let notes, .extractive) = card.state else { Issue.record("Expected local notes"); return }
+    #expect(notes.summary == target)
+    let marks = TestMarks()
+    marks.mark(id)
+    #expect(try await world.reader(marks: marks).recent(on: cardsDay1).first?.notes == nil)
+    #expect(try await world.cache.day(cardsDay1)?.conversations.first == old)
+    #expect(try await world.generator().needsWork())
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    #expect(try await world.cache.day(cardsDay1)?.conversations.first?.notes?.summary == target)
+    #expect(await world.store.versions(of: [id]) == versions)
+}
+
 @Test func answersPreferThePhraseAndIgnoreDiacriticAndCaseDifferences() async throws {
     let world = try makeCardsWorld()
     defer { try? FileManager.default.removeItem(at: world.root) }

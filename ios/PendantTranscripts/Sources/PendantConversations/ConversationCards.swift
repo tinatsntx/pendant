@@ -111,7 +111,9 @@ public struct ConversationCardReader: Sendable {
                 state = .private
             } else if let row = byID[span.id], row.sourceFingerprint == span.fingerprint, !row.isPrivate,
                       let notes = row.notes, let engine = row.engine {
-                state = .ready(notes, engine)
+                // Correct older local highlights from the live, non-private
+                // span immediately. Only the charge run updates the cache.
+                state = .ready(row.needsNewHighlights ? ExtractiveConversationNotes.write(span) : notes, engine)
             } else {
                 state = generating ? .generating : .notGenerated
             }

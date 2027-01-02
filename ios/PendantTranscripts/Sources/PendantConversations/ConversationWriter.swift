@@ -28,7 +28,7 @@ public struct ConversationWriter: Sendable {
     /// Bump to rewrite every model-written card.
     public static let promptVersion = "conversation-cards-2"
     /// Bump to rewrite every extractive card.
-    public static let extractiveVersion = "extractive-1"
+    public static let extractiveVersion = "extractive-2"
     /// The most passage text sent in one request. Apple's on-device model has a 4,096-token window.
     static let inputBudget = 6_000
     /// The most of one passage sent.
@@ -54,6 +54,14 @@ public struct ConversationWriter: Sendable {
         if let model { name = model } else { name = (try? await provider.models())?.first?.ref.model }
         guard let name, !name.isEmpty else { return PreparedWriter(model: nil) }
         return PreparedWriter(model: (provider, ModelRef(provider: provider.descriptor.id, model: name)))
+    }
+}
+
+extension StoredConversation {
+    /// Failed model requests can also leave local highlights under the model's
+    /// writer key. Check what actually produced the notes, including on upgrade.
+    var needsNewHighlights: Bool {
+        engine == .extractive && promptVersion != ConversationWriter.extractiveVersion
     }
 }
 
@@ -318,8 +326,16 @@ enum ExtractiveConversationNotes {
 
     static func words(_ text: String) -> [String] {
         text.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'")) }
-            .filter { $0.count >= 3 && $0.count <= 40 && !stopWords.contains($0) && !$0.allSatisfy(\.isNumber) }
+            .compactMap { token in
+                // Only edge apostrophes need trimming. Keep contractions and
+                // Unicode word boundaries without a Foundation call per word.
+                var word = token
+                while word.first == "'" { word.removeFirst() }
+                while word.last == "'" { word.removeLast() }
+                guard (3...40).contains(word.count), !word.allSatisfy(\.isNumber) else { return nil }
+                let value = String(word)
+                return stopWords.contains(value) ? nil : value
+            }
     }
 
     private static func capitalized(_ text: String) -> String {

@@ -92,7 +92,8 @@ public struct RecentConversation: Identifiable, Sendable {
         } else if let generated {
             notes = generated.notes
             modelWritten = generated.engine == .onDeviceModel
-        } else if let cached, !cached.isPrivate, cached.sourceFingerprint == span.fingerprint, let saved = cached.notes {
+        } else if let cached, !cached.isPrivate, !cached.needsNewHighlights,
+                  cached.sourceFingerprint == span.fingerprint, let saved = cached.notes {
             notes = saved
             modelWritten = cached.engine == .onDeviceModel
         } else {
