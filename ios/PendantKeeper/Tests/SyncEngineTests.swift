@@ -14891,6 +14891,15 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                               deviceLogs: true)
     }
 
+    @MainActor
+    func testLockedWakesPreserveFullBatchWithTwoInterruptedCopiesAndOlderGaps() async throws {
+        // Only the unchanged session can release anything after unlock.
+        for session: UInt32 in [52, 53] {
+            try await runAutoFree(.automatic, interrupted: .duplicates, replayCount: 385,
+                                  deviceLogs: true, lockedWakeSession: session)
+        }
+    }
+
     #endif
 
     @MainActor
@@ -15792,9 +15801,35 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    private func addEarlierGaps(_ h: Harness, newest: UInt32) throws {
+        // A full journal can have many overlapping gaps from earlier sessions.
+        // None is evidence for, or a reason to discard, the latest completed sync.
+        var saved = try h.store.load()
+        var windows: [OutstandingWindow] = []
+        for n in 0..<59 {
+            let id = UUID()
+            let window = SyncWindow(oldest: 1000, newest: newest, session: UInt32(12 + n / 2),
+                                    freePages: 0, totalPages: UInt64(newest - 1000))
+            let gap = PageGap(first: 1000 + UInt32(n), last: newest - 1)
+            windows.append(OutstandingWindow(id: id, peripheral: device, window: window, gaps: [gap]))
+            var prior = SyncOutcome(id: id, peripheral: device, window: window, started: .distantPast,
+                                    finished: .distantPast, result: .incomplete)
+            prior.missingRanges = [gap]
+            prior.missing = gap.count
+            saved.history.insert(prior, at: 0)
+        }
+        saved.outstanding = windows
+        XCTAssertTrue(saved.hasValidWindows)
+        try JSONEncoder.keeper.encode(saved).write(to: h.store.directory.appending(path: "sync-journal.json"))
+        h.engine.reloadJournal()
+        XCTAssertNil(h.engine.journalProblem)
+        XCTAssertEqual(h.engine.outstanding, windows)
+    }
+
+    @MainActor
     private func runAutoFree(_ scenario: AutoFreeCase, backgroundAtCommit: Bool? = nil,
                              interrupted: InterruptedCopies? = nil, replayCount: Int = 100,
-                             deviceLogs: Bool = false) async throws {
+                             deviceLogs: Bool = false, lockedWakeSession: UInt32? = nil) async throws {
         var h = try Harness()
         let root = h.root
         defer { h.close(); try? FileManager.default.removeItem(at: root) }
@@ -15898,6 +15933,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             startSync(h, oldest: 1, newest: 1)
             deliver(h, [1])
             confirmStop(h)
+            if lockedWakeSession != nil { try addEarlierGaps(h, newest: simNewest) }
             h.clock.date += 1200
             h.engine.wakeAutomatic(.foreground)
         } else {
@@ -16021,6 +16057,28 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                 XCTAssertEqual(h.engine.phase, .idle)
                 XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
                 if verifiedReplay && !h.engine.autoFreeWaitingForUnlock { return }
+                if let session = lockedWakeSession {
+                    let completed = try XCTUnwrap(h.engine.lastOutcome)
+                    let gaps = h.engine.outstanding
+                    XCTAssertEqual(gaps.count, 59)
+                    for elapsed in [1200, 8 * 3600, 26 * 3600] {
+                        h.clock.date += TimeInterval(elapsed)
+                        let before = h.radio.commands.count
+                        h.engine.wakeAutomatic(.interval)
+                        h.radio.send(.found(device, "Synthetic"))
+                        h.radio.ready()
+                        h.radio.send(.payload(status(oldest: simOldest, newest: simNewest,
+                            request: h.radio.lastRequest, free: 0, total: simTotal, session: session)))
+                        XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.status])
+                        XCTAssertEqual(h.engine.phase, .idle)
+                        XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
+                        XCTAssertEqual(h.engine.lastOutcome?.id, completed.id)
+                        XCTAssertEqual(h.engine.outstanding, gaps)
+                        XCTAssertTrue(acks.isEmpty)
+                        guard h.engine.phase == .idle else { return }
+                    }
+                    commandsBeforeAutoFree = h.radio.commands.count
+                }
                 if scenario == .disabled || scenario == .manualFree { h.engine.setAutoFreeAfterSync(false) }
                 if scenario == .changedRecorder {
                     try h.store.remember(.init(id: UUID(), name: "Other"))
@@ -16089,12 +16147,14 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         let get1 = try await waitGET(after: commandsBeforeAutoFree)
         h.radio.send(.statusWritten(get1))
         XCTAssertTrue(acks.isEmpty)
-        if scenario == .changedSession {
+        if scenario == .changedSession || lockedWakeSession == 53 {
             h.radio.send(.payload(status(oldest: simOldest, newest: simNewest, request: get1,
-                                         free: 900, total: simTotal, session: 53)))
+                                         free: simTotal - UInt64(replayCount), total: simTotal, session: 53)))
             for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
             XCTAssertEqual(h.engine.phase, .idle)
             XCTAssertTrue(acks.isEmpty)
+            XCTAssertNil(h.engine.lastConfirmedAutoFree)
+            XCTAssertTrue(h.engine.storageNoticeForDisplay?.contains("didn’t match") == true, h.engine.message)
             return
         }
         h.radio.send(.payload(openNewestStatus(requestID: get1, newest: freshNewest)))
