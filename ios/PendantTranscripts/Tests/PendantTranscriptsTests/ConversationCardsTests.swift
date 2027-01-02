@@ -176,6 +176,18 @@ func seedCardsLibrary(_ store: TranscriptStore) async throws {
     #expect(await store.rebuildAttempts == attempts)
 }
 
+/// The fixture deliberately blocks a synchronous save checkpoint. Give each
+/// side a worker so the blocked save cannot consume the last cooperative
+/// thread on a busy Simulator. Reads still use the exact same store actor.
+private final class FileReadTestExecutor: TaskExecutor {
+    private let queue = DispatchQueue(label: "keeper.test.file-read", qos: .userInitiated)
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
+    }
+}
+
 @Test func directLocalReadsStayResponsiveDuringAnUnrelatedSave() async throws {
     let world = try makeCardsWorld()
     defer { try? FileManager.default.removeItem(at: world.root) }
@@ -191,20 +203,28 @@ func seedCardsLibrary(_ store: TranscriptStore) async throws {
         signal.yield(())
         if resume.wait(timeout: .now() + 5) == .timedOut { timedOut.set(true) }
     }
-    let writer = Task {
+    let reader = Task(executorPreference: FileReadTestExecutor()) {
+        var ready = entered.makeAsyncIterator()
+        guard await ready.next() != nil else { throw CocoaError(.fileWriteUnknown) }
+        defer { resume.signal() }
+        let began = ContinuousClock.now
+        let display = try await world.store.displayTranscript(for: id)
+        let snapshot = try await world.store.openingSnapshot(on: cardsDay1, recordingID: id)
+        let excerpt = try await world.reader().opening(snapshot, containing: .init(recordingID: id, offset: 0))
+        return (display, excerpt?.passages.map(\.text), began.duration(to: .now))
+    }
+    let writer = Task(executorPreference: FileReadTestExecutor()) {
         defer { signal.finish() }
         try await world.store.save(cardsTranscript(cardsID(6), start: start, [(0, 1, "Another clip")]))
     }
-    defer { resume.signal() }
-    var ready = entered.makeAsyncIterator()
-    #expect(await ready.next() != nil)
-    #expect(try await world.store.displayTranscript(for: id) == saved)
-    let snapshot = try await world.store.openingSnapshot(on: cardsDay1, recordingID: id)
-    let excerpt = try await world.reader().opening(snapshot, containing: .init(recordingID: id, offset: 0))
-    #expect(excerpt?.passages.map(\.text) == ["Read while a save is running."])
-    #expect(!timedOut.read())
-    resume.signal()
     try await writer.value
+    let (display, words, elapsed) = try await reader.value
+    #expect(!timedOut.read(), "Writer timed out. File and excerpt reads took \(elapsed).")
+    #expect(display == saved)
+    #expect(words == ["Read while a save is running."])
+    if ProcessInfo.processInfo.environment["PENDANT_CONVERSATION_BENCHMARK"] == "1" {
+        print("Reading the transcript and excerpt during a blocked save took \(elapsed)")
+    }
     #expect(try await world.store.displayTranscript(for: cardsID(99)) == nil)
     try JSONEncoder().encode(saved).write(to: recordFile(world.library, cardsID(6)), options: .atomic)
     await #expect(throws: CocoaError.self) { try await world.store.displayTranscript(for: cardsID(6)) }

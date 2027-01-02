@@ -81,3 +81,26 @@ private func stitch(_ old: [(String, Double, Double)], _ new: [(String, Double, 
     // A re-recognition of the same word with small timestamp drift is still one word.
     #expect(stitch([("Hello", 10.04, 10.20)], [("hello,", 0.28, 0.45)]) == ["Hello"])
 }
+
+/// Slide the same pair of short words through the two-second overlap.
+/// These are timed recognizer results, independent of a particular speech model.
+@Test func distinctWordsSurviveAcrossTheOverlapWithoutDoublingDriftedMatches() {
+    for slot in 1...35 {
+        for gap in 1...14 {
+            let first = Double(slot) * 0.05
+            let second = first + 0.12 + Double(gap) * 0.05
+            guard second <= 1.88 else { continue }
+            func join(_ left: String, _ right: String) -> [String] {
+                stitch([(left, 10 + first, 10 + first + 0.12)],
+                       [(right, second, second + 0.12), ("send", 2.2, 2.45)])
+            }
+            #expect(join("do", "not") == ["do", "not", "send"])
+            if second - first > 0.5 {
+                #expect(join("go", "go") == ["go", "go", "send"])
+            } else {
+                let words = join("Review", "review!").map { $0.lowercased().filter(\.isLetter) }
+                #expect(words == ["review", "send"])
+            }
+        }
+    }
+}
