@@ -486,6 +486,9 @@ enum KeeperDiagnosticReport {
             if let result = engine.lastAutoFreeProgress {
                 lines.append("Last confirmed Auto-free progress: \(ts(result.confirmedAt)) freed=\(result.freed) remaining=\(result.remaining)")
             }
+            if let stop = engine.lastOldestPageStop {
+                lines.append("Auto-free paused: \(ts(stop.checked)) oldest=\(stop.page) reason=\(stop.reason)")
+            }
             lines.append("Transcription: recentWorker=\(speechRunning) localSpeechDuringReplay=\(engine.localSpeechDuringReplay)")
             if let speech {
                 lines.append("Speech queue: waiting=\(speech.queued) recent=\(speech.recent.map(String.init) ?? "unknown") lastRun=\(speech.lastRun.map(ts) ?? "none") lastAutoSave=\(speech.lastSave.map(ts) ?? "none") engineUnavailable=\(speech.engineUnavailable) lastFailure=\(speech.hadFailure)")

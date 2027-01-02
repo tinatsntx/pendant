@@ -299,6 +299,62 @@ final class SyncEngine {
         return last.finished
     }
 
+    /// A refusal of the oldest page is independent of the interrupted-file count.
+    /// Bind it to the same saved download even after a status-only wake or relaunch.
+    var lastOldestPageStop: AutoSyncScheduler.OldestPageStop? {
+        guard protectedDataAvailable, usesBacklogAutoFree, phase == .idle, journal.active == nil,
+              let block = automation?.state.oldestPageStop, block.recorder == pendant?.id,
+              let last = lastOutcome, block.matches(last), block.issue != nil,
+              lastAutoFreeProgress?.sync != last.id, lastConfirmedAutoFree?.sync != last.id else { return nil }
+        return block
+    }
+
+    var oldestPageNotice: String? {
+        guard let stop = lastOldestPageStop, let issue = stop.issue else { return nil }
+        return issue.explanation(page: stop.page) + " The Pendant can only clear pages in order. Nothing was cleared."
+    }
+
+    /// The last download can predate this version. Review just its first index
+    /// locally without connecting, initiating a replay or recording a refusal.
+    struct PageReviewTarget: Hashable, Sendable {
+        let sync: UUID
+        let recorder: UUID
+        let page: UInt32
+        let session: UInt32
+    }
+
+    var pageReviewTarget: PageReviewTarget? {
+        guard phase == .idle, journal.active == nil, protectedDataAvailable, archiveReady,
+              !exporting, !maintainingStorage, !storagePending, !recoveryNeeded, !ioFaulted,
+              usesBacklogAutoFree, !autoFreeWaitingForUnlock, lastOldestPageStop == nil,
+              let last = speechDownload, let recorder = last.peripheral, let window = last.window,
+              window.count > 64, lastConfirmedAutoFree?.sync != last.id,
+              lastAutoFreeProgress?.sync != last.id else { return nil }
+        return PageReviewTarget(sync: last.id, recorder: recorder, page: window.oldest,
+                                session: last.fullWindowStopSession ?? window.session)
+    }
+
+    func reviewSavedPage(_ target: PageReviewTarget) async -> String? {
+        guard pageReviewTarget == target, let library else { return nil }
+        let generation = inspectionGeneration
+        let result: Result<OldestPageIssue?, Error> = await withCheckedContinuation { waiter in
+            work.submit({
+                try OldestPageIssue.inspect(archive: library.archive, device: target.recorder.uuidString,
+                                            epoch: KeeperArchive.epoch, sessionLimit: target.session, index: target.page)
+            }) { waiter.resume(returning: $0) }
+        }
+        guard !Task.isCancelled, self.library === library, generation == inspectionGeneration,
+              pageReviewTarget == target else { return nil }
+        switch result {
+        case .success(let issue?):
+            return issue.explanation(page: target.page) + " The Pendant can only clear pages in order."
+        case .success(nil):
+            return "Keeper found one record for page \(target.page.formatted()) in the last download. Only a fresh storage check can confirm space was freed."
+        case .failure:
+            return "Keeper couldn’t check the saved index. Keep your recordings and save a backup."
+        }
+    }
+
     var copyCheckWithinLimit: Bool {
         (1...InterruptedCopyReview.limit).contains(summary.recoveredPendingFiles)
     }
@@ -374,7 +430,7 @@ final class SyncEngine {
             return phase == .receiving ? .downloading : .finishing
         }
         guard phase == .idle else { return nil }
-        if recoveryNeeded || ioFaulted || diskFull || lastUnresolvedCopyCheck != nil ||
+        if recoveryNeeded || ioFaulted || diskFull || lastUnresolvedCopyCheck != nil || lastOldestPageStop != nil ||
             interruptedCopies?.requiresLocalRepair == true { return .paused }
         guard let last = lastOutcome, last.peripheral == pendant?.id else { return nil }
         if lastAutoFreeProgress?.sync == last.id { return nil }
@@ -392,7 +448,8 @@ final class SyncEngine {
 
     var offerVerificationSync: Bool {
         syncToVerifyCopies && !lastAutoFreeKeptTail && copyCheckWithinLimit && lastUnresolvedCopyCheck == nil &&
-        interruptedCopies?.requiresLocalRepair != true
+            lastOldestPageStop?.issue?.repeatedDownloadCannotResolve != true &&
+            interruptedCopies?.requiresLocalRepair != true
     }
 
     /// A direct local recheck is safe even during a long replay. Use the capture queue,
@@ -515,6 +572,7 @@ final class SyncEngine {
     /// Keep the original coordinator notice in Diagnostics. A supervised trial
     /// cannot resolve a failed verification in the separate Auto-free path.
     var storageNoticeForDisplay: String? {
+        if let oldestPageNotice, storageFreeingNotice == nil { return oldestPageNotice }
         guard let notice = storageFreeingNotice, !notice.isEmpty else { return nil }
         guard usesBacklogAutoFree, !storagePending, !storageTrialStarted,
               notice.contains("Run the first storage-free trial again") else { return notice }
@@ -2900,10 +2958,27 @@ final class SyncEngine {
                 guard let eligibleUpTo = plan.eligibleUpTo, plan.eligibleCount > 0 else {
                     let totalSlots = max(1, currentStatus.state.totalPages)
                     let percentFree = BacklogFreeingProgress.percent(free: currentStatus.state.freePages, total: totalSlots)
-                    finalMessage = self.backlogSessionFreed > 0
-                        ? "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant (\(percentFree) free). Remaining pages need Sync now first."
-                        : "Keeper couldn’t verify a unique saved copy of page \(initialStored.lowerBound.formatted()). Nothing was cleared."
-                    self.storageFreeingNotice = finalMessage
+                    let oldest = initialStored.lowerBound
+                    let explanation = plan.oldestIssue?.explanation(page: oldest)
+                        ?? "Keeper couldn’t verify a unique saved copy of page \(oldest.formatted())."
+                    let result = self.backlogSessionFreed > 0
+                        ? "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant (\(percentFree) free) before stopping."
+                        : "Nothing was cleared."
+                    finalMessage = "\(explanation) The Pendant can only clear pages in order. \(result)"
+                    if let observedSync, let issue = plan.oldestIssue, let automation = self.automation,
+                       self.backlogSessionFreed == 0,
+                       !self.backlogWriteUnconfirmed, self.lastOutcome?.id == observedSync,
+                       self.lastOutcome?.window?.oldest == oldest {
+                        automation.noteOldestPageStop(.init(recorder: target, sync: observedSync, page: oldest,
+                                                            checked: self.now(), reason: issue.rawValue))
+                        // Render the scoped explanation only while it still applies,
+                        // never as a stale text notice under the next download.
+                        self.storageFreeingNotice = nil
+                        self.recordBluetoothDiagnostic(detail: "Oldest page check stopped: \(issue.rawValue)")
+                        finalMessage = self.formatBacklogFinalMessage("The oldest page is still on the Pendant.")
+                    } else {
+                        self.storageFreeingNotice = finalMessage
+                    }
                     if self.reserved === link { self.end(finalMessage) }
                     return
                 }
@@ -4026,9 +4101,15 @@ final class SyncEngine {
                interruptedCopies?.unresolvedAfterComparison == true {
             skippedRecent = true
             recordBluetoothDiagnostic(detail: "Full Pendant range unchanged. Status only, no download or storage write.")
-            let next = automation?.state.interruptedMismatch == prior.id
-                ? "Open Check saved copies for details."
-                : "Keeper can retry automatically after \(retry.formatted(date: .abbreviated, time: .shortened)). Sync manually while unlocked to try sooner."
+            let next: String
+            if automation?.state.interruptedMismatch == prior.id {
+                next = "Open Check saved copies for details."
+            } else if let block = automation?.state.oldestPageStop, block.matches(prior),
+                      block.issue?.repeatedDownloadCannotResolve == true {
+                next = "Auto-free paused at the oldest page. See Pendant storage in Archive. Next automatic retry after \(retry.formatted(date: .abbreviated, time: .shortened))."
+            } else {
+                next = "Keeper can retry automatically after \(retry.formatted(date: .abbreviated, time: .shortened)). Sync manually while unlocked to try sooner."
+            }
             end("The Pendant is full. All \(prior.received.formatted()) pages were already saved. No space was freed during this check. \(next)")
             return
         }

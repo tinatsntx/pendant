@@ -46,6 +46,9 @@ final class AutoSyncScheduler {
         /// An unsuccessful comparison after a real completed batch. This can only
         /// suppress a duplicate download. It never supplies evidence for freeing.
         var interruptedMismatch: UUID?
+        /// Report a refused first page separately from interrupted writes.
+        /// This can delay an unchanged full download, never authorize a write.
+        var oldestPageStop: OldestPageStop?
         /// For display and restoring ordinary clock maintenance only.
         /// Never evidence for clearing pages or skipping downloads.
         var lastAutoFree: AutoFreeConfirmation?
@@ -83,8 +86,28 @@ final class AutoSyncScheduler {
         let remaining: Int
     }
 
+    struct OldestPageStop: Codable, Equatable {
+        let recorder: UUID
+        let sync: UUID
+        let page: UInt32
+        let checked: Date
+        let reason: String
+
+        var issue: OldestPageIssue? { OldestPageIssue(rawValue: reason) }
+
+        func matches(_ outcome: SyncOutcome) -> Bool {
+            outcome.id == sync && outcome.peripheral == recorder && outcome.window?.oldest == page &&
+                outcome.hasVerifiedCoverage && outcome.received == outcome.window?.count
+        }
+    }
+
+    func noteOldestPageStop(_ stop: OldestPageStop) {
+        state.oldestPageStop = stop
+    }
+
     func noteAutoFree(_ confirmation: AutoFreeConfirmation) {
         var next = state
+        next.oldestPageStop = nil
         next.lastAutoFree = confirmation
         next.lastAutoFreeProgress = nil
         state = next
@@ -215,6 +238,7 @@ final class AutoSyncScheduler {
     /// Called at the download commit, before optional storage work and disconnect.
     /// Either can outlast a scene change. Status-only checks never reach this point.
     func downloadCommitted(_ outcome: SyncOutcome) {
+        if state.oldestPageStop != nil { state.oldestPageStop = nil }
         guard services.isInBackground, let recorder = outcome.peripheral, outcome.received > 0,
               outcome.hasVerifiedCoverage, outcome.isClean || outcome.confirmedRecordingGrowth == true else { return }
         state.backgroundDownload = BackgroundDownload(recorder: recorder, finished: outcome.finished)
@@ -286,7 +310,10 @@ final class AutoSyncScheduler {
         var next = state
         next.storageFraction = used
         next.storageObserved = date
-        if let autoFreeProgress { next.lastAutoFreeProgress = autoFreeProgress }
+        if let autoFreeProgress {
+            next.oldestPageStop = nil
+            next.lastAutoFreeProgress = autoFreeProgress
+        }
         state = next
         checkStorageAlerts()
     }
@@ -351,10 +378,16 @@ final class AutoSyncScheduler {
               now >= last.finished else { return nil }
         // A clean download does not prove that the storage check ran. A crash,
         // lost link, changed session or missing unlock hint must be retryable.
-        // Only a recorded copy mismatch gets the longer pause. Otherwise use
-        // the persisted consecutive downloads of this range for 1/2/4 h waits.
+        // A confirmed local conflict survives repeating the very same full
+        // session. Only extend the pause when the live STOP session also matches.
+        // Missing copies and transient failures keep the normal 1/2/4 hour waits.
         var hours = 1
         if state.interruptedMismatch == last.id {
+            hours = 24
+        } else if let block = state.oldestPageStop, block.matches(last),
+                  block.issue?.repeatedDownloadCannotResolve == true,
+                  block.checked >= last.finished, block.checked <= now,
+                  live.session == last.fullWindowStopSession {
             hours = 24
         } else {
             var newer = last
