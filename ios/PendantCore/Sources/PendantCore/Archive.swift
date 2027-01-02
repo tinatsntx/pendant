@@ -2028,11 +2028,32 @@ extension Archive {
         let pendingIndices = Set(pending.values.map(\.entry.index))
         var candidates: [UInt32: LedgerEntry] = [:]
         var ambiguous = Set<UInt32>()
+        // A firmware report may have been filed as suspected encryption. Only a
+        // complete, strictly parsed, byte-matching observation can qualify it.
+        // Reject a known unsafe packetless copy here so that a later bad slot
+        // doesn't take the verified prefix in front of it out of service.
+        func permitsPlanning(_ entry: LedgerEntry) -> Bool {
+            switch entry.classification {
+            case .audio: return true
+            case .malformed, .noAudio: return false
+            case .suspectedEncrypted, .unverified:
+                guard let bytes = completedSyncStatusCopies?[entry.index] else {
+                    // Playable pages with status siblings can be unverified.
+                    // Submission still requires the local re-read and either
+                    // playable packets or a current byte-matched device report.
+                    return entry.classification == .unverified
+                }
+                guard SHA256.hex(bytes) == entry.sha256 else { return false }
+                let page = FlashPage(storageBuffer: bytes)
+                return page.index == entry.index && page.session == entry.scope.session
+                    && page.classification == entry.classification && page.isReplayDevicePage
+            }
+        }
         try ledger.forEachEntry { entry in
             guard entry.scope.device == device, range.contains(entry.index) || pendingIndices.contains(entry.index) else { return }
             // A cumulative acknowledgement cannot skip an ambiguous, reused or repaired slot.
             guard entry.scope.epoch == epoch, entry.scope.session <= sessionLimit,
-                  entry.verified, entry.classification == .audio || entry.classification == .unverified,
+                  entry.verified, permitsPlanning(entry),
                   candidates[entry.index].map({ $0 == entry }) ?? true else {
                 ambiguous.insert(entry.index)
                 return
@@ -2100,10 +2121,13 @@ extension Archive {
             }
             let bytes = try readVerified(entry, in: root, using: local)
             let page = FlashPage(storageBuffer: bytes)
+            // Even a mixed page with some playable packets and one marked encrypted
+            // sibling must stay put. Device reports require a whole-envelope byte match
+            // and a second independent structural check under this writer lock.
+            let audio = (page.classification == .audio || page.classification == .unverified) && !page.frames.isEmpty
             guard page.index == index, page.session == entry.scope.session,
                   page.classification == entry.classification,
-                  page.classification == .audio || page.classification == .unverified,
-                  !page.frames.isEmpty || (plan.statusCopies[index] == bytes && page.isStrictDeviceStatus) else {
+                  audio || (plan.statusCopies[index] == bytes && page.isReplayDevicePage) else {
                 throw StorageFreeingError.unsafePage(index)
             }
             if backupRoot != nil, try !secondCopyVerified(entry, final: true) {

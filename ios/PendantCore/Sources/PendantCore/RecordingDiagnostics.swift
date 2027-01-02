@@ -7,6 +7,19 @@ extension FlashPage {
         case deviceData, audioField, unknown
     }
 
+    /// Structural diagnostics only. Report known Chunk field numbers, never
+    /// payloads, unknown numbers, log messages or values inside those fields.
+    @_spi(KeeperStorageFreeing)
+    public var recordingFieldTags: [UInt8] {
+        guard let bytes = flashPageBytes, let page = try? Wire.fields(bytes) else { return [] }
+        var tags = Set<UInt8>()
+        for chunk in page where chunk.number == 3 && chunk.type == 2 {
+            guard let body = chunk.bytes, let records = try? Wire.fields(body) else { continue }
+            for record in records where (2...13).contains(record.number) { tags.insert(UInt8(record.number)) }
+        }
+        return tags.sorted()
+    }
+
     /// Inspect only the tags of pages with no extracted packets. In particular,
     /// an opaque log chunk can look random without containing an audio field.
     /// pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:42-64.
