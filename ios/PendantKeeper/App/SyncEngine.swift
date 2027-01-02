@@ -320,6 +320,13 @@ final class SyncEngine {
         return result
     }
 
+    /// Even two syncs within the same minute must be distinguishable.
+    /// An older receipt is history, never confirmation of the new download.
+    func isEarlierSync(_ id: UUID) -> Bool {
+        guard let latest = journal.active?.id ?? lastOutcome?.id else { return false }
+        return latest != id
+    }
+
     enum SpaceStep: Equatable {
         case off, downloading, finishing, waitingForUnlock, checking, confirming, paused, keepingTail, unconfirmed
 

@@ -511,10 +511,12 @@ private struct SyncProgressRows: View {
         }
         if let last = engine.lastAutoFreeProgress {
             if engine.backlogFreeingProgress == nil {
-                PendantSpaceReceipt(title: "Last confirmed progress", freed: last.freed, remaining: last.remaining, date: last.confirmedAt)
+                PendantSpaceReceipt(title: "Last confirmed progress", freed: last.freed, remaining: last.remaining,
+                                    date: last.confirmedAt, earlier: engine.isEarlierSync(last.sync))
             }
         } else if let last = engine.lastConfirmedAutoFree {
-            PendantSpaceReceipt(title: "Last confirmed Auto-free", freed: last.freed, remaining: last.remaining, date: last.confirmedAt)
+            PendantSpaceReceipt(title: "Last confirmed Auto-free", freed: last.freed, remaining: last.remaining,
+                                date: last.confirmedAt, earlier: engine.isEarlierSync(last.sync))
         }
     }
 }
@@ -546,10 +548,11 @@ struct PendantSpaceReceipt: View {
     let freed: Int
     let remaining: Int
     let date: Date
+    let earlier: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.subheadline.bold())
+            Text(earlier ? "\(title) · Earlier sync" : title).font(.subheadline.bold())
             Text("\(freed.formatted()) pages freed · \(remaining.formatted()) on the Pendant at that check")
                 .monospacedDigit()
             Text(date.formatted(date: .abbreviated, time: .shortened))

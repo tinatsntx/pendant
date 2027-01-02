@@ -191,7 +191,7 @@ final class TimelineLayoutTests: XCTestCase {
                 ProgressRows(progress: progress, running: true)
                 PendantSpaceStage(step: .downloading, verification: nil, freeing: nil)
                 Divider()
-                PendantSpaceReceipt(title: "Last confirmed Auto-free", freed: 95_168, remaining: 64, date: start - 86_400)
+                PendantSpaceReceipt(title: "Last confirmed Auto-free", freed: 95_168, remaining: 64, date: start - 86_400, earlier: true)
             }
             .environment(\.dynamicTypeSize, size)
             .environment(\.locale, Locale(identifier: "en_US"))

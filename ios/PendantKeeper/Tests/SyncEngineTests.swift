@@ -7635,13 +7635,17 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         try await f.until("growth confirmed") { h.engine.phase == .idle }
         XCTAssertEqual(h.engine.lastConfirmedAutoFree?.remaining, 65)
         XCTAssertEqual(h.engine.lastConfirmedAutoFree?.verifiedFiles, 1)
+        let receipt = try XCTUnwrap(h.engine.lastConfirmedAutoFree)
+        XCTAssertFalse(h.engine.isEarlierSync(receipt.sync))
         XCTAssertFalse(h.engine.lastAutoFreeKeptTail)
         startSync(h, oldest: 2, newest: 67, free: 35, total: 100)
+        XCTAssertTrue(h.engine.isEarlierSync(receipt.sync))
         XCTAssertEqual(h.radio.clocks.count, 1)
         h.engine.cancel()
         confirmStop(h)
         try await f.until("cancelled") { h.engine.phase == .idle }
         XCTAssertNotEqual(h.engine.lastOutcome?.id, h.engine.lastConfirmedAutoFree?.sync)
+        XCTAssertTrue(h.engine.isEarlierSync(receipt.sync))
         XCTAssertEqual(f.writes, [1])
         h.close()
         services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(services.state))
@@ -7651,6 +7655,7 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         next.engine.setStorageForeground(true)
         next.engine.refreshSummary()
         XCTAssertEqual(next.engine.lastConfirmedAutoFree?.remaining, 65)
+        XCTAssertTrue(next.engine.isEarlierSync(receipt.sync))
         startSync(next, oldest: 2, newest: 67, free: 35, total: 100)
         XCTAssertEqual(next.radio.clocks.count, 1)
         XCTAssertEqual(try Data(contentsOf: file), saved)
@@ -15703,10 +15708,12 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             // after every simulated write. No physical transport is present.
             var lastAnswered = get1
             var acknowledged = 0
-            var stalled = 0
             var confirmed = 0
             var reads = 0
-            while h.engine.phase != .idle && stalled < 400 && reads < replayCount {
+            // Counting Task.yield() calls can starve the archive queue under
+            // load. Bound real time without progress and the total replies.
+            var deadline = ContinuousClock.now.advanced(by: .seconds(60))
+            while h.engine.phase != .idle && reads < replayCount {
                 if acks.count > acknowledged {
                     XCTAssertEqual(acks.count, acknowledged + 1)
                     let next = acks[acknowledged] + 1
@@ -15716,18 +15723,21 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                     XCTAssertEqual(confirmed, acknowledged)
                     acknowledged += 1
                     h.radio.send(.storageFreeWritten)
-                    stalled = 0
                 } else if h.radio.lastRequest != lastAnswered, h.radio.commands.last == .status {
                     reads += 1
                     lastAnswered = h.radio.lastRequest
                     h.radio.send(.statusWritten(lastAnswered))
                     h.radio.send(.payload(openNewestStatus(requestID: lastAnswered)))
                     confirmed = acknowledged
-                    stalled = 0
                 } else {
-                    stalled += 1
-                    await Task.yield()
+                    guard ContinuousClock.now < deadline else {
+                        XCTFail("No request after \(confirmed) confirmed writes and \(reads) reads: \(h.engine.message)")
+                        return
+                    }
+                    try await Task.sleep(for: .milliseconds(1))
+                    continue
                 }
+                deadline = ContinuousClock.now.advanced(by: .seconds(10))
             }
             XCTAssertEqual(h.engine.phase, .idle, h.engine.message)
             XCTAssertEqual(acks.first, 1031)
@@ -15819,6 +15829,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(acks, [1031, 1035])
         if scenario == .interruptAfterProbe {
             let progress = try XCTUnwrap(h.engine.lastAutoFreeProgress)
+            XCTAssertFalse(h.engine.isEarlierSync(progress.sync))
             XCTAssertEqual(progress.freed, 32)
             XCTAssertEqual(progress.remaining, Int(freshNewest) - 1032)
             XCTAssertNil(h.engine.lastConfirmedAutoFree)
