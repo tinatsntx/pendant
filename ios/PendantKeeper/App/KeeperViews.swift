@@ -105,21 +105,7 @@ struct SyncTab: View {
                     if engine.interruptedSyncMessage != engine.syncStatusMessage {
                         Text(engine.syncStatusMessage).font(.callout)
                     }
-                    if let progress = engine.displayedProgress, engine.phase != .idle || progress.received > 0 {
-                        ProgressRows(progress: progress, running: engine.phase != .idle)
-                    }
-                    if let message = engine.verificationDownloadMessage {
-                        Text(message).font(.footnote).foregroundStyle(.secondary)
-                    }
-                    if let freeing = engine.backlogFreeingProgress {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ProgressView(value: Double(min(freeing.freed, max(1, freeing.target))), total: Double(max(1, freeing.target)))
-                            Text("Freeing space: \(freeing.freed.formatted()) of \(freeing.target.formatted()) pages"
-                                 + (freeing.percentFree.map { " (\($0)% free)" } ?? ""))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    SyncProgressRows()
                     if engine.exporting {
                         VStack(alignment: .leading, spacing: 6) {
                             if let exp = engine.exportProgress, exp.total > 0 {
@@ -238,20 +224,6 @@ struct SyncTab: View {
                             Button("Turn on auto-free", role: .destructive) { engine.setAutoFreeAfterSync(true) }
                         } message: {
                             Text("After a complete sync, Keeper checks the recordings saved on this iPhone before clearing older pages from your Pendant. It keeps at least the newest 64 pages. If your iPhone locks, Keeper can check again after unlock.")
-                        }
-                        if let last = engine.lastConfirmedAutoFree {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Last confirmed Auto-free").font(.subheadline.bold())
-                                Text("\(last.freed.formatted()) pages freed · \(last.remaining.formatted()) left on the Pendant")
-                                    .monospacedDigit()
-                                Text(last.confirmedAt.formatted(date: .abbreviated, time: .shortened))
-                                    .font(.footnote).foregroundStyle(.secondary)
-                            }
-                        }
-                        if engine.autoFreeWaitingForUnlock {
-                            Text("Auto-free is waiting to recheck your saved recordings. Keep your Pendant nearby when you unlock your iPhone.")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
                         }
                         if engine.summary.recoveredPendingFiles > 0 && engine.phase != .idle {
                             InterruptedCopiesLink()
@@ -526,31 +498,87 @@ private struct PendantStatusRows: View {
     }
 }
 
-private struct ProgressRows: View {
+/// Keep the frequent transfer updates out of the settings and archive rows.
+private struct SyncProgressRows: View {
+    @Environment(SyncEngine.self) private var engine
+
+    var body: some View {
+        if engine.phase == .receiving || engine.phase == .stopping, let progress = engine.displayedProgress {
+            ProgressRows(progress: progress, running: engine.phase == .receiving)
+        }
+        if let step = engine.spaceStep {
+            PendantSpaceStage(step: step, verification: engine.verificationDownloadMessage, freeing: engine.backlogFreeingProgress)
+        }
+        if let last = engine.lastAutoFreeProgress {
+            if engine.backlogFreeingProgress == nil {
+                PendantSpaceReceipt(title: "Last confirmed progress", freed: last.freed, remaining: last.remaining, date: last.confirmedAt)
+            }
+        } else if let last = engine.lastConfirmedAutoFree {
+            PendantSpaceReceipt(title: "Last confirmed Auto-free", freed: last.freed, remaining: last.remaining, date: last.confirmedAt)
+        }
+    }
+}
+
+struct PendantSpaceStage: View {
+    let step: SyncEngine.SpaceStep
+    let verification: String?
+    let freeing: SyncEngine.BacklogFreeingProgress?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(step.title, systemImage: step == .paused ? "pause.circle" : "externaldrive")
+                .font(.subheadline.bold())
+            if let message = verification ?? step.detail {
+                Text(message).font(.footnote).foregroundStyle(.secondary)
+            }
+            if let freeing {
+                ProgressView(value: Double(min(freeing.freed, max(1, freeing.target))), total: Double(max(1, freeing.target)))
+                Text("\(freeing.freed.formatted()) of \(freeing.target.formatted()) pages confirmed freed · \(freeing.percentFree) free")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct PendantSpaceReceipt: View {
+    let title: String
+    let freed: Int
+    let remaining: Int
+    let date: Date
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.subheadline.bold())
+            Text("\(freed.formatted()) pages freed · \(remaining.formatted()) on the Pendant at that check")
+                .monospacedDigit()
+            Text(date.formatted(date: .abbreviated, time: .shortened))
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct ProgressRows: View {
     let progress: SyncEngine.Progress
     let running: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ProgressView(value: progress.fraction)
-            Text("\(progress.received.formatted()) of \(progress.window.count.formatted()) pages")
+            Text("Download · \(progress.received.formatted()) of \(progress.window.count.formatted()) pages")
                 .font(.subheadline.monospacedDigit())
-            HStack {
-                if let rate = progress.rate {
-                    Text(String(format: "%.1f pages/s", rate))
-                }
-                if running, let remaining = progress.remainingSeconds {
-                    Text("· about \(Duration.seconds(remaining).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))) left")
-                }
+            if running, let remaining = progress.transferEstimate, let rate = progress.rate {
+                let duration = Duration.seconds(remaining).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))
+                Text("About \(duration) of downloading left · \(rate.formatted(.number.precision(.fractionLength(1)))) pages/s")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
-            Text("\(progress.newPages.formatted()) new · \(progress.replayed.formatted()) already saved"
+            Text(progress.transferBreakdown
                  + (progress.conflicts + progress.unverified > 0 ? " · \((progress.conflicts + progress.unverified).formatted()) skipped" : ""))
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if running, progress.replayed > progress.newPages, progress.received < progress.window.count {
-                Text("The Pendant sends older pages too. Keeper checks them without adding duplicate recordings. If the connection drops, pages already saved stay on this iPhone, but the Pendant starts again from its oldest page. Freeing space on your Pendant makes the next sync shorter.")
+            if running, progress.savedInWindow > progress.newInWindow, progress.received < progress.window.count {
+                Text("The Pendant resends older pages. Keeper checks them without adding duplicate recordings. Saved pages stay on this iPhone if the connection drops.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }

@@ -53,7 +53,14 @@ final class SyncEngine {
     struct BacklogFreeingProgress: Equatable {
         let freed: Int
         let target: Int
-        let percentFree: Int?
+        let percentFree: String
+
+        /// Rounding 95,168 out of 95,232 to 100% made the protected tail
+        /// appear to have been erased. Reserve 100 for an empty Pendant.
+        static func percent(free: UInt64, total: UInt64) -> String {
+            guard total > 0, free <= total else { return "unknown" }
+            return AutoSyncScheduler.storagePercent(Double(free) / Double(total))
+        }
     }
 
     struct ExportProgress: Equatable {
@@ -137,6 +144,10 @@ final class SyncEngine {
         var delivered = 0
         var newPages = 0
         var replayed = 0
+        /// The transfer bar counts distinct, required indices. Keep raw arrival
+        /// totals above for diagnostics, the journal and all safety decisions.
+        var newInWindow = 0
+        var savedInWindow = 0
         var conflicts = 0
         var unverified = 0
         var outsideWindow = 0
@@ -182,6 +193,18 @@ final class SyncEngine {
         var remainingSeconds: Double? {
             guard let rate, rate > 0 else { return nil }
             return Double(max(0, window.count - received)) / rate
+        }
+
+        var transferEstimate: Double? {
+            guard !invalidatedPage, received >= 32, received < window.count,
+                  let firstPage, let lastPage, lastPage.timeIntervalSince(firstPage) >= 3,
+                  let seconds = remainingSeconds, seconds.isFinite, seconds > 0 else { return nil }
+            return seconds
+        }
+
+        var transferBreakdown: String {
+            guard !invalidatedPage else { return "A saved page needs to be checked again." }
+            return "\(newInWindow.formatted()) new · \(savedInWindow.formatted()) already saved"
         }
     }
 
@@ -287,6 +310,70 @@ final class SyncEngine {
         guard protectedDataAvailable, let result = confirmedAutoFree ?? automation?.state.lastAutoFree,
               result.recorder == pendant?.id else { return nil }
         return result
+    }
+
+    /// A status reply can confirm a smaller advance even if a later write
+    /// never receives a reply. Keep this distinct from a successful full run.
+    var lastAutoFreeProgress: AutoSyncScheduler.AutoFreeProgress? {
+        guard protectedDataAvailable, let result = automation?.state.lastAutoFreeProgress,
+              result.recorder == pendant?.id else { return nil }
+        return result
+    }
+
+    enum SpaceStep: Equatable {
+        case off, downloading, finishing, waitingForUnlock, checking, confirming, paused, keepingTail, unconfirmed
+
+        var title: String {
+            switch self {
+            case .off: "Auto-free is off"
+            case .downloading: "Auto-free waits for the download"
+            case .finishing: "Checking that the download is complete"
+            case .waitingForUnlock: "Auto-free is waiting for unlock"
+            case .checking: "Checking saved pages and Pendant storage"
+            case .confirming: "Waiting for the Pendant to confirm space freed"
+            case .paused: "Auto-free paused"
+            case .keepingTail: "Keeping the newest pages"
+            case .unconfirmed: "No space confirmed freed for this sync"
+            }
+        }
+
+        var detail: String? {
+            switch self {
+            case .off: "Downloading alone leaves recordings on your Pendant."
+            case .downloading, .finishing: "Keeper verifies saved copies before clearing older pages. At least the newest 64 stay on your Pendant."
+            case .waitingForUnlock: "Keep your Pendant nearby when you unlock this iPhone."
+            case .paused: "Keeper needs a verified download and a fresh Pendant storage check before it can clear space."
+            case .keepingTail: "Auto-free leaves at least 64 pages on your Pendant when available."
+            case .checking, .confirming, .unconfirmed: nil
+            }
+        }
+    }
+
+    /// Presentation only. Neither a page count nor a completed download is
+    /// proof that the Pendant cleared space. Never infer a release from them.
+    var spaceStep: SpaceStep? {
+        guard pendant != nil else { return nil }
+        if autoFreeWaitingForUnlock { return .waitingForUnlock }
+        guard protectedDataAvailable else { return nil }
+        if isFreeingBacklog, phase != .disconnecting {
+            return backlogWriteUnconfirmed ? .confirming : .checking
+        }
+        guard !storageTrialPassed, trialRecorder == nil, !storagePending else { return nil }
+        guard autoFreeAfterSync else { return .off }
+        if reconciliationBlocked || summary.hasNonPendingEvidence || journalProblem != nil { return .paused }
+        if purpose == .sync, phase == .receiving || phase == .stopping {
+            if anomalyReported || sawUnresolvedFragment || batchProblem != nil || suppressStorageWork { return .paused }
+            if let window = displayedProgress?.window, window.count <= 64 { return .keepingTail }
+            return phase == .receiving ? .downloading : .finishing
+        }
+        guard phase == .idle else { return nil }
+        if recoveryNeeded || ioFaulted || diskFull || lastUnresolvedCopyCheck != nil ||
+            interruptedCopies?.requiresLocalRepair == true { return .paused }
+        guard let last = lastOutcome, last.peripheral == pendant?.id else { return nil }
+        if lastAutoFreeProgress?.sync == last.id { return nil }
+        if lastConfirmedAutoFree?.sync == last.id { return nil }
+        if last.result == .complete, let window = last.window, window.count <= 64 { return .keepingTail }
+        return .unconfirmed
     }
 
     var lastAutoFreeKeptTail: Bool {
@@ -875,9 +962,12 @@ final class SyncEngine {
 
     var todayTransferStatus: String? {
         if let notice = syncInterruptionNotice { return notice }
+        if isFreeingBacklog, let progress = backlogFreeingProgress {
+            return "Pendant storage · \(progress.freed.formatted()) pages confirmed freed"
+        }
         guard phase == .receiving, let progress = displayedProgress else { return nil }
         return "Syncing \(progress.received.formatted()) of \(progress.window.count.formatted()) pages · "
-            + "\(progress.newPages.formatted()) new · \(progress.replayed.formatted()) already saved"
+            + progress.transferBreakdown
     }
 
     var autoFreeEvidenceNotice: String? {
@@ -2761,9 +2851,9 @@ final class SyncEngine {
                 guard UInt64(initialStored.upperBound) - UInt64(initialStored.lowerBound) >= UInt64(keepMargin) else {
                     let verb = self.backlogAutomatic ? "Auto-freed" : "Freed"
                     let totalSlots = max(1, currentStatus.state.totalPages)
-                    let percentFree = Int((Double(currentStatus.state.freePages) / Double(totalSlots) * 100.0).rounded())
+                    let percentFree = BacklogFreeingProgress.percent(free: currentStatus.state.freePages, total: totalSlots)
                     let notice = self.backlogSessionFreed > 0
-                        ? "\(verb) \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(initialStored.count.formatted()) pages remain (\(percentFree)% free)."
+                        ? "\(verb) \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(initialStored.count.formatted()) pages remain (\(percentFree) free)."
                         : "Your Pendant only has \(initialStored.count.formatted()) stored pages (keeping the newest \(keepMargin))."
                     self.storageFreeingNotice = notice
                     finalMessage = self.formatBacklogFinalMessage(notice)
@@ -2802,9 +2892,9 @@ final class SyncEngine {
 
                 guard let eligibleUpTo = plan.eligibleUpTo, plan.eligibleCount > 0 else {
                     let totalSlots = max(1, currentStatus.state.totalPages)
-                    let percentFree = Int((Double(currentStatus.state.freePages) / Double(totalSlots) * 100.0).rounded())
+                    let percentFree = BacklogFreeingProgress.percent(free: currentStatus.state.freePages, total: totalSlots)
                     finalMessage = self.backlogSessionFreed > 0
-                        ? "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant (\(percentFree)% free). Remaining pages need Sync now first."
+                        ? "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant (\(percentFree) free). Remaining pages need Sync now first."
                         : "Keeper couldn’t verify a unique saved copy of page \(initialStored.lowerBound.formatted()). Nothing was cleared."
                     self.storageFreeingNotice = finalMessage
                     if self.reserved === link { self.end(finalMessage) }
@@ -2826,10 +2916,10 @@ final class SyncEngine {
                 }
                 let sessionTarget = max(self.backlogSessionTarget ?? plan.eligibleCount, self.backlogSessionFreed + plan.eligibleCount)
                 self.backlogSessionTarget = sessionTarget
-                let initialPercentFree = Int((Double(currentStatus.state.freePages) / Double(max(1, currentStatus.state.totalPages)) * 100.0).rounded())
+                let initialPercentFree = BacklogFreeingProgress.percent(free: currentStatus.state.freePages, total: currentStatus.state.totalPages)
                 self.recordBluetoothDiagnostic(detail: "Backlog free start: oldest=\(initialStored.lowerBound), newest=\(currentStatus.state.newest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages), targetUpTo=\(eligibleUpTo) (\(plan.eligibleCount) pages, maxChunk=\(self.backlogMaxChunk))")
                 self.backlogFreeingProgress = BacklogFreeingProgress(freed: self.backlogSessionFreed, target: sessionTarget, percentFree: initialPercentFree)
-                self.message = "Freeing archived pages on Pendant (\(self.backlogSessionFreed.formatted()) of \(sessionTarget.formatted()) · \(initialPercentFree)% free)…"
+                self.message = "Freeing archived pages on Pendant (\(self.backlogSessionFreed.formatted()) of \(sessionTarget.formatted()) · \(initialPercentFree) free)…"
 
                 var stepIndex = 0
                 var haltNotice: String?
@@ -2880,21 +2970,36 @@ final class SyncEngine {
 
                     let elapsed = chunkStarted.duration(to: .now)
                     let expectedNext = chunkEnd + 1
+                    // A reply from a reset recorder or a different window is
+                    // not evidence for this write, even if its index lines up.
+                    guard after.connection == currentStatus.connection, after.scope == currentStatus.scope,
+                          after.state.totalPages == currentStatus.state.totalPages,
+                          let remainingStored = after.storedRange,
+                          remainingStored.upperBound >= liveStored.upperBound else {
+                        throw StorageFreeingError.changedWindow
+                    }
                     if after.state.oldest > beforeOldest, after.state.oldest <= expectedNext {
                         self.activeAutoFree?.oldest = after.state.oldest
                         self.backlogWriteUnconfirmed = false
-                    }
-                    if after.state.oldest == expectedNext {
                         let delta = Int(after.state.oldest - beforeOldest)
                         freedThisRun += delta
                         self.backlogSessionFreed += delta
                         self.backlogProgressThisConnection = true
                         self.backlogZeroProgressRetries = 0
-                        self.automation?.observeStorage(freePages: after.state.freePages, totalPages: after.state.totalPages, at: self.now())
-                        let percentFree = Int((Double(after.state.freePages) / Double(max(1, after.state.totalPages)) * 100.0).rounded())
+                        let date = self.now()
+                        var receipt: AutoSyncScheduler.AutoFreeProgress?
+                        if self.backlogAutomatic, let retry = self.activeAutoFree, retry.matches(after) {
+                            receipt = .init(recorder: target, sync: retry.sync, confirmedAt: date,
+                                            freed: self.backlogSessionFreed, remaining: remainingStored.count)
+                        }
+                        self.automation?.observeStorage(freePages: after.state.freePages, totalPages: after.state.totalPages,
+                                                       at: date, autoFreeProgress: receipt)
+                        let percentFree = BacklogFreeingProgress.percent(free: after.state.freePages, total: after.state.totalPages)
                         let displayTarget = max(sessionTarget, self.backlogSessionFreed)
                         self.backlogFreeingProgress = BacklogFreeingProgress(freed: self.backlogSessionFreed, target: displayTarget, percentFree: percentFree)
-                        self.message = "Freeing archived pages on Pendant (\(self.backlogSessionFreed.formatted()) of \(displayTarget.formatted()) · \(percentFree)% free)…"
+                        self.message = "Freeing archived pages on Pendant (\(self.backlogSessionFreed.formatted()) of \(displayTarget.formatted()) · \(percentFree) free)…"
+                    }
+                    if after.state.oldest == expectedNext {
                         if stepIndex == 0 {
                             self.recordBluetoothDiagnostic(detail: "Backlog probe confirmed: oldest \(beforeOldest) -> \(after.state.oldest), free \(beforeFree) -> \(after.state.freePages)")
                         } else if elapsed > .seconds(7) && self.backlogMaxChunk > 64 {
@@ -2904,16 +3009,6 @@ final class SyncEngine {
                         stepIndex += 1
                         currentStatus = after
                     } else if after.state.oldest > beforeOldest && after.state.oldest < expectedNext {
-                        let delta = Int(after.state.oldest - beforeOldest)
-                        freedThisRun += delta
-                        self.backlogSessionFreed += delta
-                        self.backlogProgressThisConnection = true
-                        self.backlogZeroProgressRetries = 0
-                        self.automation?.observeStorage(freePages: after.state.freePages, totalPages: after.state.totalPages, at: self.now())
-                        let percentFree = Int((Double(after.state.freePages) / Double(max(1, after.state.totalPages)) * 100.0).rounded())
-                        let displayTarget = max(sessionTarget, self.backlogSessionFreed)
-                        self.backlogFreeingProgress = BacklogFreeingProgress(freed: self.backlogSessionFreed, target: displayTarget, percentFree: percentFree)
-                        self.message = "Freeing archived pages on Pendant (\(self.backlogSessionFreed.formatted()) of \(displayTarget.formatted()) · \(percentFree)% free)…"
                         if self.backlogMaxChunk > 64 {
                             self.backlogMaxChunk = max(64, self.backlogMaxChunk / 2)
                         }
@@ -2938,7 +3033,7 @@ final class SyncEngine {
                 self.automation?.observeStorage(freePages: currentStatus.state.freePages, totalPages: currentStatus.state.totalPages, at: self.now())
                 let remainingStored = currentStatus.storedRange?.count ?? 0
                 let totalSlots = max(1, currentStatus.state.totalPages)
-                let percentFree = Int((Double(currentStatus.state.freePages) / Double(totalSlots) * 100.0).rounded())
+                let percentFree = BacklogFreeingProgress.percent(free: currentStatus.state.freePages, total: totalSlots)
                 let verb = self.backlogAutomatic ? "Auto-freed" : "Freed"
                 self.recordBluetoothDiagnostic(detail: "Backlog free finished (\(self.backlogAutomatic ? "auto" : "manual")): freed=\(self.backlogSessionFreed), oldest=\(currentStatus.state.oldest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages)")
                 let noticeText: String
@@ -2947,7 +3042,7 @@ final class SyncEngine {
                         ? "\(verb) \(self.backlogSessionFreed.formatted()) pages. \(haltNotice)"
                         : haltNotice
                 } else {
-                    noticeText = "\(verb) \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(remainingStored.formatted()) pages remain (\(percentFree)% free)."
+                    noticeText = "\(verb) \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(remainingStored.formatted()) pages remain (\(percentFree) free)."
                 }
                 if haltNotice == nil, self.backlogSessionFreed > 0, !self.backlogWriteUnconfirmed,
                    let observedSync, self.activeAutoFree?.matches(currentStatus) == true {
@@ -3007,7 +3102,11 @@ final class SyncEngine {
                 finalMessage = "Keeper couldn’t verify a safe copy of page \(page.formatted()). \(progress) This page and later pages must stay on the Pendant."
                 self.recordBluetoothDiagnostic(detail: finalMessage)
                 self.storageFreeingNotice = finalMessage
-            } catch StorageFreeingError.unexpectedStatus where self.backlogSessionFreed == 0 {
+            } catch StorageFreeingError.changedWindow where self.backlogWriteUnconfirmed {
+                finalMessage = "The Pendant’s storage changed during the check. Keeper stopped because it couldn’t confirm the last request. Sync again before trying to free more space."
+                self.recordBluetoothDiagnostic(detail: "Backlog status changed after a write. Confirmed earlier pages \(self.backlogSessionFreed)")
+                self.storageFreeingNotice = finalMessage
+            } catch StorageFreeingError.unexpectedStatus where self.backlogSessionFreed == 0 && !self.backlogWriteUnconfirmed {
                 finalMessage = "Could not confirm downloads are off on the Pendant. Tap Sync now once, then try again."
                 self.recordBluetoothDiagnostic(detail: "Backlog free refused initial status (unexpectedStatus)")
                 self.storageFreeingNotice = finalMessage
@@ -4356,9 +4455,16 @@ final class SyncEngine {
                     if case .unverified = result { continue }
                     if receivedIndices.insert(index).inserted {
                         // A sealed open page is archived and covered, but this window never required it.
-                        if current.window.requires(index) { current.received += 1 }
-                        if current.firstPage == nil { current.firstPage = time }
-                        current.lastPage = time
+                        if current.window.requires(index) {
+                            current.received += 1
+                            switch result {
+                            case .stored: current.newInWindow += 1
+                            case .replay, .restored: current.savedInWindow += 1
+                            case .conflict, .unverified: break
+                            }
+                            if current.firstPage == nil { current.firstPage = time }
+                            current.lastPage = time
+                        }
                     }
                 } else {
                     current.outsideWindow += 1

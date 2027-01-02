@@ -1530,18 +1530,37 @@ public final class Archive {
         return url
     }
 
-    private static func validDay(_ day: String) -> Bool {
-        let b = Array(day.utf8)
-        guard b.count == 10, b[4] == 45, b[7] == 45,
-              b.enumerated().allSatisfy({ $0.offset == 4 || $0.offset == 7 || (48...57).contains($0.element) }) else { return false }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.isLenient = false
-        guard let date = formatter.date(from: day) else { return false }
-        return formatter.string(from: date) == day
+    /// Only the exact bytes of the last valid calendar day can be reused.
+    /// No URL, file attribute, page or integrity decision is cached. The lock
+    /// covers both the formatter and the last day across archive readers.
+    private final class DayValidator: @unchecked Sendable {
+        private let lock = NSLock()
+        private let formatter = DateFormatter()
+        private var last: String?
+
+        init() {
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "yyyy-MM-dd"
+            formatter.isLenient = false
+        }
+
+        func accepts(_ day: String) -> Bool {
+            guard day.utf8.count == 10 else { return false }
+            return lock.withLock {
+                if let last, last.utf8.elementsEqual(day.utf8) { return true }
+                let b = Array(day.utf8)
+                guard b[4] == 45, b[7] == 45,
+                      b.enumerated().allSatisfy({ $0.offset == 4 || $0.offset == 7 || (48...57).contains($0.element) }),
+                      let date = formatter.date(from: day), formatter.string(from: date) == day else { return false }
+                last = day
+                return true
+            }
+        }
     }
+
+    private static let dayValidator = DayValidator()
+    private static func validDay(_ day: String) -> Bool { dayValidator.accepts(day) }
 
     func rawURL(_ path: String, in root: URL, scope: PageScope, index: UInt32) throws -> URL {
         try rawURL(path, in: root, scopeDirectory: scope.directoryName, index: index)
