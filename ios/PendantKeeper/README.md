@@ -127,6 +127,10 @@ An older build still reads the file and uses `people` and `labels`. When it save
 
 ## Freeing Pendant storage
 
+**Pendant → Sync** shows the download and the storage check separately. The bar counts each required page once. “Already saved” means Keeper recognized a page sent again. The time estimate uses the observed transfer rate after at least 32 pages and three seconds. Checking saved copies, freeing space and transcribing speech can continue after that estimate reaches zero.
+
+**Last confirmed progress** shows the last advance the Pendant reported, even when a later request went unanswered. **Last confirmed Auto-free** shows a completed check. Each count includes the date and time of the report. New recordings can increase the pages on the Pendant afterward. A finished download alone cannot confirm that any space was freed.
+
 **Auto-free Pendant space** is an optional setting in Sync. When it is on and a download finishes with the phone locked, Keeper saves a reminder to check that sync again. It does the same if you unlock before the download finishes. Leave your Pendant nearby. When iOS gives Keeper time to run with the archive unlocked, it reconnects to the same Pendant and checks that downloads are off. It can do this without downloading the batch again. Switching Auto-free off cancels the waiting check.
 
 Keeper works from the oldest stored page forward. It reads each local recording page again and checks its identity and checksum before asking the Pendant to free that group. Gaps, conflicting records, unreadable files or an offload receipt without the local file stop cleanup. The unlock check keeps at least the newest 64 pages from the finished download and all later pages. A changed recorder or recording session, an interrupted download or an unconfirmed write can leave pages for the next sync. The Pendant can still replay those pages.
@@ -159,7 +163,9 @@ The regular export lists Drive originals by path and hash. **Complete export wit
 
 ## Automatic transcription
 
-**Today → Search transcripts** opens the saved words even while the recording list is indexing. The search for daily notes and history can also send the same phrase to transcript search. Today shows conversations from today and yesterday. If both days are empty, it shows the latest available day with its date. Open a conversation to read its transcript and tap a time for playback.
+**Today → Search transcripts** opens the saved words even while the recording list is indexing. The search for daily notes and history can also send the same phrase to transcript search. Today groups conversations by recording date. **All dates** opens older days.
+
+Open a conversation to read it. Keeper can show the selected clip as a read-only **Saved excerpt** while it checks the full conversation. Private marks, missing date evidence or a changed recording can prevent the preview. Playback and sharing wait for the full check. **Find in transcript** searches all the passages in the conversation locally, including text farther down the list. Tap a time to hear the original audio or clear the search to return to the full transcript.
 
 On large archives, Keeper checks pages in batches before it starts recognizing speech. Today shows the number checked. A foreground speech pass gets time for recognition after indexing. Background work still depends on the time iOS gives Keeper.
 

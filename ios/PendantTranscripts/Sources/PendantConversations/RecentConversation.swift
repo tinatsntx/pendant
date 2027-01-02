@@ -10,22 +10,72 @@ public struct RecentConversation: Identifiable, Sendable {
     public let start: Date
     public let end: Date
     public let passages: [SpokenPassage]
+    public let clipCount: Int
     public let notes: ConversationNotes?
     public let modelWritten: Bool
 
     /// Keep links into the actual words even without Apple Intelligence.
     public func matches(_ question: String, limit: Int = 5) -> [Int] {
-        let ignored: Set<String> = ["who","what","where","when","how","was","were","did","the","and","about","for","this","that"]
-        func words(_ text: String) -> Set<String> {
-            Set(text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)).subtracting(ignored)
+        guard limit > 0 else { return [] }
+        let ignored: Set<String> = ["who","what","where","when","how","was","were","did","the","and","about","for","this","that","do","we","is","are","it"]
+        func words(_ text: String) -> [String] {
+            text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+                .split { !$0.isLetter && !$0.isNumber }.map(String.init)
         }
-        let query = words(question)
-        let ranked = passages.indices.compactMap { index -> (score: Int, index: Int)? in
-            let score = query.intersection(words(passages[index].text)).count
-            return score > 0 ? (score, index) : nil
+        let terms = words(question).filter { !ignored.contains($0) }
+        guard !terms.isEmpty else { return [] }
+        let query = Set(terms)
+        let phrase = " " + terms.joined(separator: " ") + " "
+        var best: [(score: Int, index: Int)] = []
+        for (index, passage) in passages.enumerated() {
+            if Task.isCancelled { return [] }
+            let tokens = words(passage.text)
+            let count = query.intersection(tokens).count
+            guard count > 0 else { continue }
+            // An exact phrase wins a tie over the same words out of order.
+            let exact = terms.count > 1 && count == query.count &&
+                (" " + tokens.joined(separator: " ") + " ").contains(phrase)
+            let score = 2 * count + (exact ? 1 : 0)
+            if best.count == limit, let last = best.last, score <= last.score { continue }
+            let slot = best.firstIndex { score > $0.score } ?? best.endIndex
+            best.insert((score, index), at: slot)
+            if best.count > limit { best.removeLast() }
         }
-        return ranked.sorted { $0.score == $1.score ? $0.index < $1.index : $0.score > $1.score }
-            .prefix(max(0, limit)).map(\.index)
+        return best.map(\.index)
+    }
+
+    /// Local literal find. Return original passage numbers, including both
+    /// sides of a phrase split at a seek point. Never send search text to a model.
+    public func find(_ phrase: String) async -> [Int] {
+        let query = phrase.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !query.isEmpty else { return [] }
+        var matches: [Int] = []
+        var start = 0
+        while start < passages.count {
+            if Task.isCancelled { return [] }
+            var end = start + 1
+            while end < passages.count && passages[end].continuesSpeech(after: passages[end - 1]) { end += 1 }
+            let text = passages[start..<end].lazy.map(\.text).joined(separator: " ") as NSString
+            var remaining = NSRange(location: 0, length: text.length)
+            var i = start, offset = 0
+            while remaining.length > 0 {
+                if Task.isCancelled { return [] }
+                let range = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                                       range: remaining)
+                guard range.location != NSNotFound, range.length > 0 else { break }
+                // NSString ranges and the original passage lengths both use UTF-16.
+                while i < end, offset < NSMaxRange(range) {
+                    let boundary = offset + passages[i].text.utf16.count
+                    if boundary > range.location, matches.last != i { matches.append(i) }
+                    if boundary >= NSMaxRange(range) { break }
+                    offset = boundary + 1
+                    i += 1
+                }
+                remaining = NSRange(location: NSMaxRange(range), length: text.length - NSMaxRange(range))
+            }
+            start = end
+        }
+        return matches
     }
 
     init(_ span: ConversationSpan, cached: StoredConversation?, generated: WrittenNotes? = nil) {
@@ -35,13 +85,15 @@ public struct RecentConversation: Identifiable, Sendable {
         start = span.start
         end = span.end
         passages = span.isPrivate ? [] : span.passages
+        clipCount = Set(passages.lazy.map(\.recordingID)).count
         if span.isPrivate {
             notes = nil
             modelWritten = false
         } else if let generated {
             notes = generated.notes
             modelWritten = generated.engine == .onDeviceModel
-        } else if let cached, !cached.isPrivate, cached.sourceFingerprint == span.fingerprint, let saved = cached.notes {
+        } else if let cached, !cached.isPrivate, !cached.needsNewHighlights,
+                  cached.sourceFingerprint == span.fingerprint, let saved = cached.notes {
             notes = saved
             modelWritten = cached.engine == .onDeviceModel
         } else {
@@ -51,7 +103,29 @@ public struct RecentConversation: Identifiable, Sendable {
     }
 }
 
+/// A single saved clip, scoped to the conversation and day that were tapped.
+/// No notes, sharing, playback, model or other full-conversation actions.
+public struct ConversationExcerpt: Sendable {
+    public let passages: [SpokenPassage]
+}
+
 extension ConversationCardReader {
+    /// A read-only first paint, including while another transcript is being saved.
+    /// Check the exact source again after judging it. Only the full read below
+    /// can decide how adjoining recordings fit into the conversation.
+    public func opening(_ snapshot: TranscriptDaySnapshot, containing anchor: PassageAnchor) async throws -> ConversationExcerpt? {
+        try Task.checkCancellation()
+        guard snapshot.transcripts.count == 1, snapshot.transcripts[anchor.recordingID] != nil else { return nil }
+        let read = await ConversationDay.read(snapshot, marks: marks, rules: rules)
+        guard let span = read.spans.first(where: { !$0.isPrivate && $0.passages.contains { $0.anchor == anchor } })
+        else { return nil }
+        try Task.checkCancellation()
+        guard store.fileVersions(of: read.recordingIDs) == read.versions,
+              await read.privacyStillHolds(marks) == .unchanged else { throw ConversationCacheError.privacyChanged }
+        try Task.checkCancellation()
+        return ConversationExcerpt(passages: span.passages)
+    }
+
     /// A bounded first paint, never written to the card cache or summarized by a model.
     /// Its transcript versions and privacy checks are the same as the full day's.
     public func preview(_ snapshot: TranscriptDaySnapshot) async throws -> [RecentConversation] {
@@ -65,11 +139,27 @@ extension ConversationCardReader {
 
     /// No summary prerequisite and no writes. A freshly saved transcript is immediately useful.
     public func recent(on day: String) async throws -> [RecentConversation] {
+        try await recent(on: day, matching: nil)
+    }
+
+    /// New speech can change the first passage of a conversation. Keep the
+    /// full-day grouping rules, but only build notes for the selected span.
+    public func conversation(on day: String, containing anchor: PassageAnchor) async throws -> RecentConversation? {
+        try await recent(on: day, matching: anchor).first
+    }
+
+    private func recent(on day: String, matching anchor: PassageAnchor?) async throws -> [RecentConversation] {
         let read = try await ConversationDay.read(day, store: store, marks: marks, rules: rules)
+        try Task.checkCancellation()
         let cached = (try? await cache.conversationsOrUnavailable(on: day)) ?? []
         let byID = Dictionary(cached.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        try Task.checkCancellation()
-        let result = read.spans.reversed().map { RecentConversation($0, cached: byID[$0.id]) }
+        var result: [RecentConversation] = []
+        for span in read.spans.reversed() {
+            try Task.checkCancellation()
+            if let anchor, span.isPrivate || !span.passages.contains(where: { $0.anchor == anchor }) { continue }
+            result.append(RecentConversation(span, cached: byID[span.id]))
+            if anchor != nil { break }
+        }
         guard await store.versions(of: read.recordingIDs) == read.versions,
               await read.privacyStillHolds(marks) == .unchanged else { throw ConversationCacheError.privacyChanged }
         return result

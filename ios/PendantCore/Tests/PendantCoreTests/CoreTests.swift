@@ -331,6 +331,25 @@ final class WireTests: XCTestCase {
 }
 
 final class ArchiveTests: XCTestCase {
+    func testRepeatedCalendarDayChecksStillRejectInvalidDatesAndPaths() throws {
+        let r = try Rig()
+        try r.capture(10)
+        let entry = try XCTUnwrap(r.archive.entries.first)
+        func path(_ day: String) throws -> URL {
+            let name = "raw/\(day)/\(entry.scope.directoryName)/10.page"
+            return try r.archive.rawURL(name, in: r.root, scope: entry.scope, index: 10)
+        }
+        for _ in 0..<3 {
+            XCTAssertNoThrow(try path("2024-02-29"))
+            XCTAssertNoThrow(try path("2024-02-29"))
+            for bad in ["2023-02-29", "2024-02-30", "2024/02/29", "2024-2-029", "2024-02-29 ", "../", "2024-０2-29"] {
+                XCTAssertThrowsError(try path(bad))
+            }
+            XCTAssertNoThrow(try path("2025-01-01"))
+        }
+        XCTAssertThrowsError(try r.archive.rawURL(entry.rawPath, in: r.root, scope: entry.scope, index: 11))
+    }
+
     func testContiguousBoundaryStartsAtDeviceOldestAndSurvivesRestart() throws {
         let r = try Rig()
         try r.capture(12); try r.capture(10)

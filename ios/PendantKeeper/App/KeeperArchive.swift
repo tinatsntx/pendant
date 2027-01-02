@@ -87,10 +87,31 @@ public final class KeeperArchive: @unchecked Sendable {
     private var markedSyncs: Set<UUID> = []
     private struct WitnessStream {
         let sync: UUID
-        let file: URL
         let handle: FileHandle
         var written: Set<Key>
         var pendingSync = 0
+        private let encoder: JSONEncoder = {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return encoder
+        }()
+
+        // Called in place on the serial archive queue. Copying the stream out
+        // before inserting copied the entire growing set on every older page.
+        mutating func append(_ key: Key) throws {
+            guard !written.contains(key) else { return }
+            var line = try encoder.encode(key)
+            line.append(0x0a)
+            try handle.write(contentsOf: line)
+            if pendingSync + 1 >= 512 {
+                try handle.synchronize()
+                pendingSync = 0
+            } else {
+                pendingSync += 1
+            }
+            // A failed write or sync must leave the key retryable.
+            written.insert(key)
+        }
     }
     private var witnessStream: WitnessStream?
     private static let witnessLogName = "witnesses.jsonl"
@@ -583,21 +604,9 @@ public final class KeeperArchive: @unchecked Sendable {
             let handle = try FileHandle(forUpdating: file)
             if let truncateOffset { try handle.truncate(atOffset: truncateOffset) }
             try handle.seekToEnd()
-            witnessStream = WitnessStream(sync: sync, file: file, handle: handle, written: existingKeys)
+            witnessStream = WitnessStream(sync: sync, handle: handle, written: existingKeys)
         }
-        guard var stream = witnessStream else { return }
-        guard stream.written.insert(key).inserted else { return }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        var line = try encoder.encode(key)
-        line.append(0x0a)
-        try stream.handle.write(contentsOf: line)
-        stream.pendingSync += 1
-        if stream.pendingSync >= 512 {
-            try stream.handle.synchronize()
-            stream.pendingSync = 0
-        }
-        witnessStream = stream
+        try witnessStream?.append(key)
     }
 
     private func decodeWitnessLog(_ bytes: Data, expectedDevice: String?) throws -> [Key] {
@@ -770,13 +779,28 @@ public final class KeeperArchive: @unchecked Sendable {
 
     /// Day folder from the page's own timestamp when plausible, else today's date.
     /// UNVERIFIED: that the Pendant timestamp is Unix milliseconds on every firmware.
+    // The serial ingest queue usually sees thousands of pages for one local
+    // day. A new time zone, midnight or an out-of-order day must miss the cache.
+    private var captureDay: (zone: TimeZone, interval: DateInterval, name: String)?
+
     private func day(for page: FlashPage, receivedAt: Date) -> String {
+        let date = RecordingTime.trusted(page.timestampMilliseconds, receivedAt: receivedAt) ?? receivedAt
+        let zone = TimeZone.current
+        if let last = captureDay, last.zone == zone, last.interval.start <= date, date < last.interval.end {
+            return last.name
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = .current
+        formatter.calendar = calendar
+        formatter.timeZone = zone
         formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: RecordingTime.trusted(page.timestampMilliseconds, receivedAt: receivedAt) ?? receivedAt)
+        let name = formatter.string(from: date)
+        if let interval = calendar.dateInterval(of: .day, for: date) {
+            captureDay = (zone, interval, name)
+        }
+        return name
     }
 
     static func hash(_ data: Data) -> String {

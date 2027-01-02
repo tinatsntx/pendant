@@ -49,6 +49,9 @@ final class AutoSyncScheduler {
         /// For display and restoring ordinary clock maintenance only.
         /// Never evidence for clearing pages or skipping downloads.
         var lastAutoFree: AutoFreeConfirmation?
+        /// Display only. A later chunk can time out or the app can close
+        /// before a full run completes. Never used to plan or resume a write.
+        var lastAutoFreeProgress: AutoFreeProgress?
         var pendingClock: ClockHint?
         var storageFraction: Double?
         /// When `storageFraction` was last read from a correlated status reply. Nil for a value migrated from an
@@ -72,8 +75,19 @@ final class AutoSyncScheduler {
         let verifiedFiles: Int
     }
 
+    struct AutoFreeProgress: Codable, Equatable {
+        let recorder: UUID
+        let sync: UUID
+        let confirmedAt: Date
+        let freed: Int
+        let remaining: Int
+    }
+
     func noteAutoFree(_ confirmation: AutoFreeConfirmation) {
-        state.lastAutoFree = confirmation
+        var next = state
+        next.lastAutoFree = confirmation
+        next.lastAutoFreeProgress = nil
+        state = next
     }
 
     /// For the optional clock exchange only. A noisy exchange protects the
@@ -117,8 +131,19 @@ final class AutoSyncScheduler {
         state.lastCatchUpWake = date
     }
 
+    @ObservationIgnored private var storedState: State
+    /// The screens observe settings and status. The daily duration is only
+    /// consumed by the notification service and arrives on every audio page.
+    /// Persist both in the same record without redrawing the settings per page.
     private(set) var state: State {
-        didSet { services.save(state) }
+        get {
+            access(keyPath: \.state)
+            return storedState
+        }
+        set {
+            withMutation(keyPath: \.state) { storedState = newValue }
+            services.save(storedState)
+        }
     }
     let services: any KeeperAutomationServices
     let interval: TimeInterval
@@ -127,7 +152,7 @@ final class AutoSyncScheduler {
     init(services: any KeeperAutomationServices, interval: TimeInterval = 20 * 60) {
         self.services = services
         self.interval = interval
-        self.state = services.load()
+        self.storedState = services.load()
     }
 
     func migrate(_ history: [SyncOutcome]) {
@@ -255,11 +280,13 @@ final class AutoSyncScheduler {
         observeStorage(freePages: snapshot.freePages, totalPages: snapshot.totalPages, at: date)
     }
 
-    func observeStorage(freePages: UInt64, totalPages: UInt64, at date: Date) {
+    func observeStorage(freePages: UInt64, totalPages: UInt64, at date: Date,
+                        autoFreeProgress: AutoFreeProgress? = nil) {
         guard let used = Self.used(free: freePages, total: totalPages) else { return }
         var next = state
         next.storageFraction = used
         next.storageObserved = date
+        if let autoFreeProgress { next.lastAutoFreeProgress = autoFreeProgress }
         state = next
         checkStorageAlerts()
     }
@@ -267,11 +294,17 @@ final class AutoSyncScheduler {
     /// The Sync tab's "Pendant storage used" value, always naming when it was read.
     static func storageUsedLabel(fraction: Double?, observed: Date?) -> String {
         guard let fraction else { return "Awaiting status" }
-        let used = min(1, max(0, fraction))
-        // Even a confirmed 32-page release can be less than a tenth of a percent.
-        let percent = used < 1 && used >= 0.995 ? ">99%" : "\(Int((used * 100).rounded()))%"
+        let percent = storagePercent(fraction)
         guard let observed else { return percent + " as of the last completed sync" }
         return percent + " as of " + observed.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    /// A confirmed probe or the protected tail can both be below 0.1%.
+    nonisolated static func storagePercent(_ fraction: Double) -> String {
+        let value = min(1, max(0, fraction))
+        if value > 0 && value < 0.005 { return "<1%" }
+        if value < 1 && value >= 0.995 { return ">99%" }
+        return "\(Int((value * 100).rounded()))%"
     }
 
     private func checkStorageAlerts() {
@@ -419,13 +452,12 @@ final class AutoSyncScheduler {
     func addedAudio(seconds: Double, now: Date, firstInBatch: Bool = true) {
         guard seconds > 0 else { return }
         let day = Calendar.current.startOfDay(for: now)
-        let priorMinutes = day == state.audioDay ? Int(state.audioSeconds / 60) : nil
-        var next = state
-        next.audioSeconds = (day == next.audioDay ? next.audioSeconds : 0) + seconds
-        next.audioDay = day
-        state = next
+        let priorMinutes = day == storedState.audioDay ? Int(storedState.audioSeconds / 60) : nil
+        storedState.audioSeconds = (day == storedState.audioDay ? storedState.audioSeconds : 0) + seconds
+        storedState.audioDay = day
+        services.save(storedState)
         if firstInBatch { services.scheduleProcessing() }
-        if state.dailyEnabled && priorMinutes != Int(next.audioSeconds / 60) { updateSummary(now) }
+        if storedState.dailyEnabled && priorMinutes != Int(storedState.audioSeconds / 60) { updateSummary(now) }
     }
 
     private func updateSummary(_ now: Date) {

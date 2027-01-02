@@ -60,13 +60,59 @@ enum Meetings {
 
     @MainActor static func preview(store: TranscriptStore, day: String, index: RecordingIndex?,
                                    privacy: StoredPrivacyMarks, support: URL) async throws -> [RecentConversation] {
-        guard KeeperMedia.isUnlocked, privacy.archive.current == nil else { return [] }
+        guard privacy.archive.current == nil else { return [] }
+        return try await checkedPreview(store: store, day: day, index: index, privacy: privacy,
+                                        support: support, anchor: nil) { reader, snapshot in
+            try await reader.preview(snapshot)
+        } ?? []
+    }
+
+    @MainActor static func opening(store: TranscriptStore, route: MeetingRoute,
+                                   index: RecordingIndex?) async throws -> ConversationExcerpt? {
+        guard let privacy = KeeperPrivacy.shared else { return nil }
+        return try await opening(store: store, route: route, index: index, privacy: privacy.marks,
+                                 support: SyncJournalStore.defaultDirectory())
+    }
+
+    @MainActor static func opening(store: TranscriptStore, route: MeetingRoute, index: RecordingIndex?,
+                                   privacy: StoredPrivacyMarks, support: URL) async throws -> ConversationExcerpt? {
+        try await checkedPreview(store: store, day: route.day, index: index, privacy: privacy,
+                                 support: support, anchor: route.anchor) { reader, snapshot in
+            try await reader.opening(snapshot, containing: route.anchor)
+        }
+    }
+
+    @MainActor private static func checkedPreview<Content: Sendable>(
+        store: TranscriptStore, day: String, index: RecordingIndex?, privacy: StoredPrivacyMarks,
+        support: URL, anchor: PassageAnchor?,
+        read: @MainActor (ConversationCardReader, TranscriptDaySnapshot) async throws -> Content?
+    ) async throws -> Content? {
+        guard KeeperMedia.isUnlocked else { return nil }
         let changes = KeeperMedia.protectedDataChanges
         let revision = privacy.handoffRevision()
+        let epoch = privacy.epoch.value
         let partial = ArchivePageIndex(archiveGeneration: privacy.archiveGeneration, requiresTrustedDates: true)
         let scan = partial.beginScan()
-        let snapshot = try await store.latestSnapshot(on: day, limit: 3)
-        guard !snapshot.transcripts.isEmpty else { return [] }
+        let snapshot: TranscriptDaySnapshot
+        if let anchor {
+            snapshot = try await store.openingSnapshot(on: day, recordingID: anchor.recordingID)
+        } else {
+            snapshot = try await store.latestSnapshot(on: day, limit: 3)
+        }
+        guard !snapshot.transcripts.isEmpty else { return nil }
+        let cache = ConversationCache(support: support)
+        if privacy.archive.current != nil {
+            // The real clock already covers this clip. Don't open thousands of
+            // audio pages again or queue behind a scan for unrelated recordings.
+            // A single clip still lacks the surrounding conversation. With any
+            // Private marks, wait for the entire day to be grouped and checked.
+            guard await unmarked(privacy) else { return nil }
+            let result = try await read(ConversationCardReader(store: store, cache: cache, marks: privacy), snapshot)
+            guard await unmarked(privacy), !Task.isCancelled, KeeperMedia.isUnlocked, KeeperMedia.protectedDataChanges == changes,
+                  privacy.archive.current != nil, privacy.epoch.value == epoch,
+                  privacy.handoffRevision() == revision else { return nil }
+            return result
+        }
         let work = Task.detached(priority: .userInitiated) { () throws -> ArchivePageClock in
             guard privacy.allowsUnmarkedPreview() else { throw HandoffRefusal.stale }
             var pages: [ArchivePageClock.Page] = []
@@ -93,15 +139,19 @@ enum Meetings {
         let clock = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
         try Task.checkCancellation()
         guard partial.finish(scan, clock: clock, unlockedThroughout:
-            KeeperMedia.isUnlocked && KeeperMedia.protectedDataChanges == changes) == .accepted else { return [] }
+            KeeperMedia.isUnlocked && KeeperMedia.protectedDataChanges == changes) == .accepted else { return nil }
         let marks = StoredPrivacyMarks(library: privacy.library, transcripts: privacy.transcripts,
                                        archive: partial, pending: privacy.pending)
-        let cache = ConversationCache(support: support)
-        let rows = try await ConversationCardReader(store: store, cache: cache, marks: marks).preview(snapshot)
-        guard !Task.isCancelled, KeeperMedia.isUnlocked, KeeperMedia.protectedDataChanges == changes,
-              partial.current != nil, privacy.allowsUnmarkedPreview(),
-              privacy.handoffRevision() == revision else { return [] }
+        let rows = try await read(ConversationCardReader(store: store, cache: cache, marks: marks), snapshot)
+        guard await unmarked(privacy), !Task.isCancelled, KeeperMedia.isUnlocked, KeeperMedia.protectedDataChanges == changes,
+              partial.current != nil,
+              privacy.handoffRevision() == revision, privacy.epoch.value == epoch else { return nil }
         return rows
+    }
+
+    // Reading the marks file is synchronous. Keep it off the UI executor.
+    private static func unmarked(_ privacy: StoredPrivacyMarks) async -> Bool {
+        !Task.isCancelled && privacy.allowsUnmarkedPreview()
     }
 
     static func writer() async -> ConversationWriter {
@@ -319,7 +369,7 @@ struct RecentConversations: View {
         }
         unavailable = false
         guard key.active else { return }
-        for await _ in await store.updates(includeStatus: false) {
+        for await _ in await store.updates(includeStatus: false, on: earlierDay) {
             do {
                 let zone = await store.timeZone
                 let saved = try await store.conversationDays()
@@ -524,7 +574,13 @@ private struct PendantUpdateStatus: View {
                 Button("Retry sync now") { engine.syncNow() }
             }
         } else if engine.isBusy {
-            Label("Updating from your Pendant…", systemImage: "arrow.triangle.2.circlepath")
+            VStack(alignment: .leading, spacing: 4) {
+                Label(engine.todayTransferStatus ?? "Updating from your Pendant…", systemImage: "arrow.triangle.2.circlepath")
+                    .monospacedDigit()
+                if let step = engine.spaceStep {
+                    Text(step.title).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
         } else if let sync = engine.automation {
             if !sync.state.enabled {
                 if sync.state.qualified {
@@ -622,7 +678,7 @@ private struct ConversationRow: View {
                 Label(cue.text, systemImage: cue.action ? "checklist" : "flag")
                     .font(.subheadline).lineLimit(2).foregroundStyle(.tint)
             }
-            let clips = Set(item.passages.map(\.recordingID)).count
+            let clips = item.clipCount
             if clips > 1 { Text("\(clips) clips grouped").font(.caption).foregroundStyle(.secondary) }
         }
         .padding(.vertical, 4)
@@ -641,7 +697,7 @@ struct MeetingDetail: View {
     @Environment(\.scenePhase) private var phase
     @Environment(KeeperAutomation.self) private var automation
     @State private var meeting: RecentConversation?
-    @State private var excerpt: RecentConversation?
+    @State private var excerpt: ConversationExcerpt?
     @State private var loaded: MeetingRead?
     @State private var failed = false
     @State private var retry = 0
@@ -658,7 +714,7 @@ struct MeetingDetail: View {
         Group {
             if !key.active {
                 ContentUnavailableView("Unlock Keeper", systemImage: "lock")
-            } else if failed {
+            } else if failed, excerpt == nil {
                 ContentUnavailableView {
                     Label("Conversation unavailable", systemImage: "lock")
                 } description: {
@@ -669,11 +725,11 @@ struct MeetingDetail: View {
             } else if let meeting, loaded == key {
                 MeetingPage(store: store, item: meeting, play: play)
                     .id(meeting.fingerprint)
-            } else if let excerpt, loaded?.revision == key.revision {
+            } else if let excerpt, loaded == key {
                 // Read-only during the first, bounded check. The full day's
                 // privacy decision is required for all follow-up actions.
                 List {
-                    Section("Saved transcript") {
+                    Section {
                         ForEach(excerpt.passages.indices, id: \.self) { i in
                             let passage = excerpt.passages[i]
                             VStack(alignment: .leading, spacing: 5) {
@@ -682,7 +738,16 @@ struct MeetingDetail: View {
                                 Text(verbatim: passage.text)
                             }
                         }
+                    } header: {
+                        Text("Saved excerpt")
+                    } footer: {
+                        if failed {
+                            Text("This saved clip is available. Keeper couldn’t verify the full conversation yet.")
+                        } else {
+                            Text("You can read this clip while Keeper checks the full conversation and playback.")
+                        }
                     }
+                    if failed { Button("Check full conversation again") { retry &+= 1 } }
                 }
             } else {
                 ProgressView("Opening conversation")
@@ -695,24 +760,32 @@ struct MeetingDetail: View {
             if !key.active || loaded?.revision != key.revision { excerpt = nil }
             failed = false
             guard key.active else { return }
-            for await _ in await store.updates(includeStatus: false) {
+            // Do this before subscribing. The single writer may be busy with
+            // a large daily export, index rebuild, or a different recording.
+            let initial = try? await Meetings.opening(store: store, route: route, index: automation.media?.index)
+            guard !Task.isCancelled, read == key else { return }
+            excerpt = initial
+            loaded = key
+            var first = true
+            for await _ in await store.updates(includeStatus: false, on: route.day) {
+                guard !Task.isCancelled, read == key else { return }
                 do {
                     let index = automation.media?.index
-                    if meeting == nil, let visible = try? await Meetings.preview(store: store, day: route.day, index: index) {
+                    if !first, meeting == nil {
+                        excerpt = nil
+                        let fresh = try? await Meetings.opening(store: store, route: route, index: index)
                         guard !Task.isCancelled, read == key else { return }
-                        excerpt = visible.first { $0.notes != nil && $0.passages.contains { $0.anchor == route.anchor } }
+                        excerpt = fresh
                         loaded = key
                         failed = false
-                    } else if index == nil {
-                        guard !Task.isCancelled, read == key else { return }
-                        excerpt = nil
                     }
-                    guard index != nil else { failed = excerpt == nil; continue }
+                    first = false
+                    guard index != nil else { failed = true; continue }
                     let reader = try await Meetings.reader(store)
                     guard !Task.isCancelled, read == key else { return }
                     // Newest-first recognition can prepend clips to this meeting, changing its ID.
                     // Follow the passage that was tapped only while it is still readable.
-                    let value = try await reader.recent(on: route.day).first { $0.notes != nil && $0.passages.contains { $0.anchor == route.anchor } }
+                    let value = try await reader.conversation(on: route.day, containing: route.anchor)
                     guard !Task.isCancelled, read == key else { return }
                     meeting = value
                     excerpt = nil
@@ -722,13 +795,11 @@ struct MeetingDetail: View {
                     guard !Task.isCancelled, read == key else { return }
                     meeting = nil
                     excerpt = nil
-                    let fresh = if let index = automation.media?.index {
-                        try? await Meetings.preview(store: store, day: route.day, index: index)
-                    } else { [RecentConversation]?.none }
+                    let fresh = try? await Meetings.opening(store: store, route: route, index: automation.media?.index)
                     guard !Task.isCancelled, read == key else { return }
-                    excerpt = fresh?.first { $0.notes != nil && $0.passages.contains { $0.anchor == route.anchor } }
+                    excerpt = fresh
                     loaded = key
-                    failed = excerpt == nil
+                    failed = true
                 }
             }
         }
@@ -755,7 +826,6 @@ private struct MeetingPage: View {
     @State private var asking = false
     @State private var askID = 0
     @State private var message: String?
-    @State private var transcriptOpen = true
     @State private var selectedSpeaker: SpeakerPassage?
     @State private var transfer: Transfer?
     @State private var preparing = false
@@ -798,18 +868,8 @@ private struct MeetingPage: View {
                     Text((summary ?? item).modelWritten ? "On-device summary · Check against the transcript." : "Highlights from the transcript")
                 }
             }
-            Section {
-                DisclosureGroup("Transcript (\(item.passages.count) passages)", isExpanded: $transcriptOpen) {
-                    ForEach(item.passages.indices, id: \.self) { index in
-                        let line = item.passages[index]
-                        VStack(alignment: .leading, spacing: 0) {
-                            passage(index, text: line.text)
-                            SpeakerButton(passage: SpeakerPassage(recordingID: line.recordingID,
-                                start: line.offset, end: line.endOffset, text: line.text),
-                                select: { selectedSpeaker = $0 })
-                        }
-                    }
-                }
+            MeetingTranscript(item: item, play: play) { speaker in
+                selectedSpeaker = speaker
             }
             #if KEEPER_AI_NETWORK
             if let shortcutDraft, item.notes != nil {
@@ -873,6 +933,7 @@ private struct MeetingPage: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .modifier(SpeakerLabels(selected: $selectedSpeaker))
         #if KEEPER_AI_NETWORK
         .task(id: lastSave) {
@@ -890,7 +951,10 @@ private struct MeetingPage: View {
             let query = asked
             let previous = reply
             reply = ""
-            hits = item.matches(query)
+            let search = Task.detached(priority: .userInitiated) { [item] in item.matches(query) }
+            let matches = await withTaskCancellationHandler { await search.value } onCancel: { search.cancel() }
+            guard !Task.isCancelled else { return }
+            hits = matches
             let reader = try? await Meetings.reader(store)
             let result = try? await reader?.answer(query, about: item, with: Meetings.writer(), previous: previous)
             guard !Task.isCancelled else { return }
@@ -935,15 +999,7 @@ private struct MeetingPage: View {
     }
 
     private func passage(_ index: Int, text: String) -> some View {
-        let line = item.passages[index]
-        return Button { play(line.recordingID, line.offset) } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                Label("[\(index + 1)]  " + line.start.formatted(date: .omitted, time: .standard), systemImage: "play.circle")
-                    .font(.caption.monospacedDigit())
-                Text(verbatim: text).foregroundStyle(.primary)
-                    .multilineTextAlignment(.leading).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
-            }
-        }.buttonStyle(.borderless)
+        PassageLink(line: item.passages[index], number: index + 1, text: text, play: play)
     }
 
     private func send(_ choice: Transfer) {
@@ -984,6 +1040,104 @@ private struct MeetingPage: View {
                 message = "Nothing sent. Only current, verified transcripts without Private audio can leave Keeper."
             }
         }
+    }
+}
+
+/// The list sees one row per passage, with a bounded first batch. Searching
+/// always covers the entire conversation and leaves playback positions intact.
+private struct MeetingTranscript: View {
+    let item: RecentConversation
+    let play: (String, TimeInterval) -> Void
+    let select: (SpeakerPassage) -> Void
+    @State private var expanded = true
+    @State private var query = ""
+    @State private var completed = ""
+    @State private var hits: [Int] = []
+    @State private var limit = MeetingTranscript.batch
+    private static let batch = 80
+
+    var body: some View {
+        let phrase = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let results = hits
+        let count = phrase.isEmpty ? item.passages.count : results.count
+        let shown = min(limit, count)
+        Section {
+            Button {
+                expanded.toggle()
+            } label: {
+                HStack {
+                    Text("Transcript · \(item.passages.count) passages").font(.headline)
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            if expanded {
+                HStack {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                    TextField("Find in transcript", text: $query)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }.buttonStyle(.borderless).accessibilityLabel("Clear search")
+                    }
+                }
+                if !phrase.isEmpty && completed != phrase {
+                    ProgressView("Finding passages")
+                } else {
+                    if !phrase.isEmpty {
+                        Text(count == 0 ? "No matching passages" : "\(count) matching \(count == 1 ? "passage" : "passages")")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    ForEach(0..<shown, id: \.self) { position in
+                        let index = phrase.isEmpty ? position : results[position]
+                        let line = item.passages[index]
+                        VStack(alignment: .leading, spacing: 0) {
+                            PassageLink(line: line, number: index + 1, text: line.text, play: play)
+                            SpeakerButton(passage: SpeakerPassage(recordingID: line.recordingID,
+                                start: line.offset, end: line.endOffset, text: line.text), select: select)
+                        }
+                    }
+                    if shown < count {
+                        Button("Show more passages") { limit = shown + Self.batch }
+                            .id(shown)
+                            .onAppear { limit = shown + Self.batch }
+                    }
+                }
+            }
+        }
+        .task(id: phrase) {
+            limit = Self.batch
+            guard !phrase.isEmpty else { hits = []; completed = ""; return }
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            let result = await item.find(phrase)
+            guard !Task.isCancelled else { return }
+            hits = result
+            completed = phrase
+        }
+    }
+}
+
+private struct PassageLink: View {
+    let line: SpokenPassage
+    let number: Int
+    let text: String
+    let play: (String, TimeInterval) -> Void
+
+    var body: some View {
+        Button { play(line.recordingID, line.offset) } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("[\(number)]  " + line.start.formatted(date: .omitted, time: .standard), systemImage: "play.circle")
+                    .font(.caption.monospacedDigit())
+                Text(verbatim: text).foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
+            }
+        }.buttonStyle(.borderless)
     }
 }
 

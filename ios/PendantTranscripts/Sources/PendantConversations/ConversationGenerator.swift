@@ -350,7 +350,9 @@ public struct ConversationGenerator: Sendable {
     /// A cached card is kept when it was made by the writer this run would use, when it is Private (it has
     /// no text), or when it was written by the model and no model is available now.
     static func isReusable(_ row: StoredConversation, by writer: PreparedWriter) -> Bool {
-        row.isPrivate || row.writer == writer.key || (!writer.hasModel && row.engine == .onDeviceModel)
+        if row.isPrivate { return true }
+        if row.needsNewHighlights { return false }
+        return row.writer == writer.key || (!writer.hasModel && row.engine == .onDeviceModel)
     }
 
     static func row(for span: ConversationSpan, notes: WrittenNotes?, writer: String, generatedAt: Date) -> StoredConversation {

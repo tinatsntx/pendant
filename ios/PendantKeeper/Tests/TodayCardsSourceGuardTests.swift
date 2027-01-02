@@ -51,7 +51,8 @@ final class TodayCardsSourceGuardTests: XCTestCase {
     func testCardReadsRunOnlyInTheForeground() throws {
         let today = try todayView
         let reload = section(today, from: ".task(id: CardReload(day: day, revision: cards?.privacyRevision, active: scenePhase == .active)) {",
-                             to: "for await _ in await store.updates() {")
+                             to: "for await _ in await store.updates(includeStatus: false, on: day) {")
+        XCTAssertEqual(today.components(separatedBy: "store.updates(includeStatus: false, on: day)").count - 1, 2)
         XCTAssertTrue(reload.contains("guard let loader = cards?.loader, let revision = cards?.privacyRevision, scenePhase == .active else { return }"))
 
         XCTAssertTrue(today.contains(".task(id: CardPoll(day: day, revision: cards?.privacyRevision, active: scenePhase == .active)) {"))

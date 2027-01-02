@@ -16,7 +16,7 @@ struct StorageFreeingSettings: View {
     let isFreeingBacklog: Bool
     let backlogFreed: Int?
     let backlogTarget: Int?
-    let backlogPercentFree: Int?
+    let backlogPercentFree: String?
     let notice: String?
     let setAutoFree: (Bool) -> Void
     let setAutomatic: (Bool) -> Void
@@ -33,7 +33,7 @@ struct StorageFreeingSettings: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ProgressView(value: Double(min(freed, max(1, target))), total: Double(max(1, target)))
                     Text("Freeing space: \(freed.formatted()) of \(target.formatted()) pages"
-                         + (backlogPercentFree.map { " (\($0)% free)" } ?? ""))
+                         + (backlogPercentFree.map { " (\($0) free)" } ?? ""))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }

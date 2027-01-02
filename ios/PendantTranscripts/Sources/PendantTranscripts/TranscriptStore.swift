@@ -69,7 +69,13 @@ public actor TranscriptStore {
     private let timeFormat: DateFormatter
     /// The zone days and times are named in, fixed for the life of the store.
     public let timeZone: TimeZone
-    private var observers: [UUID: (stream: AsyncStream<Void>.Continuation, includeStatus: Bool)] = [:]
+    private struct Observer {
+        let stream: AsyncStream<Void>.Continuation
+        let includeStatus: Bool
+        let day: String?
+        let recordingID: String?
+    }
+    private var observers: [UUID: Observer] = [:]
     /// Called synchronously, in memory only, around each write of a transcript's JSON or a daily
     /// summary's JSON: before the write and when the save returns or throws. Keeper advances its
     /// privacy epoch here, so text read before a save is refused at the last check before it leaves.
@@ -242,7 +248,7 @@ public actor TranscriptStore {
             try export(day, removingStaleSummary: true)
         }
         if current { try writeStamp("save.stamp.write") }
-        notifyObservers()
+        notifyObservers(affectedDays: oldDays.union(newDays), recordingID: transcript.recordingID)
         return transcript
     }
 
@@ -253,6 +259,23 @@ public actor TranscriptStore {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         }
+    }
+
+    /// The owner opened this recording or an exact local search result.
+    /// Read the atomic file independently of projection work for other clips.
+    /// This is never a source for a card, a hand-off or a privacy decision.
+    public nonisolated func displayTranscript(for recordingID: String) async throws -> Transcript? {
+        try Task.checkCancellation()
+        let url = file(for: recordingID)
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        let value = try Self.decode(Transcript.self, from: data)
+        try Task.checkCancellation()
+        guard value.recordingID == recordingID, try Data(contentsOf: url) == data else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return value
     }
 
     /// The saved transcript and its version, read together. Read-only. Nil when none is saved; throws
@@ -272,6 +295,12 @@ public actor TranscriptStore {
     /// Read-only. A recording with no saved transcript, or one that cannot be read, is left out, so it
     /// never matches a version read earlier.
     public func versions(of recordingIDs: Set<String>) -> [String: String] {
+        fileVersions(of: recordingIDs)
+    }
+
+    /// Read-only previews can check the original atomic JSON without waiting for
+    /// a bulk projection to finish. Writers and hand-offs use the actor above.
+    package nonisolated func fileVersions(of recordingIDs: Set<String>) -> [String: String] {
         var result: [String: String] = [:]
         for id in recordingIDs {
             guard let data = try? Data(contentsOf: file(for: id)) else { continue }
@@ -397,18 +426,24 @@ public actor TranscriptStore {
     }
 
     /// Yields immediately and after each committed change, coalescing slow consumers.
-    public func updates(includeStatus: Bool = true) -> AsyncStream<Void> {
+    public func updates(includeStatus: Bool = true, on day: String? = nil,
+                        recordingID: String? = nil) -> AsyncStream<Void> {
         let id = UUID()
         let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         continuation.onTermination = { [weak self] _ in Task { await self?.stopObserving(id) } }
-        observers[id] = (continuation, includeStatus)
+        observers[id] = Observer(stream: continuation, includeStatus: includeStatus, day: day, recordingID: recordingID)
         continuation.yield(())
         return stream
     }
 
     private func stopObserving(_ id: UUID) { observers.removeValue(forKey: id) }
-    private func notifyObservers(statusOnly: Bool = false) {
+    private func notifyObservers(statusOnly: Bool = false, affectedDays: Set<String>? = nil,
+                                 recordingID: String? = nil) {
         for observer in observers.values where !statusOnly || observer.includeStatus {
+            // Filter before coalescing. A later write to an unrelated date
+            // must never overwrite a buffered update to the open day.
+            if let day = observer.day, let affectedDays, !affectedDays.contains(day) { continue }
+            if let wanted = observer.recordingID, affectedDays != nil, wanted != recordingID { continue }
             observer.stream.yield(())
         }
     }
@@ -492,6 +527,23 @@ public actor TranscriptStore {
         }
         try ensureProjections()
         let ids = try TranscriptIndex(url: database).latestRecordings(on: day, limit: min(8, limit))
+        return try previewSnapshot(on: day, interval: interval, ids: ids)
+    }
+
+    /// The first screen after tapping a passage needs only its recording.
+    /// Never start a projection rebuild, wait behind a daily export, or substitute
+    /// a newer clip. Use the same JSON identity, date receipts and local-day
+    /// boundary as the timeline. For a read-only, privacy-checked excerpt only.
+    public nonisolated func openingSnapshot(on day: String, recordingID: String) async throws -> TranscriptDaySnapshot {
+        try Task.checkCancellation()
+        guard !recordingID.isEmpty, day.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil,
+              let interval = Self.interval(of: day, in: timeZone) else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        return try previewSnapshot(on: day, interval: interval, ids: [recordingID])
+    }
+
+    private nonisolated func previewSnapshot(on day: String, interval: DateInterval, ids: [String]) throws -> TranscriptDaySnapshot {
         let result = try readPassages(in: ids, keepingSnapshots: true) { interval.start <= $0 && $0 < interval.end }
         let detail = TranscriptDay(day: day, passages: result.passages, summary: nil, fingerprint: result.fingerprint,
                                    shown: interval, timeZoneIdentifier: timeZone.identifier)
@@ -538,7 +590,7 @@ public actor TranscriptStore {
         indexGeneration &+= 1
         try export(projected, removingStaleSummary: true)
         if fresh { try writeStamp("summary.stamp.write") }
-        notifyObservers()
+        notifyObservers(affectedDays: [current.day])
         return true
     }
 
@@ -822,7 +874,7 @@ public actor TranscriptStore {
         } catch let error as CocoaError where error.code == .fileNoSuchFile {}
     }
 
-    private func file(for recordingID: String) -> URL {
+    private nonisolated func file(for recordingID: String) -> URL {
         let digest = SHA256.hash(data: Data(recordingID.utf8))
         let name = digest.map { String(format: "%02x", $0) }.joined()
         return records.appending(path: name + ".json")
@@ -879,7 +931,7 @@ public actor TranscriptStore {
 
     /// Keep the full transcript for passage ordinals and version checks, but only for recordings
     /// contributing to this day. A record that names another recording fails like a decoding error.
-    private func readPassages(in ids: some Sequence<String>, keepingSnapshots: Bool, including: (Date) -> Bool) throws
+    private nonisolated func readPassages(in ids: some Sequence<String>, keepingSnapshots: Bool, including: (Date) -> Bool) throws
         -> (passages: [DailyPassage], snapshots: [String: TranscriptSnapshot], fingerprint: String) {
         var passages: [DailyPassage] = []
         var snapshots: [String: TranscriptSnapshot] = [:]
@@ -911,8 +963,12 @@ public actor TranscriptStore {
 
     /// Only a day grouped by the library's zone can use the saved daily summary.
     private func read(_ day: String, using index: TranscriptIndex, keepingSnapshots: Bool) throws -> TranscriptDaySnapshot {
+        let interval = Self.interval(of: day, in: timeZone)
         let (passages, snapshots, fingerprint) = try readPassages(in: index.recordings(for: day), keepingSnapshots: keepingSnapshots) {
-            dayFormat.string(from: $0) == day
+            // Avoid formatting a date for every passage on every save and tap.
+            // Use the same local, half-open day as the bounded preview.
+            guard let interval else { return dayFormat.string(from: $0) == day }
+            return interval.start <= $0 && $0 < interval.end
         }
         let saved: SavedDailySummary?
         do {
@@ -921,7 +977,7 @@ public actor TranscriptStore {
             saved = try? Self.decode(SavedDailySummary.self, from: data)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile { saved = nil }
         let detail = TranscriptDay(day: day, passages: passages, summary: saved?.fingerprint == fingerprint ? saved?.summary : nil,
-                                   fingerprint: fingerprint, shown: Self.interval(of: day, in: timeZone),
+                                   fingerprint: fingerprint, shown: interval,
                                    timeZoneIdentifier: timeZone.identifier)
         return TranscriptDaySnapshot(day: detail, transcripts: snapshots)
     }

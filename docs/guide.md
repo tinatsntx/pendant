@@ -30,7 +30,7 @@ Open **Today** for **Conversations**. The newest two days with saved speech come
 Keeper groups nearby clips and adds new speech as each transcript is saved. It can show dates and the newest checked excerpts while working through a large library. On an unlocked phone, a read-only preview can appear before all the recordings have been checked. A Private mark, a pause, an uncertain recording date or a locked phone can delay that preview. Actions such as sharing wait for the full check.
 
 - **Pause**, at the top, marks time as Private until you resume. The Pendant keeps recording. See [Pause](#pause).
-- **A conversation** shows a summary or highlights, possible decisions and follow-ups, and the transcript. Tap any time to hear it. You can ask about just that conversation, or turn a follow-up into a reminder.
+- **A conversation** can open to a read-only **Saved excerpt** while Keeper checks the rest. Once the full conversation opens, use **Find in transcript** to search all its passages, including the ones below the screen. Tap a time to hear the original recording. You can ask about this conversation or turn a follow-up into a reminder.
 - **A day** shows its conversations, daily note, passages and **Private** switch. Swipe sideways or use the arrows for the day before or after. **Go to Date** opens any day.
 - **Pull down** to sync.
 - **Recaps** holds the morning recap and any prompts you schedule. An alert when one is ready is off until you turn it on, and says only how many are ready.
@@ -154,7 +154,13 @@ The Pendant holds [about 38 hours](pendant.md#how-much-it-holds). Copying record
 
 Both work from the oldest page forward. Before each group, Keeper reads its copy on this iPhone again and checks it. It stops at a gap or a copy it can't verify, and always keeps at least the newest 64 pages, about a minute and a half, on the Pendant. If the phone locks first, Auto-free checks again after you unlock it with the Pendant nearby.
 
-Look for **Last confirmed Auto-free** in **Sync** to see how many pages were freed and how many remained at that check. A completed download alone does not confirm that any space was freed.
+In **Pendant → Sync**, check the download and the storage report separately.
+
+- **Download** counts each requested page once. **Already saved** means Keeper recognized a page the Pendant sent again. The estimate covers the remaining download. Checking copies, clearing space and transcribing can take more time.
+- **Last confirmed progress** shows how many pages the Pendant confirmed clearing so far, even if the next check was interrupted.
+- **Last confirmed Auto-free** shows a completed check. Read the time and the number of pages remaining. **Earlier sync** means those counts belong to a previous download. New recordings can fill space again.
+
+If you only see download progress, clearing space is still unconfirmed for this sync.
 
 Keeper separates [skipped files](#when-something-goes-wrong) from interrupted saves. Check **Archive → Review skipped files** for the first group and **Sync → Check saved copies** for the second.
 

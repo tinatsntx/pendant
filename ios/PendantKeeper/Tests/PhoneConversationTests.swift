@@ -99,7 +99,7 @@ final class PhoneConversationTests: XCTestCase {
         let fallback = try XCTUnwrap(screen.components(separatedBy: "for day in olderDays {").dropFirst().first)
         let loop = try XCTUnwrap(fallback.components(separatedBy: "result.append(group)").first)
         XCTAssertTrue(screen.contains("let saved = try await store.conversationDays()"))
-        XCTAssertTrue(screen.contains("store.updates(includeStatus: false)"))
+        XCTAssertTrue(screen.contains("store.updates(includeStatus: false, on: earlierDay)"))
         XCTAssertFalse(screen.contains("store.daysWithSummaries()"))
         XCTAssertTrue(screen.contains("allowsUnmarkedPreview()"))
         XCTAssertTrue(screen.contains("privacy.handoffRevision() == revision"))
@@ -115,14 +115,21 @@ final class PhoneConversationTests: XCTestCase {
     func testAnOpenConversationFollowsItsPassageAsEarlierClipsArrive() throws {
         let screen = try app("RecentConversations.swift")
         XCTAssertTrue(screen.contains("MeetingRoute(day: row.day, anchor: anchor)"))
-        XCTAssertTrue(screen.contains("$0.notes != nil && $0.passages.contains { $0.anchor == route.anchor }"))
+        XCTAssertTrue(screen.contains("reader.conversation(on: route.day, containing: route.anchor)"))
+        XCTAssertTrue(screen.contains("reader.opening(snapshot, containing: route.anchor)"))
+        let detail = try XCTUnwrap(screen.components(separatedBy: "struct MeetingDetail: View").last)
+        let opening = try XCTUnwrap(detail.range(of: "let initial = try? await Meetings.opening"))
+        let updates = try XCTUnwrap(detail.range(of: "store.updates(includeStatus: false, on: route.day)"))
+        XCTAssertLessThan(opening.lowerBound, updates.lowerBound)
+        XCTAssertFalse(detail.contains("reader.recent(on: route.day)"))
     }
 
     func testBothTimelineAndDetailWakeWhenThePrivacyCheckFinishesWithoutANewClip() throws {
         let screen = try app("RecentConversations.swift")
         XCTAssertEqual(screen.components(separatedBy: "ready: automation.media?.privacyReadyRevision ?? -1").count - 1, 2)
         XCTAssertTrue(screen.contains("guard await privacy.marks.unavailable() == nil else { throw HandoffRefusal.stale }"))
-        XCTAssertTrue(screen.contains("excerpt = fresh?.first { $0.notes != nil"))
+        XCTAssertTrue(screen.contains("excerpt = fresh"))
+        XCTAssertTrue(screen.contains("let fresh = try? await Meetings.opening(store: store, route: route"))
         XCTAssertTrue(screen.contains("let fresh = try? await Meetings.preview(store: store, day: day, index: index)"))
     }
 
