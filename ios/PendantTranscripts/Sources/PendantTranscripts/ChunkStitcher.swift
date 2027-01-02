@@ -29,6 +29,13 @@ struct ChunkStitcher {
             // half the new window has more trailing context, including the full last word.
             keepOld = anchor.keepOld
             skipNew = anchor.skipNew
+        } else if old.allSatisfy({ $0.endOffset <= new[0].startOffset }) {
+            // Both recognitions can end up on the same side of the window
+            // midpoint even though they cover distinct audio. Cutting there
+            // loses an entire word (including short words such as "not").
+            // Try the drift-tolerant alignment first to avoid duplicating it.
+            segments.append(contentsOf: incoming)
+            return
         } else {
             // Different tokenizations can share no words. Cut in a common pause, keeping
             // a disputed span (e.g. "don't" / "do not") entirely on one side.

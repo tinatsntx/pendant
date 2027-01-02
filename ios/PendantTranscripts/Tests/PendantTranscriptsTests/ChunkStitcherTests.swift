@@ -73,3 +73,11 @@ private func stitch(_ old: [(String, Double, Double)], _ new: [(String, Double, 
     #expect(stitch([("one", 10.2, 10.5), ("two", 11.1, 11.4)],
                    [("one", 0.2, 0.5), ("two", 1.1, 1.4), ("three", 2.2, 2.4)]) == ["one", "two", "three"])
 }
+
+@Test func nonoverlappingSpeechOnTheSameSideOfTheCutKeepsBothWords() {
+    #expect(stitch([("do", 11.10, 11.30)], [("not", 1.55, 1.80), ("send", 2.2, 2.5)]) == ["do", "not", "send"])
+    #expect(stitch([("call", 10.10, 10.25)], [("Alex", 0.55, 0.90)]) == ["call", "Alex"])
+    #expect(stitch([("go", 10.05, 10.20)], [("go", 0.78, 0.99)]) == ["go", "go"])
+    // A re-recognition of the same word with small timestamp drift is still one word.
+    #expect(stitch([("Hello", 10.04, 10.20)], [("hello,", 0.28, 0.45)]) == ["Hello"])
+}

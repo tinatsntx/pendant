@@ -519,7 +519,7 @@ public struct DailySummaryView<Accessory: View>: View {
         .task(id: CardReload(day: day, revision: cards?.privacyRevision, active: scenePhase == .active)) {
             // Only in the foreground: a read can refresh the privacy index, which opens and scans the archive.
             guard let loader = cards?.loader, let revision = cards?.privacyRevision, scenePhase == .active else { return }
-            for await _ in await store.updates() {
+            for await _ in await store.updates(includeStatus: false, on: day) {
                 await readCards(loader, under: revision)
             }
         }
@@ -534,7 +534,7 @@ public struct DailySummaryView<Accessory: View>: View {
             }
         }
         .task(id: day) {
-            for await _ in await store.updates() {
+            for await _ in await store.updates(includeStatus: false, on: day) {
                 do {
                     let result = try await store.transcriptDay(day)
                     try Task.checkCancellation()

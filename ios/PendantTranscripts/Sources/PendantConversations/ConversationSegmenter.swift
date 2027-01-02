@@ -35,6 +35,13 @@ public struct SpokenPassage: Codable, Equatable, Sendable {
 
     public var end: Date { start.addingTimeInterval(endOffset - offset) }
     public var anchor: PassageAnchor { PassageAnchor(recordingID: recordingID, offset: offset) }
+
+    /// Join nearby seek points only when both the audio and wall clocks
+    /// agree. Never bridge a long pause, a clock jump or a recording change.
+    func continuesSpeech(after previous: SpokenPassage) -> Bool {
+        recordingID == previous.recordingID && offset >= previous.offset &&
+            abs(offset - previous.endOffset) <= 0.8 && abs(start.timeIntervalSince(previous.end)) <= 0.8
+    }
 }
 
 /// Where a day is split into conversations (Phase 2a).

@@ -3,6 +3,7 @@ import Observation
 import PendantAssistant
 import PendantAudio
 import PendantAudioUI
+import PendantConversations
 import PendantCore
 import PendantModels
 import PendantTranscripts
@@ -413,6 +414,7 @@ struct KeeperLibraryTab: View {
                 })
                 .navigationDestination(for: MeetingRoute.self) { route in
                     MeetingDetail(store: store, route: route, play: openPassage)
+                        .id(route)
                 }
                 .navigationDestination(for: ConversationDayRoute.self) { date in
                     List { RecentConversations(store: store, refresh: media?.refreshID ?? -1, earlierDay: date.day) }
@@ -579,8 +581,11 @@ private struct SavedSearchPassage: View {
             }
         }
         .navigationTitle("Transcript")
-        .task(id: id) {
-            guard let saved = try? await store.transcript(for: id), saved.recordingID == id,
+        .task(id: PassageAnchor(recordingID: id, offset: offset)) {
+            match = nil
+            segments = []
+            failed = false
+            guard let saved = try? await store.displayTranscript(for: id), saved.recordingID == id,
                   let found = saved.segments.firstIndex(where: { $0.startOffset == offset }) else {
                 if !Task.isCancelled { failed = true }
                 return
@@ -698,14 +703,24 @@ private struct KeeperTranscript: View {
         .onDisappear { speechBusy = false }
         .onChange(of: speechBusy) { _, busy in if !busy { automation.transcriptionEnginesChanged() } }
         .task(id: recording.id) {
-            for await _ in await store.updates() {
+            // The initial file is readable even while the store is rebuilding.
+            // Subscription yields immediately, closing the gap if a save raced us.
+            if let first = try? await store.displayTranscript(for: recording.id), !Task.isCancelled {
+                transcript = first
+                loadError = nil
+            }
+            guard !Task.isCancelled else { return }
+            for await _ in await store.updates(includeStatus: false, recordingID: recording.id) {
                 do {
                     let saved = try await store.transcript(for: recording.id)
                     try Task.checkCancellation()
-                    transcript = saved
+                    if let saved, saved.recordingID != recording.id { throw CocoaError(.fileReadCorruptFile) }
+                    if saved != transcript { transcript = saved }
                     loadError = nil
                 } catch {
-                    if !Task.isCancelled { loadError = error.localizedDescription }
+                    if Task.isCancelled { return }
+                    transcript = nil
+                    loadError = error.localizedDescription
                 }
             }
         }

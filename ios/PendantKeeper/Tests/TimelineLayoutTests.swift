@@ -69,16 +69,38 @@ final class TimelineLayoutTests: XCTestCase {
         }
         let result = try await readExcerpt()
         XCTAssertEqual(result.flatMap(\.passages).map(\.text), [text])
+        func open(_ offset: TimeInterval = 0) async throws -> ConversationExcerpt? {
+            let route = MeetingRoute(day: "2025-06-15", anchor: .init(recordingID: id, offset: offset))
+            return try await Meetings.opening(store: store, route: route, index: nil, privacy: marks, support: support)
+        }
+        let initial = try await open()
+        XCTAssertEqual(initial?.passages.map(\.text), [text])
+        let wrong = try await open(0.01)
+        XCTAssertNil(wrong)
         XCTAssertNil(index.current, "A preview must never publish a partial clock to the app.")
         marks.pending.hold(.init(days: ["2025-06-15"]), key: "test")
         let hidden = try? await readExcerpt()
         XCTAssertTrue(hidden?.isEmpty ?? true)
+        let blocked = try? await open()
+        XCTAssertNil(blocked)
         marks.pending.release(key: "test")
         let restored = try await readExcerpt()
         XCTAssertEqual(restored.count, 1)
+        let clock = ArchivePageClock(pages: [.init(device: "synthdev", session: 7, epoch: "initial", page: 1,
+                                                  span: DateInterval(start: date, duration: 0.02))])
+        XCTAssertTrue(index.publish(clock, from: index.beginScan()))
+        let warm = try await open()
+        XCTAssertEqual(warm?.passages.map(\.text), [text])
+        marks.pending.hold(.init(days: ["2025-06-14"]), key: "unrelated")
+        let held = try await open()
+        XCTAssertNil(held, "Even a warm partial read needs an empty set of Private marks.")
+        marks.pending.release(key: "unrelated")
+        index.archiveDidChange()
         try Data([0]).write(to: root.appending(path: entry.rawPath))
         let damaged = try? await readExcerpt()
         XCTAssertTrue(damaged?.isEmpty ?? true)
+        let unsafe = try? await open()
+        XCTAssertNil(unsafe)
         XCTAssertNil(index.current)
     }
 
@@ -148,6 +170,43 @@ final class TimelineLayoutTests: XCTestCase {
             XCTAssertLessThan(image.size.height, size == .large ? 1100 : 2200)
             let attachment = XCTAttachment(image: image)
             attachment.name = "Saved conversations \(Int(width))pt \(size)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    @MainActor
+    func testDownloadAndConfirmedStorageRowsFitSmallPhonesAndLargeText() throws {
+        let start = Date(timeIntervalSince1970: 1_750_000_000)
+        let window = SyncWindow(oldest: 1000, newest: 96_232, session: 52, freePages: 0, totalPages: 95_232)
+        var progress = SyncEngine.Progress(window: window, started: start)
+        progress.received = 42_000
+        progress.firstPage = start
+        progress.lastPage = start + 1_600
+        progress.savedInWindow = 41_968
+        progress.newInWindow = 32
+        XCTAssertNotNil(progress.transferEstimate)
+        for (width, size) in [(CGFloat(260), DynamicTypeSize.large), (CGFloat(302), .accessibility2)] {
+            let content = VStack(alignment: .leading, spacing: 14) {
+                ProgressRows(progress: progress, running: true)
+                PendantSpaceStage(step: .downloading, verification: nil, freeing: nil)
+                Divider()
+                PendantSpaceReceipt(title: "Last confirmed Auto-free", freed: 95_168, remaining: 64, date: start - 86_400)
+            }
+            .environment(\.dynamicTypeSize, size)
+            .environment(\.locale, Locale(identifier: "en_US"))
+            .frame(width: width, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(12)
+            .background(Color(uiColor: .systemBackground))
+            let renderer = ImageRenderer(content: content)
+            renderer.scale = 2
+            let image = try XCTUnwrap(renderer.uiImage)
+            XCTAssertEqual(image.size.width, width + 24, accuracy: 1)
+            XCTAssertGreaterThan(image.size.height, 180)
+            XCTAssertLessThan(image.size.height, size == .large ? 800 : 2100)
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "Download and storage \(Int(width))pt \(size)"
             attachment.lifetime = .keepAlways
             add(attachment)
         }

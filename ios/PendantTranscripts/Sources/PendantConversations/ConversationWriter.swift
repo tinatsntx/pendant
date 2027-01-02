@@ -271,18 +271,49 @@ enum ExtractiveConversationNotes {
     }
 
     private static func summary(_ span: ConversationSpan, important: Set<String>) -> String {
-        var sentences: [(text: String, score: Int, order: Int)] = []
-        for passage in span.passages {
-            for part in passage.text.split(whereSeparator: { ".!?。！？\n".contains($0) }) {
-                let sentence = part.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-                guard !sentence.isEmpty else { continue }
-                sentences.append((sentence, Set(words(sentence)).intersection(important).count, sentences.count))
-            }
+        // Seek points are often only two seconds apart. Keep a question, a
+        // price or a negation together even when it crosses one of those cuts.
+        // Only join adjacent speech within the same recording. No saved words
+        // or playback offsets are changed.
+        typealias Candidate = (text: String, score: Int, order: Int)
+        var best: [Candidate] = []
+        var pending = ""
+        var order = 0
+        func finish() {
+            let sentence = PreparedWriter.tidy(pending, characters: 160)
+            pending.removeAll(keepingCapacity: true)
+            guard !sentence.isEmpty, !best.contains(where: { $0.text == sentence }) else { return }
+            let score = Set(words(sentence)).intersection(important).count
+            order += 1
+            if best.count == 2, score <= best[1].score { return }
+            if best.count == 2 { best.removeLast() }
+            let slot = best.firstIndex { score > $0.score } ?? best.endIndex
+            best.insert((sentence, score, order), at: slot)
         }
-        let best = sentences.sorted { ($0.score, -$0.order) > ($1.score, -$1.order) }.prefix(2).sorted { $0.order < $1.order }
-        let text = best.map { PreparedWriter.tidy($0.text, characters: 160) }.joined(separator: ". ")
-        guard !text.isEmpty else { return PreparedWriter.tidy(span.passages[0].text, characters: 160) }
-        return text.hasSuffix("…") ? text : text + "."
+        var previous: SpokenPassage?
+        for passage in span.passages {
+            if let previous, !passage.continuesSpeech(after: previous) || pending.count >= 160 {
+                finish()
+            }
+            if !pending.isEmpty { pending.append(" ") }
+            let text = passage.text
+            for index in text.indices {
+                let character = text[index]
+                pending.append(character)
+                guard ".!?。！？\n".contains(character) else { continue }
+                let next = text.index(after: index)
+                if next == text.endIndex || text[next].isWhitespace || "。！？\n".contains(character) {
+                    finish()
+                }
+            }
+            previous = passage
+        }
+        finish()
+        guard !best.isEmpty else { return PreparedWriter.tidy(span.passages[0].text, characters: 160) }
+        return best.sorted { $0.order < $1.order }.map { candidate in
+            let text = candidate.text
+            return text.last.map { ".!?。！？…".contains($0) } == true ? text : text + "."
+        }.joined(separator: " ")
     }
 
     static func words(_ text: String) -> [String] {

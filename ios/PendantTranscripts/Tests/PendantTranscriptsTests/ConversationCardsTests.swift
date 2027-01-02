@@ -121,6 +121,231 @@ func seedCardsLibrary(_ store: TranscriptStore) async throws {
     }
 }
 
+@Test func openingAnOlderClipChecksJustThatSourceThenFollowsTheAnchorAfterRegrouping() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    try await seedCardsLibrary(world.store)
+    let marks = TestMarks()
+    let reader = world.reader(marks: marks)
+    let anchor = PassageAnchor(recordingID: cardsID(10), offset: 60)
+    let snapshot = try await world.store.openingSnapshot(on: cardsDay1, recordingID: anchor.recordingID)
+    #expect(Set(snapshot.transcripts.keys) == [anchor.recordingID])
+    let excerpt = try await reader.opening(snapshot, containing: anchor)
+    #expect(excerpt?.passages.map(\.offset) == [0, 60])
+    #expect(try await reader.opening(snapshot, containing: .init(recordingID: cardsID(20), offset: 60)) == nil)
+    #expect(try await reader.opening(snapshot, containing: .init(recordingID: cardsID(10), offset: 59)) == nil)
+    let wrongDay = try await world.store.openingSnapshot(on: cardsDay2, recordingID: anchor.recordingID)
+    #expect(try await reader.opening(wrongDay, containing: anchor) == nil)
+    try await world.store.save(cardsTranscript(cardsID(9), start: cardsDate(cardsDay1, "08:59:00"), [
+        (0, 59, "A volunteer arrived before the festival.")
+    ]))
+    let revised = try await reader.conversation(on: cardsDay1, containing: anchor)
+    let all = try await reader.recent(on: cardsDay1)
+    #expect(revised?.fingerprint == all.last?.fingerprint)
+    #expect(revised?.passages.first?.recordingID == cardsID(9))
+    #expect(revised?.clipCount == 2)
+    marks.mark(cardsID(10))
+    #expect(try await reader.opening(snapshot, containing: anchor) == nil)
+    #expect(try await reader.conversation(on: cardsDay1, containing: anchor) == nil)
+    try await world.store.save(cardsTranscript(cardsID(10), start: cardsDate(cardsDay1, "09:00:00"), [
+        (60, 90, "Updated transcript")
+    ]))
+    await #expect(throws: ConversationCacheError.privacyChanged) {
+        try await world.reader().opening(snapshot, containing: anchor)
+    }
+}
+
+@Test func openingSnapshotRejectsStaleDatesAndNeverRebuildsTheProjection() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    let undated = TestFlag()
+    let store = try TranscriptStore(directory: world.root.appending(path: "dated"), timeZone: .gmt,
+                                    hasCalendarDate: { _ in !undated.read() })
+    let id = cardsID(105)
+    let start = cardsDate(cardsDay1, "23:59:59")
+    try await store.save(cardsTranscript(id, start: start, [(0, 1, "Before"), (1, 2, "Midnight")]))
+    let attempts = await store.rebuildAttempts
+    try FileManager.default.removeItem(at: world.root.appending(path: "dated/.transcript-projections"))
+    let before = try await store.openingSnapshot(on: cardsDay1, recordingID: id)
+    let after = try await store.openingSnapshot(on: cardsDay2, recordingID: id)
+    #expect(before.day.passages.map(\.text) == ["Before"])
+    #expect(after.day.passages.map(\.text) == ["Midnight"])
+    undated.set(true)
+    #expect(try await store.openingSnapshot(on: cardsDay1, recordingID: id).transcripts.isEmpty)
+    await #expect(throws: CocoaError.self) { try await store.openingSnapshot(on: "../", recordingID: id) }
+    #expect(await store.rebuildAttempts == attempts)
+}
+
+@Test func directLocalReadsStayResponsiveDuringAnUnrelatedSave() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    let id = cardsID(5)
+    let start = cardsDate(cardsDay1, "10:00:00")
+    let saved = cardsTranscript(id, start: start, [(0, 1, "Read while a save is running.")])
+    try await world.store.save(saved)
+    let (entered, signal) = AsyncStream<Void>.makeStream()
+    let resume = DispatchSemaphore(value: 0)
+    let timedOut = TestFlag()
+    await world.store.setCheckpoint { point in
+        guard point == "save.record.write" else { return }
+        signal.yield(())
+        if resume.wait(timeout: .now() + 5) == .timedOut { timedOut.set(true) }
+    }
+    let writer = Task {
+        defer { signal.finish() }
+        try await world.store.save(cardsTranscript(cardsID(6), start: start, [(0, 1, "Another clip")]))
+    }
+    defer { resume.signal() }
+    var ready = entered.makeAsyncIterator()
+    #expect(await ready.next() != nil)
+    #expect(try await world.store.displayTranscript(for: id) == saved)
+    let snapshot = try await world.store.openingSnapshot(on: cardsDay1, recordingID: id)
+    let excerpt = try await world.reader().opening(snapshot, containing: .init(recordingID: id, offset: 0))
+    #expect(excerpt?.passages.map(\.text) == ["Read while a save is running."])
+    #expect(!timedOut.read())
+    resume.signal()
+    try await writer.value
+    #expect(try await world.store.displayTranscript(for: cardsID(99)) == nil)
+    try JSONEncoder().encode(saved).write(to: recordFile(world.library, cardsID(6)), options: .atomic)
+    await #expect(throws: CocoaError.self) { try await world.store.displayTranscript(for: cardsID(6)) }
+}
+
+@Test func scopedReadersRefreshAfterMovesAndRebuildsButIgnoreUnrelatedSaves() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    let store = world.store
+    let id = cardsID(1)
+    let first = cardsDate(cardsDay1, "10:00:00")
+    let second = cardsDate(cardsDay2, "10:00:00")
+    try await store.save(cardsTranscript(id, start: first, [(0, 1, "First day")]))
+    var quietDay = await store.updates(includeStatus: false, on: cardsDay1).makeAsyncIterator()
+    var quietClip = await store.updates(includeStatus: false, recordingID: id).makeAsyncIterator()
+    #expect(await quietDay.next() != nil)
+    #expect(await quietClip.next() != nil)
+    try await store.save(cardsTranscript(cardsID(2), start: second, [(0, 1, "Other day")]))
+    // Cancelled consumers still drain buffered signals. A nil here proves
+    // that an unrelated save never queued an expensive re-read.
+    let quiet = Task { () -> Bool in
+        withUnsafeCurrentTask { $0?.cancel() }
+        let day: Void? = await quietDay.next()
+        let clip: Void? = await quietClip.next()
+        return day == nil && clip == nil
+    }
+    #expect(await quiet.value)
+    var old = await store.updates(includeStatus: false, on: cardsDay1).makeAsyncIterator()
+    var new = await store.updates(includeStatus: false, on: cardsDay2).makeAsyncIterator()
+    var sameClip = await store.updates(includeStatus: false, recordingID: id).makeAsyncIterator()
+    _ = await old.next()
+    _ = await new.next()
+    _ = await sameClip.next()
+    try await store.save(cardsTranscript(id, start: second, [(0, 1, "Moved")]))
+    try await store.save(cardsTranscript(cardsID(2), start: second, [(0, 1, "More words")]))
+    let moved = Task { () -> Bool in
+        withUnsafeCurrentTask { $0?.cancel() }
+        let before: Void? = await old.next()
+        let after: Void? = await new.next()
+        let clip: Void? = await sameClip.next()
+        return before != nil && after != nil && clip != nil
+    }
+    #expect(await moved.value)
+    var rebuilt = await store.updates(includeStatus: false, recordingID: id).makeAsyncIterator()
+    _ = await rebuilt.next()
+    try await store.rebuild()
+    let changed = Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return await rebuilt.next() != nil
+    }
+    #expect(await changed.value)
+}
+
+@Test func highlightsPreservePricesQuestionsAndContiguousWordsWithoutJoiningRecordings() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    let start = cardsDate(cardsDay1, "09:00:00")
+    try await world.store.save(cardsTranscript(cardsID(10), start: start, [
+        (0, 2, "Can we approve"), (2, 4, "the $49.95 invoice?"),
+        (4, 6, "Do not pay"), (6.1, 7, "until Thursday.")
+    ]))
+    let item = try #require(try await world.reader().recent(on: cardsDay1).first)
+    #expect(item.notes?.summary == "Can we approve the $49.95 invoice? Do not pay until Thursday.")
+    #expect(item.passages.map(\.offset) == [0, 2, 4, 6.1])
+    #expect(await item.find(" APPROVE   the $49.95 ") == [0, 1])
+    #expect(await item.find("invoice? Do not pay until Thursday") == [1, 2, 3])
+    #expect(await item.find("not pay") == [2])
+    #expect(await item.find("   ").isEmpty)
+    try await world.store.save(cardsTranscript(cardsID(10), start: start, [(0, 2, "Call the harbor")]))
+    try await world.store.save(cardsTranscript(cardsID(11), start: start + 2, [(0, 2, "weather office")]))
+    let split = try #require(try await world.reader().recent(on: cardsDay1).first)
+    #expect(split.notes?.summary == "Call the harbor. weather office.")
+    #expect(await split.find("harbor weather").isEmpty)
+}
+
+@Test func answersPreferThePhraseAndIgnoreDiacriticAndCaseDifferences() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    let start = cardsDate(cardsDay1, "09:00:00")
+    try await world.store.save(cardsTranscript(cardsID(10), start: start, [
+        (0, 1, "The invoice was discussed at the harbor."),
+        (3, 4, "Did José pay the harbor invoice?"),
+        (5, 6, "Do we know about it?")
+    ]))
+    let item = try #require(try await world.reader().recent(on: cardsDay1).first)
+    #expect(item.matches("What about the harbor invoice?") == [1, 0])
+    #expect(item.matches("Jose") == [1])
+    #expect(item.matches("harbor invoice", limit: 1) == [1])
+    #expect(item.matches("invoice", limit: -1).isEmpty)
+    #expect(await item.find("Jose") == [1])
+    #expect(await item.find("harbor invoice") == [1])
+    #expect(await item.find("harbor. Did").isEmpty)
+}
+
+/// Opt-in release comparison of the original tap path and the read-only opening.
+/// Same synthetic day, same store, same marks, and identical words in both results.
+@Test func benchmarkOpeningASavedConversation() async throws {
+    guard ProcessInfo.processInfo.environment["PENDANT_CONVERSATION_BENCHMARK"] == "1" else { return }
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    let base = cardsDate(cardsDay1, "05:00:00")
+    for clip in 1...144 {
+        let start = base.addingTimeInterval(Double(clip * 300))
+        let segments: [(TimeInterval, TimeInterval, String)] = (0..<60).map { index in
+            let offset = Double(index * 2)
+            return (offset, offset + 1.9, "Review the harbor plan \(clip) and check lantern number \(index).")
+        }
+        var transcript = cardsTranscript(cardsID(clip), start: start, segments)
+        transcript.sourceRevision = .init(start: start, duration: 120, revision: "\(clip):\(clip):1")
+        try JSONEncoder().encode(transcript).write(to: recordFile(world.library, transcript.recordingID))
+    }
+    try await world.store.rebuild()
+    let reader = world.reader()
+    let anchor = PassageAnchor(recordingID: cardsID(23), offset: 0)
+    func previous() async throws -> [SpokenPassage] {
+        try await reader.recent(on: cardsDay1).first { $0.passages.contains { $0.anchor == anchor } }?.passages ?? []
+    }
+    func selected() async throws -> [SpokenPassage] {
+        let snapshot = try await world.store.openingSnapshot(on: cardsDay1, recordingID: anchor.recordingID)
+        return try await reader.opening(snapshot, containing: anchor)?.passages ?? []
+    }
+    let expected = try await previous()
+    #expect(expected.count == 60)
+    #expect(try await selected() == expected)
+    var all: [Duration] = [], one: [Duration] = [], complete: [Duration] = []
+    for trial in 0..<7 {
+        for measureFullDay in [trial.isMultiple(of: 2), !trial.isMultiple(of: 2)] {
+            let start = ContinuousClock.now
+            let result = try await (measureFullDay ? previous() : selected())
+            let elapsed = start.duration(to: .now)
+            if measureFullDay { all.append(elapsed) } else { one.append(elapsed) }
+            #expect(result == expected)
+        }
+        let start = ContinuousClock.now
+        let detail = try await reader.conversation(on: cardsDay1, containing: anchor)
+        complete.append(start.duration(to: .now))
+        #expect(detail?.passages == expected)
+    }
+    print("144 clips, 8,640 passages. Medians of 7 reads. Whole day \(all.sorted()[3]), selected clip \(one.sorted()[3]), checked conversation \(complete.sorted()[3])")
+}
+
 @Test func recentConversationsAppearBeforeDailyNotesAndDropPrivateWords() async throws {
     let world = try makeCardsWorld()
     defer { try? FileManager.default.removeItem(at: world.root) }
