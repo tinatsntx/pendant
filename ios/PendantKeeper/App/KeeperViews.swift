@@ -69,8 +69,7 @@ struct SyncTab: View {
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                         if let auto = engine.automation {
-                            LabeledContent("Storage used", value: AutoSyncScheduler.storageUsedLabel(
-                                fraction: auto.state.storageFraction, observed: auto.state.storageObserved))
+                            LabeledContent("Storage used", value: auto.storageUsedLabel(for: pendant.id))
                         }
                     } else {
                         Text("No Pendant connected yet.").foregroundStyle(.secondary)

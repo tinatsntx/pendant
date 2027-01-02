@@ -169,6 +169,8 @@ struct SyncOutcome: Codable, Equatable, Identifiable {
     /// unverified START hold suppressed the storage check. A legacy "complete"
     /// must not postpone the first clean verification after an upgrade.
     var fullWindowStopSession: UInt32?
+    /// Optional on older journals. Never used as storage evidence.
+    var oldestPageReport: OldestPageReport?
     var missingRanges: [PageGap]?
     var needsCoverageReconciliation: Bool?
     var missing = 0

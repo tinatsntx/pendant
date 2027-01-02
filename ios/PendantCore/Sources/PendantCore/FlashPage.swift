@@ -274,12 +274,25 @@ public struct FlashPage {
         }
     }
 
-    /// Strict, positive identification for a byte-matched backlog replay only. Keep playback
-    /// classification and packetlessLayout independent. Reject even an empty audio field.
-    /// pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:39-78,
-    /// shared.proto:64-111 and server.proto:268-275. Skip opaque/stub status definitions.
+    /// Keep the existing pending-file comparison limited to the fully specified status schemas.
     var isStrictDeviceStatus: Bool {
-        guard classification == .unverified, frames.isEmpty, !hasEncryptedAudioRecord,
+        classification == .unverified && hasOnlyDeviceRecords(allowDiagnostics: false)
+    }
+
+    /// Only usable with the original envelope observed in a complete batch. An entropy
+    /// warning is not an audio marker. Never use the display-only packetlessLayout here.
+    @_spi(KeeperStorageFreeing)
+    public var isReplayDevicePage: Bool {
+        (classification == .unverified || classification == .suspectedEncrypted)
+            && hasOnlyDeviceRecords(allowDiagnostics: true)
+    }
+
+    /// Require a complete page whose every chunk positively identifies one device
+    /// record. Reject even an empty audio field, an extra record or an unknown tag.
+    /// pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:39-78,
+    /// shared.proto:64-111 and server.proto:268-275.
+    private func hasOnlyDeviceRecords(allowDiagnostics: Bool) -> Bool {
+        guard frames.isEmpty, !hasEncryptedAudioRecord,
               let envelope = try? Wire.fields(raw), Self.hasKnownEnvelopeShape(envelope),
               (try? Wire.scalar(envelope, 7, default: 0)) == 0,
               let ingest = try? Wire.scalar(envelope, 1, default: 0), ingest == 0 || ingest == 2,
@@ -295,14 +308,44 @@ public struct FlashPage {
                   Int32(exactly: Int64(bitPattern: offset)) != nil else { return false }
             let statuses = chunk.filter { $0.number != 1 }
             guard statuses.count == 1, let status = statuses.first, status.type == 2,
-                  let schema = Self.statusSchemas[status.number], let payload = status.bytes,
-                  let members = try? Wire.fields(payload), !members.isEmpty,
-                  Set(members.map(\.number)).count == members.count,
-                  members.allSatisfy({ $0.number <= schema.count && schema[Int($0.number) - 1].accepts($0) })
-            else { return false }
+                  let payload = status.bytes, let members = try? Wire.fields(payload),
+                  !members.isEmpty else { return false }
+            if let schema = Self.statusSchemas[status.number] {
+                guard Set(members.map(\.number)).count == members.count,
+                      members.allSatisfy({ $0.number <= schema.count && schema[Int($0.number) - 1].accepts($0) })
+                else { return false }
+            } else {
+                guard allowDiagnostics, Self.isDeviceDiagnostic(status.number, members: members) else { return false }
+            }
             found = true
         }
         return found
+    }
+
+    /// The primary schema only names these five messages. Accept a narrow subset
+    /// of the layouts in sdelcore/pendant-cli@1c7165976d1113707f5b73550510ee5ddfd6a89b
+    /// proto/pendant.proto:229-272,295-316. No unknown members or opaque data.
+    /// This is additional evidence for a byte-matched batch, never a local shortcut.
+    private static func isDeviceDiagnostic(_ tag: UInt64, members: [Wire.Field]) -> Bool {
+        if tag == 8 { // Repeated IMU readings, each containing only fixed32 axes.
+            return members.allSatisfy { reading in
+                guard reading.number == 1, reading.type == 2, let bytes = reading.bytes, let axes = try? Wire.fields(bytes),
+                      !axes.isEmpty, Set(axes.map(\.number)).count == axes.count else { return false }
+                return axes.allSatisfy { (1...6).contains($0.number) && $0.type == 5 }
+            }
+        }
+        guard Set(members.map(\.number)).count == members.count else { return false }
+        let schema: [TrialStorageSnapshot.StatusField]
+        switch tag {
+        case 5: schema = [.unsigned(1), .unsigned(UInt64(Int32.max))] // BLE
+        case 10: // LogOutput must actually contain text. A level alone is insufficient.
+            guard members.contains(where: { $0.number == 1 && $0.bytes?.isEmpty == false }) else { return false }
+            schema = [.string, .signed32]
+        case 11: schema = [.signed32, .signed32] // Runtime
+        case 13: schema = [.unsigned(100), .signed32] // CPU
+        default: return false
+        }
+        return members.allSatisfy { $0.number <= schema.count && schema[Int($0.number) - 1].accepts($0) }
     }
 
     private static let statusSchemas: [UInt64: [TrialStorageSnapshot.StatusField]] = {

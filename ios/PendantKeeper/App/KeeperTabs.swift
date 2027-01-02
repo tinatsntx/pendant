@@ -72,6 +72,13 @@ final class KeeperNavigation {
     }
 
     var tab: KeeperTab = .today
+    let pendantSelection = PendantTabSelection()
+
+    func openPendantSync() {
+        pendantSelection.section = .sync
+        tab = .pendant
+    }
+
     /// Set by Today's Ask entry; the Ask tab opens it and clears it.
     var askRequest: AskRequest?
     /// Set by a tap on a recap alert, possibly before any screen exists (a tap that launched Keeper); Today opens it
@@ -114,9 +121,10 @@ final class PendantTabSelection {
 /// Archive is shown again (review round 1 of PR #60, F9). Each screen shows the switch at its root only
 /// (`PendantSectionPicker`), never over a page pushed inside it (Gemini G5).
 struct PendantTab: View {
-    @State private var selection = PendantTabSelection()
+    @Environment(KeeperNavigation.self) private var navigation
 
     var body: some View {
+        let selection = navigation.pendantSelection
         Group {
             switch selection.section {
             case .sync: SyncTab()

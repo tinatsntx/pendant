@@ -57,6 +57,8 @@ final class AutoSyncScheduler {
         var lastAutoFreeProgress: AutoFreeProgress?
         var pendingClock: ClockHint?
         var storageFraction: Double?
+        /// Scope the visible full-recorder warning to the Pendant that supplied this reading.
+        var storageRecorder: UUID?
         /// When `storageFraction` was last read from a correlated status reply. Nil for a value migrated from an
         /// older build's sync history.
         var storageObserved: Date?
@@ -92,6 +94,13 @@ final class AutoSyncScheduler {
         let page: UInt32
         let checked: Date
         let reason: String
+        /// A newer build may recognize a previously unsupported record.
+        var formatBuild: String?
+
+        static var currentBuild: String {
+            let info = KeeperBuildInfo.current
+            return "\(info.versionLabel) \(info.buildLabel) \(info.commitLabel)"
+        }
 
         var issue: OldestPageIssue? { OldestPageIssue(rawValue: reason) }
 
@@ -186,8 +195,9 @@ final class AutoSyncScheduler {
         next.qualified = true
         next.enabled = true
         next.lastCheck = last.finished
-        if let window = last.window {
+        if let window = last.window, next.storageObserved == nil {
             next.storageFraction = Self.used(free: window.freePages, total: window.totalPages)
+            next.storageRecorder = last.peripheral
         }
         state = next
     }
@@ -300,15 +310,16 @@ final class AutoSyncScheduler {
 
     /// Every status reply correlated with Keeper's request reports storage, including one whose downloads-off
     /// check refused it. Presentation and cadence only: no gate reads this.
-    func observe(_ snapshot: TrialStorageSnapshot, at date: Date) {
-        observeStorage(freePages: snapshot.freePages, totalPages: snapshot.totalPages, at: date)
+    func observe(_ snapshot: TrialStorageSnapshot, at date: Date, recorder: UUID? = nil) {
+        observeStorage(freePages: snapshot.freePages, totalPages: snapshot.totalPages, at: date, recorder: recorder)
     }
 
-    func observeStorage(freePages: UInt64, totalPages: UInt64, at date: Date,
+    func observeStorage(freePages: UInt64, totalPages: UInt64, at date: Date, recorder: UUID? = nil,
                         autoFreeProgress: AutoFreeProgress? = nil) {
         guard let used = Self.used(free: freePages, total: totalPages) else { return }
         var next = state
         next.storageFraction = used
+        next.storageRecorder = recorder
         next.storageObserved = date
         if let autoFreeProgress {
             next.oldestPageStop = nil
@@ -316,6 +327,13 @@ final class AutoSyncScheduler {
         }
         state = next
         checkStorageAlerts()
+    }
+
+    /// A remembered reading from another recorder, or a legacy value without
+    /// a device ID, must not be shown under the currently selected Pendant.
+    func storageUsedLabel(for recorder: UUID) -> String {
+        guard state.storageRecorder == recorder else { return "Awaiting status" }
+        return Self.storageUsedLabel(fraction: state.storageFraction, observed: state.storageObserved)
     }
 
     /// The Sync tab's "Pendant storage used" value, always naming when it was read.
@@ -360,11 +378,18 @@ final class AutoSyncScheduler {
         state.interruptedMismatch = sync
     }
 
+    enum FullReplayPause: Equatable {
+        case waitingForUnlock
+        case unchangedFormat
+        case until(Date)
+    }
+
     /// A full recorder can advance its current session without sealing another
     /// page. Space automatic downloads from the actual completed batch, never
     /// from a status poll. This comparison is deliberately unavailable to the
     /// storage writer, which requires an exact live session match.
-    func fullReplayDeferredUntil(_ live: SyncWindow, recorder: UUID, history: [SyncOutcome], now: Date) -> Date? {
+    func fullReplayPause(_ live: SyncWindow, recorder: UUID, history: [SyncOutcome], now: Date,
+                         waitingForUnlock: UUID? = nil) -> FullReplayPause? {
         func covered(_ current: SyncWindow, by prior: SyncOutcome) -> Bool {
             guard prior.peripheral == recorder, prior.isClean,
                   prior.needsCoverageReconciliation != true, prior.missingRanges?.isEmpty == true,
@@ -374,20 +399,30 @@ final class AutoSyncScheduler {
                 current.oldest == start.oldest && current.newest == start.newest &&
                 start.session <= stop && stop <= current.session
         }
-        guard state.failures == 0, let last = history.last, covered(live, by: last),
+        guard let last = history.last, covered(live, by: last),
               now >= last.finished else { return nil }
         // A clean download does not prove that the storage check ran. A crash,
         // lost link, changed session or missing unlock hint must be retryable.
-        // A confirmed local conflict survives repeating the very same full
-        // session. Only extend the pause when the live STOP session also matches.
-        // Missing copies and transient failures keep the normal 1/2/4 hour waits.
+        // A new session on the same full range neither fixes an immutable
+        // conflict nor unlocks the phone. Protect the batch still waiting for
+        // unlock from being overwritten by another transfer. Only the live
+        // writer can validate the exact session before clearing any space.
+        if waitingForUnlock == last.id { return .waitingForUnlock }
+        let block = state.oldestPageStop.flatMap { stop in
+            stop.matches(last) && stop.checked >= last.finished && stop.checked <= now ? stop : nil
+        }
+        // Don't spend another two hours each day to rediscover a verified
+        // format refusal. Always ask for live status. Changed storage, a new
+        // build, a manual sync or a missing report must still be retryable.
+        if let block, block.formatBuild == OldestPageStop.currentBuild,
+           let issue = last.oldestPageReport?.persistentIssue, block.issue == issue {
+            return .unchangedFormat
+        }
+        guard state.failures == 0 else { return nil }
         var hours = 1
         if state.interruptedMismatch == last.id {
             hours = 24
-        } else if let block = state.oldestPageStop, block.matches(last),
-                  block.issue?.repeatedDownloadCannotResolve == true,
-                  block.checked >= last.finished, block.checked <= now,
-                  live.session == last.fullWindowStopSession {
+        } else if block?.issue?.repeatedDownloadCannotResolve == true {
             hours = 24
         } else {
             var newer = last
@@ -400,7 +435,7 @@ final class AutoSyncScheduler {
             }
         }
         let retry = last.finished.addingTimeInterval(TimeInterval(hours * 3600))
-        return now < retry ? retry : nil
+        return now < retry ? .until(retry) : nil
     }
 
     /// When a completed batch could not resolve the same interrupted files, repeating

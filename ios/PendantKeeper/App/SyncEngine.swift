@@ -133,11 +133,20 @@ final class SyncEngine {
     private var backlogWriteUnconfirmed = false
     var autoFreeWaitingForUnlock: Bool { waitingAutoFree != nil }
 
+    /// Presentation only. A recent Bluetooth contact, even in Listening mode,
+    /// isn't evidence of new audio. Avoid carrying a warning to a different device.
+    var fullStorageObserved: Date? {
+        guard protectedDataAvailable, let recorder = pendant?.id, let state = automation?.state,
+              state.storageRecorder == recorder, state.storageFraction == 1 else { return nil }
+        return state.storageObserved
+    }
+
     struct Progress: Equatable {
         let window: SyncWindow
         let started: Date
         var firstPage: Date?
         var lastPage: Date?
+        var oldestPageReport: OldestPageReport?
         /// Required stored pages covered by a verified archive copy.
         var received = 0
         /// Required stored pages delivered at least once, verified or kept as unverified evidence.
@@ -583,6 +592,21 @@ final class SyncEngine {
         return "Keeper needs a complete, verified sync and a fresh Pendant check before Auto-free can clear space."
     }
 
+    /// The first received envelope can explain a likely stop before a long
+    /// transfer finishes. It cannot decide eligibility or stop the download.
+    var currentFormatWarning: String? {
+        guard protectedDataAvailable, phase == .receiving, purpose == .sync, usesBacklogAutoFree,
+              let current = displayedProgress, current.window.count > 64,
+              let report = current.oldestPageReport else { return nil }
+        if report.encryptedAudio {
+            return "The oldest page includes encrypted audio. Keeper can save the download, but Auto-free can’t clear that page."
+        }
+        if report.layout != nil && !report.deviceReport {
+            return "Keeper can’t verify the format of the oldest page. The download can continue, but Auto-free may stay paused."
+        }
+        return nil
+    }
+
     var verificationDownloadMessage: String? {
         guard phase == .receiving, purpose == .sync, usesBacklogAutoFree,
               let window = displayedProgress?.window, window.count > 64 else { return nil }
@@ -590,6 +614,7 @@ final class SyncEngine {
             return "Keeper can still save pages, but this transfer can’t be used to free space."
         }
         if summary.hasNonPendingEvidence { return autoFreeEvidenceNotice }
+        if let warning = currentFormatWarning { return warning }
         guard summary.recoveredPendingFiles > 0 || window.freePages == 0 else { return nil }
         return "Keeper is checking the pages against this download. Auto-free also needs a fresh Pendant storage check. It keeps the newest 64 pages."
     }
@@ -2901,7 +2926,8 @@ final class SyncEngine {
                 var currentStatus = try await link.readStatus()
                 self.pairingAnswered(on: link)
                 try self.checkBacklogReservation(link)
-                self.automation?.observeStorage(freePages: currentStatus.state.freePages, totalPages: currentStatus.state.totalPages, at: self.now())
+                self.automation?.observeStorage(freePages: currentStatus.state.freePages,
+                                                totalPages: currentStatus.state.totalPages, at: self.now(), recorder: target)
 
                 guard let initialStored = currentStatus.storedRange else {
                     let verb = self.backlogAutomatic ? "Auto-freed" : "Freed"
@@ -2970,7 +2996,8 @@ final class SyncEngine {
                        !self.backlogWriteUnconfirmed, self.lastOutcome?.id == observedSync,
                        self.lastOutcome?.window?.oldest == oldest {
                         automation.noteOldestPageStop(.init(recorder: target, sync: observedSync, page: oldest,
-                                                            checked: self.now(), reason: issue.rawValue))
+                                                            checked: self.now(), reason: issue.rawValue,
+                                                            formatBuild: AutoSyncScheduler.OldestPageStop.currentBuild))
                         // Render the scoped explanation only while it still applies,
                         // never as a stale text notice under the next download.
                         self.storageFreeingNotice = nil
@@ -3075,7 +3102,7 @@ final class SyncEngine {
                                             freed: self.backlogSessionFreed, remaining: remainingStored.count)
                         }
                         self.automation?.observeStorage(freePages: after.state.freePages, totalPages: after.state.totalPages,
-                                                       at: date, autoFreeProgress: receipt)
+                                                       at: date, recorder: target, autoFreeProgress: receipt)
                         let percentFree = BacklogFreeingProgress.percent(free: after.state.freePages, total: after.state.totalPages)
                         let displayTarget = max(sessionTarget, self.backlogSessionFreed)
                         self.backlogFreeingProgress = BacklogFreeingProgress(freed: self.backlogSessionFreed, target: displayTarget, percentFree: percentFree)
@@ -3112,7 +3139,13 @@ final class SyncEngine {
                     }
                 }
 
-                self.automation?.observeStorage(freePages: currentStatus.state.freePages, totalPages: currentStatus.state.totalPages, at: self.now())
+                self.automation?.observeStorage(freePages: currentStatus.state.freePages,
+                                                totalPages: currentStatus.state.totalPages, at: self.now(), recorder: target)
+                if haltNotice == nil, eligibleUpTo < maxUpTo, currentStatus.state.oldest == eligibleUpTo + 1 {
+                    let page = currentStatus.state.oldest
+                    haltNotice = "Keeper couldn’t verify page \(page.formatted()). That page and later pages remain on the Pendant."
+                    self.recordBluetoothDiagnostic(detail: "Backlog stopped before unverified page \(page)")
+                }
                 let remainingStored = currentStatus.storedRange?.count ?? 0
                 let totalSlots = max(1, currentStatus.state.totalPages)
                 let percentFree = BacklogFreeingProgress.percent(free: currentStatus.state.freePages, total: totalSlots)
@@ -4090,25 +4123,37 @@ final class SyncEngine {
         // A previous session's unresolved windows stay in the journal. They
         // neither invalidate the latest complete capture nor supply proof for
         // its successor. Never reserve this connection or reuse its old copies.
+        let waitingSync = waitingAutoFree.flatMap { retry in
+            retry.completedBatch == true && retry.recorder == target &&
+                retry.limit(for: journal.history.last) != nil ? retry.sync : nil
+        }
         if attempt == .automatic, checkingFullStorage, !storageTrialStarted, !storagePending,
-           !autoFreeWaitingForUnlock, reserved == nil, !downloadsOnStopUsed,
+           !autoFreeWaitingForUnlock || waitingSync != nil, reserved == nil, !downloadsOnStopUsed,
            !sawUnresolvedFragment, !anomalyReported, !reconciliationBlocked, radio.unfinishedMessages.isEmpty,
            !ioFaulted, !diskFull, !summary.hasNonPendingEvidence,
            let prior = journal.history.last,
-           let retry = automation?.fullReplayDeferredUntil(SyncWindow(state), recorder: target,
-                                                            history: journal.history, now: receivedAt),
+           let pause = automation?.fullReplayPause(SyncWindow(state), recorder: target,
+                                                   history: journal.history, now: receivedAt,
+                                                   waitingForUnlock: waitingSync),
            automation?.state.interruptedMismatch != prior.id || !protectedDataAvailable ||
                interruptedCopies?.unresolvedAfterComparison == true {
             skippedRecent = true
             recordBluetoothDiagnostic(detail: "Full Pendant range unchanged. Status only, no download or storage write.")
             let next: String
-            if automation?.state.interruptedMismatch == prior.id {
-                next = "Open Check saved copies for details."
-            } else if let block = automation?.state.oldestPageStop, block.matches(prior),
-                      block.issue?.repeatedDownloadCannotResolve == true {
-                next = "Auto-free paused at the oldest page. See Pendant storage in Archive. Next automatic retry after \(retry.formatted(date: .abbreviated, time: .shortened))."
-            } else {
-                next = "Keeper can retry automatically after \(retry.formatted(date: .abbreviated, time: .shortened)). Sync manually while unlocked to try sooner."
+            switch pause {
+            case .waitingForUnlock:
+                next = "Unlock this iPhone with your Pendant nearby so Auto-free can check the saved copies."
+            case .unchangedFormat:
+                next = "Auto-free paused at the oldest page. Keeper will check for new pages without repeating the same download."
+            case .until(let retry):
+                if automation?.state.interruptedMismatch == prior.id {
+                    next = "Open Check saved copies for details."
+                } else if let block = automation?.state.oldestPageStop, block.matches(prior),
+                          block.issue?.repeatedDownloadCannotResolve == true {
+                    next = "Auto-free paused at the oldest page. See Pendant storage in Archive. Next automatic retry after \(retry.formatted(date: .abbreviated, time: .shortened))."
+                } else {
+                    next = "Keeper can retry automatically after \(retry.formatted(date: .abbreviated, time: .shortened)). Sync manually while unlocked to try sooner."
+                }
             }
             end("The Pendant is full. All \(prior.received.formatted()) pages were already saved. No space was freed during this check. \(next)")
             return
@@ -4173,7 +4218,7 @@ final class SyncEngine {
     private func observeStorage(_ data: Data, request: UInt32?) {
         guard let automation, let request, (try? StorageFreeingStatus.matchesResponse(data, requestID: request)) == true,
               let snapshot = try? TrialStorageSnapshot(payload: data) else { return }
-        automation.observe(snapshot, at: now())
+        automation.observe(snapshot, at: now(), recorder: target)
     }
 
     /// A preflight reply that the unchanged OFF check refused. A correlated, otherwise valid reply reporting a
@@ -4492,20 +4537,29 @@ final class SyncEngine {
             holdReleaseFailed("a page could not be passed to the archive")
             return
         }
+        let inspectOldest = progress?.oldestPageReport == nil
         work.submit({
             var results: [IngestResult] = []
+            var report: OldestPageReport?
             do {
                 if !parsed.complete { try library.preserve(data, index: 0, conflict: false) }
-                for buffer in parsed.buffers { results.append(try library.ingest(buffer, during: record, receivedAt: receivedAt)) }
-                return (results, nil as String?, nil as UInt32?)
+                for buffer in parsed.buffers {
+                    let result = try library.ingest(buffer, during: record, receivedAt: receivedAt)
+                    results.append(result)
+                    if inspectOldest, report == nil, let index = result.index, index == record.window?.oldest {
+                        report = OldestPageReport(buffer)
+                    }
+                }
+                return (results, nil as String?, nil as UInt32?, report)
             } catch let error as KeeperArchiveError {
-                if case let .unreadablePrimary(index, _) = error { return (results, error.localizedDescription, index) }
-                return (results, error.localizedDescription, nil)
-            } catch { return (results, error.localizedDescription, nil) }
+                if case let .unreadablePrimary(index, _) = error { return (results, error.localizedDescription, index, report) }
+                return (results, error.localizedDescription, nil, report)
+            } catch { return (results, error.localizedDescription, nil, report) }
         }) { [weak self] response in
             guard let self, self.journal.active?.id == record.id else { return }
             switch response {
-            case let .success((results, error, invalidated)):
+            case let .success((results, error, invalidated, report)):
+                if let report, self.progress?.oldestPageReport == nil { self.progress?.oldestPageReport = report }
                 self.didCapture(results, malformed: !parsed.complete, failure: error, invalidated: invalidated)
             case let .failure(error): self.didCapture([], malformed: !parsed.complete, failure: error.localizedDescription)
             }
@@ -4821,6 +4875,7 @@ final class SyncEngine {
         let complete = stopReason == nil && missing == 0 && contradiction == nil
         let note = [stopReason, contradiction].compactMap { $0 }.joined(separator: " ")
         var result = outcome(for: record, result: complete ? .complete : .incomplete, note: note)
+        result.oldestPageReport = current.oldestPageReport
         result.received = current.received
         result.newPages = current.newPages
         result.replayed = current.replayed

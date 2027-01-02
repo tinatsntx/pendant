@@ -247,6 +247,9 @@ struct RecentConversations: View {
         let key = read
         let visible = key.active && (loaded?.revision == key.revision || preview?.revision == key.revision)
         let latest = groups.first?.conversations.first
+        if earlierDay == nil, key.active {
+            FullPendantWarning(latestDay: visible && !unavailable ? groups.first?.title : nil)
+        }
         Section {
             if !key.active {
                 Label("Unlock Keeper to see conversations.", systemImage: "lock")
@@ -374,6 +377,7 @@ struct RecentConversations: View {
                 let zone = await store.timeZone
                 let saved = try await store.conversationDays()
                 guard !Task.isCancelled, read == key else { return }
+                let previousDay = dates.first?.day
                 dates = saved.filter { earlierDay == nil || $0.day == earlierDay }
                 hasDates = true
                 let olderDays = dates.map(\.day)
@@ -384,7 +388,15 @@ struct RecentConversations: View {
                     continue
                 }
                 let index = automation.media?.index
-                if (groups.isEmpty || index == nil), let first = try? await Meetings.preview(store: store, day: day, index: index),
+                // The first transcript for a new day should displace the old
+                // date immediately after its own privacy checks. Don't wait
+                // for the entire previous day to be read again.
+                if previousDay != day {
+                    loaded = nil
+                    written = nil
+                }
+                if (previousDay != day || groups.isEmpty || index == nil),
+                   let first = try? await Meetings.preview(store: store, day: day, index: index),
                    !first.isEmpty {
                     let group = await TimelineDay.group(first, on: day, zone: zone)
                     guard !Task.isCancelled, read == key else { return }
@@ -559,6 +571,57 @@ struct RecentConversations: View {
         }
         .font(.subheadline)
         .buttonStyle(.borderless)
+    }
+}
+
+/// Keep this outside the collapsed status rows. The storage reading, the last
+/// visible conversation and an automatic save can all have different dates.
+private struct FullPendantWarning: View {
+    @Environment(SyncEngine.self) private var engine
+    @Environment(KeeperNavigation.self) private var navigation
+    let latestDay: String?
+
+    private var detail: String? {
+        if let warning = engine.currentFormatWarning { return warning }
+        if let stop = engine.lastOldestPageStop, let issue = stop.issue {
+            return issue.explanation(page: stop.page)
+        }
+        if engine.autoFreeWaitingForUnlock {
+            return "Keep your Pendant nearby and this iPhone unlocked for the storage check."
+        }
+        return engine.spaceStep?.title
+    }
+
+    var body: some View {
+        if let date = engine.fullStorageObserved {
+            Section {
+                FullPendantMessage(checked: date, latestDay: latestDay, detail: detail)
+                Button("View sync and storage") { navigation.openPendantSync() }
+            }
+        }
+    }
+}
+
+struct FullPendantMessage: View {
+    let checked: Date
+    let latestDay: String?
+    let detail: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Pendant full at last check", systemImage: "exclamationmark.triangle.fill")
+                .font(.headline).foregroundStyle(.orange)
+            Text("The Pendant may be unable to save new audio until it has space.")
+            if let latestDay {
+                Text("Latest saved conversation · \(latestDay)").bold()
+            }
+            if let detail { Text(detail) }
+            Text("Storage checked \(checked.formatted(date: .abbreviated, time: .shortened))")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        .font(.subheadline)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
     }
 }
 

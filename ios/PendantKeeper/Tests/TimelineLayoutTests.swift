@@ -37,6 +37,60 @@ final class TimelineLayoutTests: XCTestCase {
         }
     }
 
+    /// Only recognition is stubbed. Read the actual local WAV produced by the
+    /// archive exporter and require the full four-second synthetic capture.
+    private struct FixtureSpeech: Transcriber {
+        func transcribe(audioURL: URL, recordingID: String, recordingStart: Date,
+                        progress: @escaping @Sendable (Double) -> Void) async throws -> TranscriptionResult {
+            let file = try AVAudioFile(forReading: audioURL)
+            XCTAssertEqual(file.fileFormat.sampleRate, 16_000)
+            XCTAssertEqual(file.length, 64_000)
+            return .transcribed(Transcript(recordingID: recordingID, recordingStart: recordingStart,
+                segments: [.init(startOffset: 0, endOffset: 3.5, text: "The lantern is ready.")],
+                engine: .speechRecognizer, localeIdentifier: "en_US"))
+        }
+    }
+
+    /// Continue the sync engine's new-year regression with the same real archive
+    /// on the Simulator. The earlier clips must not delay the new conversation.
+    @MainActor
+    static func checkNewRecordingOnToday(archive: PendantCore.Archive, support: URL, january: Date) async throws {
+        try archive.updateRecordingTimes()
+        let index = try RecordingIndex(archive: archive, derivedRoot: support.appending(path: "Derived Audio"))
+        let recordings = try index.refresh().listedRecordings
+        let capture = try XCTUnwrap(recordings.first { $0.firstIndex == 196 })
+        XCTAssertEqual(capture.calendarStart, january)
+        XCTAssertEqual(capture.duration, 4, accuracy: 0.001)
+        let older = (0..<257).map {
+            TranscriptionRecording(id: "waiting-\($0)", start: january - 12 * 86_400 + Double($0),
+                                   duration: 8, revision: "1")
+        }
+        let inputs = older + recordings.map(KeeperAutoTranscription.input)
+        let store = try TranscriptStore(directory: support.appending(path: "Transcript Library"), timeZone: .current)
+        let queue = AutoTranscriptionQueue(store: store, transcriber: FixtureSpeech(), minimumDuration: { 3 }) { nil }
+        let pending = try await queue.refresh(inputs)
+        XCTAssertEqual(pending, 258)
+        try await queue.run(inputs, deadline: .now + 30, recentSince: january - 48 * 3600, olderLimit: 0, exportWAV: { id in
+            XCTAssertEqual(id, capture.id)
+            return try index.exportLocalWAV(capture)
+        })
+        let status = try await store.autoTranscriptionStatus()
+        XCTAssertEqual(status.queuedCount, 257)
+        XCTAssertEqual(status.coverage?.library.saved, 1)
+        XCTAssertNil(status.lastFailure)
+        let days = try await store.conversationDays()
+        let latest = try XCTUnwrap(days.first)
+        XCTAssertEqual(latest.day, "2027-01-02")
+        let reader = ConversationCardReader(store: store, cache: ConversationCache(support: support), marks: SampleMarks())
+        let conversations = try await reader.recent(on: latest.day)
+        let group = await TimelineDay.group(conversations, on: latest.day, zone: .current)
+        let passage = try XCTUnwrap(group.conversations.first?.passages.first)
+        XCTAssertEqual(passage.recordingID, capture.id)
+        XCTAssertEqual(passage.text, "The lantern is ready.")
+        let remaining = try await queue.refresh(inputs)
+        XCTAssertEqual(remaining, 257, "A scan after replay must not requeue the new transcript")
+    }
+
     @MainActor
     func testColdConversationFromPublishedPageBeforeAnyScanHonorsHeldMarks() async throws {
         let support = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
@@ -170,6 +224,62 @@ final class TimelineLayoutTests: XCTestCase {
             XCTAssertLessThan(image.size.height, size == .large ? 1100 : 2200)
             let attachment = XCTAttachment(image: image)
             attachment.name = "Saved conversations \(Int(width))pt \(size)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    @MainActor
+    func testTodayMovesToNewYearEvenWhenAnOlderClipFinishesLast() async throws {
+        let support = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let store = try TranscriptStore(directory: support.appending(path: "Transcript Library"), timeZone: .gmt)
+        let reader = ConversationCardReader(store: store, cache: ConversationCache(support: support), marks: SampleMarks())
+        let formatter = ISO8601DateFormatter()
+        for (page, day, latest) in [(1, "2026-12-22", "2026-12-22"), (2, "2027-01-02", "2027-01-02"),
+                                     (3, "2026-12-21", "2027-01-02")] {
+            let date = try XCTUnwrap(formatter.date(from: "\(day)T12:00:00Z"))
+            let transcript = Transcript(recordingID: "synthdev:1:epoch1:\(page):0", recordingStart: date,
+                segments: [.init(startOffset: 0, endOffset: 20, text: "We checked the lanterns at the pier.")],
+                engine: .speechAnalyzer, localeIdentifier: "en_US")
+            try await store.save(transcript, sourceRevision: .init(start: date, duration: 20, revision: "\(page):\(page):1"),
+                                 wallClockAt: nil)
+            let dates = try await store.conversationDays()
+            let first = try XCTUnwrap(dates.first)
+            XCTAssertEqual(first.day, latest)
+            let conversations = try await reader.recent(on: first.day)
+            let group = await TimelineDay.group(conversations, on: first.day, zone: .gmt)
+            XCTAssertEqual(group.id, latest)
+            XCTAssertEqual(group.conversations.first?.passages.first?.recordingID,
+                           "synthdev:1:epoch1:\(min(page, 2)):0")
+        }
+    }
+
+    @MainActor
+    func testFullPendantDetailsFitAndOpenSyncFromToday() throws {
+        let navigation = KeeperNavigation()
+        navigation.pendantSelection.section = .archive
+        navigation.openPendantSync()
+        XCTAssertEqual(navigation.tab, .pendant)
+        XCTAssertEqual(navigation.pendantSelection.section, .sync)
+        let detail = OldestPageIssue.encryptedAudio.explanation(page: 1_000_000)
+        for (width, size) in [(CGFloat(260), DynamicTypeSize.large), (CGFloat(302), .accessibility2)] {
+            let content = FullPendantMessage(checked: Date(timeIntervalSince1970: 1_798_905_600),
+                                             latestDay: "Tuesday, Dec 22, 2026", detail: detail)
+                .environment(\.dynamicTypeSize, size)
+                .environment(\.locale, Locale(identifier: "en_US"))
+                .frame(width: width, alignment: .leading)
+                .padding(12)
+                .background(Color(uiColor: .systemBackground))
+            let renderer = ImageRenderer(content: content)
+            renderer.scale = 2
+            let image = try XCTUnwrap(renderer.uiImage)
+            XCTAssertEqual(image.size.width, width + 24, accuracy: 1)
+            XCTAssertGreaterThan(image.size.height, 140)
+            XCTAssertLessThan(image.size.height, size == .large ? 510 : 1700)
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "Full Pendant on Today \(Int(width))pt \(size)"
             attachment.lifetime = .keepAlways
             add(attachment)
         }

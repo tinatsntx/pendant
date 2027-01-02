@@ -1,17 +1,53 @@
 import Foundation
 @_spi(KeeperStorageFreeing) import PendantCore
 
+/// No page contents or saved proof for later storage writes. The structural
+/// flags can explain a refusal and avoid repeating a transfer. The displayed
+/// layout and tags never drive synchronization or authorization.
+struct OldestPageReport: Equatable, Sendable, Codable {
+    let classification: PageClassification
+    let encryptedAudio: Bool
+    let hasPackets: Bool
+    let layout: FlashPage.PacketlessLayout?
+    let deviceReport: Bool
+    let tags: [UInt8]
+
+    init(_ bytes: Data) {
+        let page = FlashPage(storageBuffer: bytes)
+        classification = page.classification
+        encryptedAudio = page.hasEncryptedAudioRecord
+        hasPackets = !page.frames.isEmpty
+        layout = page.packetlessLayout
+        deviceReport = page.isReplayDevicePage
+        tags = page.recordingFieldTags
+    }
+
+    var persistentIssue: OldestPageIssue? {
+        guard !deviceReport else { return nil }
+        if encryptedAudio && classification == .suspectedEncrypted { return .encryptedAudio }
+        guard !hasPackets, !encryptedAudio,
+              classification == .unverified || classification == .suspectedEncrypted else { return nil }
+        return .unsupportedFormat
+    }
+
+    var description: String {
+        "class=\(classification.rawValue) encryptedAudio=\(encryptedAudio) packets=\(hasPackets) layout=\(layout?.rawValue ?? "n/a") deviceReport=\(deviceReport) tags=\(tags)"
+    }
+}
+
 /// A read-only explanation of a stop at the oldest page. No file contents,
 /// authorization token, radio connection or permission to release a page.
 enum OldestPageIssue: String, Sendable {
     case missing, differentArchive, laterSession, multipleCopies, unverified, noAudio, possiblyEncrypted, malformed
+    case encryptedAudio, unsupportedFormat, needsDeviceReplay
 
     /// Only immutable ledger conflicts can justify spacing repeated downloads.
     /// A missing page or changing recorder session may be fixed on the next try.
     var repeatedDownloadCannotResolve: Bool {
         switch self {
-        case .multipleCopies, .differentArchive, .noAudio, .possiblyEncrypted, .malformed: true
-        case .unverified, .missing, .laterSession: false
+        case .multipleCopies, .differentArchive, .noAudio, .encryptedAudio, .unsupportedFormat, .malformed: true
+        // An older build's "possiblyEncrypted" could be a recognizable device report.
+        case .unverified, .missing, .laterSession, .possiblyEncrypted, .needsDeviceReplay: false
         }
     }
 
@@ -24,13 +60,16 @@ enum OldestPageIssue: String, Sendable {
         case .multipleCopies: return "Different recording sessions or archive versions use page \(number). Keeper can’t safely choose which copy to use."
         case .unverified: return "The saved record for page \(number) hasn’t been verified."
         case .noAudio: return "Keeper saved page \(number) but found no audio it could verify on that page."
-        case .possiblyEncrypted: return "Keeper saved page \(number) but couldn’t verify its contents. The page may be encrypted."
+        case .possiblyEncrypted: return "An earlier check couldn’t identify page \(number). Sync once with this iPhone unlocked to check its format."
+        case .encryptedAudio: return "Page \(number) contains an encrypted audio record. Keeper can’t verify the audio and will keep the page."
+        case .unsupportedFormat: return "Keeper saved page \(number) but can’t safely identify its format. Keep the original and save a backup."
+        case .needsDeviceReplay: return "Page \(number) contains a device report. Keeper needs an exact match from a complete download before clearing it."
         case .malformed: return "Keeper couldn’t read the format of the saved copy of page \(number)."
         }
     }
 
-    /// Inspect the committed index only. Never use this result to select a
-    /// recording for an ACK. The Core planner still owns every eligibility check.
+    /// Inspect the committed index and, where necessary, one verified local
+    /// primary. The Core planner still owns every eligibility check.
     static func inspect(archive: Archive, device: String, epoch: String, sessionLimit: UInt32,
                         index: UInt32) throws -> Self? {
         var saved: LedgerEntry?
@@ -47,9 +86,15 @@ enum OldestPageIssue: String, Sendable {
         guard saved.verified else { return .unverified }
         switch saved.classification {
         case .noAudio: return .noAudio
-        case .suspectedEncrypted: return .possiblyEncrypted
         case .malformed: return .malformed
-        case .audio, .unverified: return nil
+        case .audio: return nil
+        case .suspectedEncrypted, .unverified:
+            let page = FlashPage(storageBuffer: try archive.inspectLocalPrimary(saved))
+            guard page.index == saved.index, page.session == saved.scope.session,
+                  page.classification == saved.classification else { return .unverified }
+            if page.hasEncryptedAudioRecord { return .encryptedAudio }
+            if page.isReplayDevicePage { return .needsDeviceReplay }
+            return page.frames.isEmpty ? .unsupportedFormat : nil
         @unknown default: return .unverified
         }
     }

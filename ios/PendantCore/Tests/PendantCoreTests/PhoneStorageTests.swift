@@ -1056,6 +1056,98 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testDeviceReplayRequiresKnownRecordSchemasAndNoAudio() async throws {
+        let timestamp = Wire.integer(1, 1_700_000_000_000)
+        let header = Wire.integer(2, 3) + Wire.integer(5, 1000)
+        let log = Wire.bytes(10, Wire.bytes(1, Data("example".utf8)) + Wire.integer(2, 1))
+        let axis = Data([0x0d, 0, 0, 0x80, 0x3f])
+        let reading = Wire.bytes(1, axis)
+        let motion = Wire.bytes(8, reading + reading)
+        let valid = [log, motion, Wire.bytes(5, Wire.integer(1, 1) + Wire.integer(2, 185)),
+                     Wire.bytes(11, Wire.integer(2, 234)), Wire.bytes(13, Wire.integer(1, 50)),
+                     Wire.bytes(9, Wire.integer(1, 1))]
+        func page(_ records: [Data], extra: Data = Data(), prefix: Data = Data()) -> FlashPage {
+            let chunks = records.reduce(into: Data()) { $0 += Wire.bytes(3, $1) }
+            return FlashPage(storageBuffer: header + prefix + Wire.bytes(6, timestamp + chunks + extra))
+        }
+        XCTAssertTrue(page(valid).isReplayDevicePage)
+        XCTAssertFalse(page(valid).isStrictDeviceStatus)
+        XCTAssertEqual(page(valid).recordingFieldTags, [5, 8, 9, 10, 11, 13])
+        let random = Data((0...255).map(UInt8.init))
+        let encrypted = Wire.bytes(2, Wire.bytes(13, Wire.bytes(2, random)))
+        let playable = Wire.bytes(2, Wire.bytes(4, Data([0xb8]) + Data(repeating: 1, count: 39)))
+        let mixed = page([log, playable, encrypted])
+        XCTAssertTrue(mixed.hasEncryptedAudioRecord)
+        XCTAssertFalse(mixed.frames.isEmpty)
+        XCTAssertFalse(mixed.isReplayDevicePage)
+        let invalid = [
+            Wire.bytes(2, Data()), Wire.bytes(2, Wire.integer(8, 1)), playable, encrypted,
+            log + Wire.bytes(2, Data()), log + log, Wire.bytes(5, Wire.integer(1, 2)),
+            Wire.bytes(8, Wire.bytes(1, random)), Wire.bytes(8, Wire.bytes(1, axis + axis)),
+            Wire.bytes(10, random), Wire.bytes(10, Wire.bytes(1, random)),
+            Wire.bytes(10, Wire.integer(1, 1)), Wire.bytes(10, Wire.integer(2, 1)),
+            Wire.bytes(10, Wire.bytes(1, Data())), Wire.bytes(10, Wire.bytes(1, Data([65])) + Wire.integer(3, 1)),
+            Wire.bytes(10, Wire.bytes(1, Data([65])) + Wire.bytes(1, Data([65]))),
+            Wire.bytes(11, Wire.integer(3, 1)), Wire.bytes(13, Wire.integer(1, 101)),
+            Wire.bytes(14, Wire.bytes(1, random)), Wire.integer(1, 1), Data([0x52, 0x85])
+        ]
+        for (i, record) in invalid.enumerated() {
+            XCTAssertFalse(page([log, record]).isReplayDevicePage, "unsafe record \(i)")
+        }
+        for extra in [timestamp, Wire.integer(4, 1), Data([8])] {
+            XCTAssertFalse(page([log], extra: extra).isReplayDevicePage)
+        }
+        for prefix in [Wire.integer(7, 1), Wire.integer(1, 1), Wire.integer(8, 1), Wire.integer(2, 3)] {
+            XCTAssertFalse(page([log], prefix: prefix).isReplayDevicePage)
+        }
+    }
+
+    func testHighEntropyDeviceLogRequiresExactCurrentReplayAndVerifiedLocalCopy() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = try Archive(root: root, backupRoot: nil)
+        defer { archive.close() }
+        let scope = try PageScope(device: "synthetic", session: 3, epoch: "keeper")
+        let text = Data((32...126).map(UInt8.init))
+        let log = Wire.bytes(3, Wire.bytes(10, Wire.bytes(1, text + text)))
+        let timestamp = Wire.integer(1, 1_700_000_000_000)
+        let header = Wire.integer(2, 3) + Wire.integer(5, 1000)
+        let raw = header + Wire.bytes(6, timestamp + log)
+        let page = FlashPage(storageBuffer: raw)
+        XCTAssertEqual(page.classification, .suspectedEncrypted)
+        XCTAssertEqual(page.packetlessLayout, .deviceData)
+        XCTAssertFalse(page.hasEncryptedAudioRecord)
+        let entry = try archive.captureEntry(storageBuffer: raw, scope: scope, index: 1000, day: "2026-01-01").entry
+        let storage = Wire.integer(1, 1000) + Wire.integer(2, 1065) + Wire.integer(3, 3) + Wire.integer(5, 65)
+        let reply = Wire.bytes(5, Wire.bytes(5, storage) + Wire.integer(6, 0)) + Wire.bytes(6, Wire.integer(1, 42))
+        func plan(_ copies: [UInt32: Data]?) throws -> Archive.BacklogFreeingPlan {
+            try archive.prepareBacklogFreeing(device: scope.device, epoch: scope.epoch, sessionLimit: 3,
+                                              range: 1000...1000, completedSyncStatusCopies: copies)
+        }
+        var writes = 0
+        func submit(_ candidate: Archive.BacklogFreeingPlan) throws {
+            let status = try StorageFreeingStatus(backlogPayload: reply, scope: scope, connection: UUID(), requestID: 42)
+            try archive.authorizeBacklogAck(status: status, plan: candidate, through: 1000) { token in
+                XCTAssertEqual(token.upTo, 1000)
+                writes += 1
+            }
+        }
+        XCTAssertThrowsError(try submit(plan(nil)))
+        XCTAssertThrowsError(try submit(plan([:])))
+        XCTAssertThrowsError(try submit(plan([1001: raw])))
+        XCTAssertThrowsError(try submit(plan([1000: raw + Wire.integer(7, 0)])))
+        XCTAssertEqual(writes, 0)
+        let matched = try plan([1000: raw])
+        XCTAssertEqual(matched.eligibleUpTo, 1000)
+        try submit(matched)
+        XCTAssertEqual(writes, 1)
+        let local = root.appending(path: entry.rawPath)
+        XCTAssertEqual(try Data(contentsOf: local), raw)
+        try raw.dropLast().write(to: local)
+        XCTAssertThrowsError(try submit(matched))
+        XCTAssertEqual(writes, 1)
+    }
+
     func testPendingComparisonBudgetDoesNotLabelAnUncheckedDuplicateAsUnmatched() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let manager = FileManager.default

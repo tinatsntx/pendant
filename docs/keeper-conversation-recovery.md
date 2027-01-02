@@ -18,7 +18,15 @@ Keeper can compare interrupted files with committed local bytes without a radio 
 
 Keeper checks up to 64 files, with limits of 4 MiB per file and 8 MiB for the entire comparison. **Not checked · size limit** means Keeper skipped the file before reading its contents. It keeps every file, leaves Auto-free paused and offers a backup. Repeating the same download cannot change a file’s size, so the same 24-hour limit on automatic retries applies after a completed sync and a failed storage check.
 
-Automatic sync still asks for current status. After an entire clean window has failed the comparison, an identical recorder, range, session and occupied count can suppress another automatic download for up to 24 hours. A status-only check cannot extend that period. A changed range, restored match, incomplete batch, fault or manual request is handled independently. A live storage operation continues to need its own current checks, verified contiguous pages and retained tail.
+Automatic sync still asks for current status. After a clean batch and failed comparison, an unchanged window can suppress another automatic download for up to 24 hours. A status-only check cannot extend that period. A changed range, restored match, incomplete batch, fault or manual request is handled independently.
+
+## When the Pendant is full
+
+The open recording session can advance while the stored range stays fixed. For an automatic check, a complete, verified STOP on the same recorder, full range and capacity permits a status-only wake if the session has stayed the same or advanced. With a pending unlock check, this preserves the original download until Keeper can check the copies. An unchanged encrypted or unsupported first page also suppresses another automatic transfer when the saved page report and the storage refusal agree and the app build has not changed. That pause ends on a changed window, a new build or a fresh manual sync. A previous build’s generic encryption warning alone cannot apply it.
+
+Storage writes require a separate, fresh status with the exact STOP session. The [Chunk schema](https://github.com/MAkcanca/pendant-cli/blob/5e0eace94042096a74944861cc4d60060cd3aa8f/proto/flash_page.proto#L39-L78) identifies audio separately from device records. Some record types are only named there. Keeper checks a narrow subset of [documented message layouts](https://github.com/sdelcore/pendant-cli/blob/1c7165976d1113707f5b73550510ee5ddfd6a89b/proto/pendant.proto#L229-L316), including text logs. A [separate firmware investigation](https://github.com/BasedHardware/omi/issues/5733) describes stalls when these pages occur among recordings.
+
+An entropy warning can occur on a device report. Auto-free requires a complete, current batch, a single recognized device record per chunk, no audio field anywhere on that page, and an exact match of the incoming envelope to a unique verified local copy. The writer rereads and checks each copy under lock before submission. Any encrypted audio marker, malformed envelope, unsupported packetless record or ambiguous slot stops the release at or before that page. The newest 64 pages stay on the Pendant. The supervised trial, playback, interrupted-file checks and saved page classifications are unchanged. Journal diagnostics include recognized field numbers and format flags only. A diagnostic, an earlier download or a local inspection cannot replace live evidence.
 
 ## Playback research
 
@@ -45,8 +53,10 @@ PENDANT_RECEIPT_READS=95232 swift test --package-path PendantCore --filter testR
 KEEPER_REPLAY_TEST_PAGES=95232 swift test --package-path PendantKeeper --filter testPendingMismatchDoesNotReplayTheSameFullRangeAfterRelaunch
 KEEPER_REPLAY_TEST_PAGES=95232 swift test --package-path PendantKeeper --filter testSizeLimitedCopyAvoidsRepeatedDownloadsBeforeAndAfterRelaunch
 KEEPER_MATCHED_REPLAY_PAGES=95232 swift test --package-path PendantKeeper --filter testFullReplayWithTwoVerifiedCopiesRetainsTheTailAfterUnlock
+KEEPER_TELEMETRY_REPLAY_PAGES=95232 swift test --package-path PendantKeeper --filter testFullReplayStartingWithHighEntropyTelemetryRetainsTheTailAfterUnlock
+KEEPER_BLOCKED_REPLAY_PAGES=95232 swift test --package-path PendantKeeper --filter testTwoMatchingInterruptedCopiesDoNotClearAnAmbiguousOldestPage
 ```
 
-All three replay fixtures use the in-process test radio. The first two check a pre-saved window, a lock and an interrupted copy that differs or exceeds the size limit. The automatic exchanges 20 minutes later and after an eight-hour clock jump and relaunch must be status only. A manual sync can start and no storage write is issued. With two verified copies, the third test requires fresh status after each simulated write, preservation of both interrupted files and a retained tail of 64 pages.
+All five replay fixtures use the in-process test radio. The first two check a pre-saved window, a lock and an interrupted copy that differs or exceeds the size limit. The automatic exchanges 20 minutes later and after an eight-hour clock jump and relaunch must be status only. A manual sync can start and no storage write is issued. With two verified copies, the third and fourth require fresh status after each simulated write, preservation of both interrupted files and a retained tail of 64 pages. The fourth begins with a text log classified as suspected encryption. The fifth requires zero writes when two sessions claim the oldest index.
 
 The app test target renders the real shortcut and conversation rows at narrow and accessibility widths, and exercises the system sound classifier with a synthetic silent buffer. These tests establish neither TV detection accuracy in a room nor timer delivery, physical transfer speed or space reclaimed on a real Pendant.
