@@ -3,7 +3,6 @@ import Observation
 import PendantAssistant
 import PendantAudio
 import PendantAudioUI
-import PendantConversations
 import PendantCore
 import PendantModels
 import PendantTranscripts
@@ -285,6 +284,7 @@ struct KeeperLibraryTab: View {
                         case let .searchHit(id, offset):
                             if media?.hasIndexed != true, let store = libraryStore {
                                 SavedSearchPassage(store: store, id: id, offset: offset)
+                                    .id(Destination.searchHit(id, offset))
                             } else {
                                 KeeperPassageDestination(recordingID: id, offset: offset)
                             }
@@ -581,10 +581,7 @@ private struct SavedSearchPassage: View {
             }
         }
         .navigationTitle("Transcript")
-        .task(id: PassageAnchor(recordingID: id, offset: offset)) {
-            match = nil
-            segments = []
-            failed = false
+        .task {
             guard let saved = try? await store.displayTranscript(for: id), saved.recordingID == id,
                   let found = saved.segments.firstIndex(where: { $0.startOffset == offset }) else {
                 if !Task.isCancelled { failed = true }
