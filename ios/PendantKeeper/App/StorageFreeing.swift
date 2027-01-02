@@ -1,10 +1,13 @@
 import Foundation
 @_spi(KeeperStorageFreeing) import PendantCore
 
-/// Diagnostic only. No page contents, no saved proof for later storage writes.
+/// No page contents or saved proof for later storage writes. The structural
+/// flags can explain a refusal and avoid repeating a transfer. The displayed
+/// layout and tags never drive synchronization or authorization.
 struct OldestPageReport: Equatable, Sendable, Codable {
     let classification: PageClassification
     let encryptedAudio: Bool
+    let hasPackets: Bool
     let layout: FlashPage.PacketlessLayout?
     let deviceReport: Bool
     let tags: [UInt8]
@@ -13,13 +16,22 @@ struct OldestPageReport: Equatable, Sendable, Codable {
         let page = FlashPage(storageBuffer: bytes)
         classification = page.classification
         encryptedAudio = page.hasEncryptedAudioRecord
+        hasPackets = !page.frames.isEmpty
         layout = page.packetlessLayout
         deviceReport = page.isReplayDevicePage
         tags = page.recordingFieldTags
     }
 
+    var persistentIssue: OldestPageIssue? {
+        guard !deviceReport else { return nil }
+        if encryptedAudio && classification == .suspectedEncrypted { return .encryptedAudio }
+        guard !hasPackets, !encryptedAudio,
+              classification == .unverified || classification == .suspectedEncrypted else { return nil }
+        return .unsupportedFormat
+    }
+
     var description: String {
-        "class=\(classification.rawValue) encryptedAudio=\(encryptedAudio) layout=\(layout?.rawValue ?? "n/a") deviceReport=\(deviceReport) tags=\(tags)"
+        "class=\(classification.rawValue) encryptedAudio=\(encryptedAudio) packets=\(hasPackets) layout=\(layout?.rawValue ?? "n/a") deviceReport=\(deviceReport) tags=\(tags)"
     }
 }
 

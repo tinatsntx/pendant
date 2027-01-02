@@ -37,6 +37,60 @@ final class TimelineLayoutTests: XCTestCase {
         }
     }
 
+    /// Only recognition is stubbed. Read the actual local WAV produced by the
+    /// archive exporter and require the full four-second synthetic capture.
+    private struct FixtureSpeech: Transcriber {
+        func transcribe(audioURL: URL, recordingID: String, recordingStart: Date,
+                        progress: @escaping @Sendable (Double) -> Void) async throws -> TranscriptionResult {
+            let file = try AVAudioFile(forReading: audioURL)
+            XCTAssertEqual(file.fileFormat.sampleRate, 16_000)
+            XCTAssertEqual(file.length, 64_000)
+            return .transcribed(Transcript(recordingID: recordingID, recordingStart: recordingStart,
+                segments: [.init(startOffset: 0, endOffset: 3.5, text: "The lantern is ready.")],
+                engine: .speechRecognizer, localeIdentifier: "en_US"))
+        }
+    }
+
+    /// Continue the sync engine's new-year regression with the same real archive
+    /// on the Simulator. The earlier clips must not delay the new conversation.
+    @MainActor
+    static func checkNewRecordingOnToday(archive: PendantCore.Archive, support: URL, january: Date) async throws {
+        try archive.updateRecordingTimes()
+        let index = try RecordingIndex(archive: archive, derivedRoot: support.appending(path: "Derived Audio"))
+        let recordings = try index.refresh().listedRecordings
+        let capture = try XCTUnwrap(recordings.first { $0.firstIndex == 196 })
+        XCTAssertEqual(capture.calendarStart, january)
+        XCTAssertEqual(capture.duration, 4, accuracy: 0.001)
+        let older = (0..<257).map {
+            TranscriptionRecording(id: "waiting-\($0)", start: january - 12 * 86_400 + Double($0),
+                                   duration: 8, revision: "1")
+        }
+        let inputs = older + recordings.map(KeeperAutoTranscription.input)
+        let store = try TranscriptStore(directory: support.appending(path: "Transcript Library"), timeZone: .current)
+        let queue = AutoTranscriptionQueue(store: store, transcriber: FixtureSpeech(), minimumDuration: { 3 }) { nil }
+        let pending = try await queue.refresh(inputs)
+        XCTAssertEqual(pending, 258)
+        try await queue.run(inputs, deadline: .now + 30, recentSince: january - 48 * 3600, olderLimit: 0, exportWAV: { id in
+            XCTAssertEqual(id, capture.id)
+            return try index.exportLocalWAV(capture)
+        })
+        let status = try await store.autoTranscriptionStatus()
+        XCTAssertEqual(status.queuedCount, 257)
+        XCTAssertEqual(status.coverage?.library.saved, 1)
+        XCTAssertNil(status.lastFailure)
+        let days = try await store.conversationDays()
+        let latest = try XCTUnwrap(days.first)
+        XCTAssertEqual(latest.day, "2027-01-02")
+        let reader = ConversationCardReader(store: store, cache: ConversationCache(support: support), marks: SampleMarks())
+        let conversations = try await reader.recent(on: latest.day)
+        let group = await TimelineDay.group(conversations, on: latest.day, zone: .current)
+        let passage = try XCTUnwrap(group.conversations.first?.passages.first)
+        XCTAssertEqual(passage.recordingID, capture.id)
+        XCTAssertEqual(passage.text, "The lantern is ready.")
+        let remaining = try await queue.refresh(inputs)
+        XCTAssertEqual(remaining, 257, "A scan after replay must not requeue the new transcript")
+    }
+
     @MainActor
     func testColdConversationFromPublishedPageBeforeAnyScanHonorsHeldMarks() async throws {
         let support = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()

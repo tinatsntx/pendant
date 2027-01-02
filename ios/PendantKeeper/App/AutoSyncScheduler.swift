@@ -329,6 +329,13 @@ final class AutoSyncScheduler {
         checkStorageAlerts()
     }
 
+    /// A remembered reading from another recorder, or a legacy value without
+    /// a device ID, must not be shown under the currently selected Pendant.
+    func storageUsedLabel(for recorder: UUID) -> String {
+        guard state.storageRecorder == recorder else { return "Awaiting status" }
+        return Self.storageUsedLabel(fraction: state.storageFraction, observed: state.storageObserved)
+    }
+
     /// The Sync tab's "Pendant storage used" value, always naming when it was read.
     static func storageUsedLabel(fraction: Double?, observed: Date?) -> String {
         guard let fraction else { return "Awaiting status" }
@@ -408,9 +415,7 @@ final class AutoSyncScheduler {
         // format refusal. Always ask for live status. Changed storage, a new
         // build, a manual sync or a missing report must still be retryable.
         if let block, block.formatBuild == OldestPageStop.currentBuild,
-           let report = last.oldestPageReport, !report.deviceReport,
-           (block.issue == .encryptedAudio && report.encryptedAudio) ||
-           (block.issue == .unsupportedFormat && !report.encryptedAudio && report.layout != nil) {
+           let issue = last.oldestPageReport?.persistentIssue, block.issue == issue {
             return .unchangedFormat
         }
         guard state.failures == 0 else { return nil }

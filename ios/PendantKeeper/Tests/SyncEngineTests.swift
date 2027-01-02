@@ -15155,24 +15155,28 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             h.engine.reloadJournal()
             h.engine.setAutoFreeAfterSync(true)
             let library = try XCTUnwrap(h.engine.library)
-            let frame = Data([0xb8]) + Data(repeating: 0x55, count: 39)
-            let audio = message(3, message(2, message(4, frame)))
+            // 20 ms of mono silence, encoded with libopus at a fixed 16 kb/s
+            // in restricted-low-delay mode. The native test decodes the WAV.
+            let frame = Data([0xb8, 0xff, 0xfe]) + Data(repeating: 0, count: 37)
+            let audio = message(3, message(2, message(4, frame) + scalar(11, 1)))
+            let second = Data((0..<50).flatMap { _ in audio })
             let marker = message(3, message(2, message(13, message(2, Data(repeating: 0x33, count: 128)))))
             func pageForTest(_ index: UInt32) -> Data {
                 let date = index < 196 ? december : january
-                var body = scalar(1, UInt64(date.timeIntervalSince1970 * 1000) + UInt64(index) * 20)
+                let offset = index < 196 ? UInt64(index) * 20 : UInt64(index - 196) * 1000
+                var body = scalar(1, UInt64(date.timeIntervalSince1970 * 1000) + offset)
                 if index == 100 {
                     body += message(3, syntheticDeviceLog())
                     if blocked { body += audio + marker }
                 } else if stop == .unsupportedFormat, index == 108 {
                     // A short, unsupported packetless record later in the first probe.
                     body += message(3, message(10, message(1, Data([0xff]))))
-                } else { body += audio }
+                } else { body += index < 196 ? audio : second }
                 return scalar(2, index < 196 ? 3 : 4) + scalar(5, UInt64(index)) + message(6, body)
             }
             let files = h.archiveRoot.appending(path: "recovery/pending")
             try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
-            let pages = Dictionary(uniqueKeysWithValues: (UInt32(100)...196).map { ($0, pageForTest($0)) })
+            let pages = Dictionary(uniqueKeysWithValues: (UInt32(100)...199).map { ($0, pageForTest($0)) })
             for i in UInt32(100)...195 {
                 let bytes = try XCTUnwrap(pages[i])
                 _ = try library.ingest(bytes, device: device)
@@ -15199,6 +15203,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                 startSync(h, oldest: oldest, newest: newest, free: 96 - UInt64(newest - oldest), total: 96, session: session)
                 if oldest == 100 {
                     XCTAssertNotNil(h.engine.fullStorageObserved)
+                    XCTAssertEqual(h.engine.automation?.storageUsedLabel(for: device).hasPrefix("100% "), true)
                     deliver(h, [100], override: pages)
                     let report = KeeperDiagnosticReport.build(engine: h.engine)
                     XCTAssertTrue(report.contains("Current oldest page 100: class=suspectedEncrypted"))
@@ -15276,6 +15281,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                 h.engine.reloadJournal()
                 XCTAssertEqual(h.engine.pendant?.id, other)
                 XCTAssertNil(h.engine.fullStorageObserved)
+                XCTAssertEqual(h.engine.automation?.storageUsedLabel(for: other), "Awaiting status")
                 continue
             }
             XCTAssertEqual(writes, [131])
@@ -15284,15 +15290,19 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertNil(h.engine.fullStorageObserved)
             XCTAssertEqual(h.engine.summary.days.map(\.day), ["2026-12-22"])
             h.clock.date += 600
-            try await complete(197, session: 4)
+            try await complete(200, session: 4)
             h.engine.refreshSummary()
-            XCTAssertEqual(h.engine.lastOutcome?.newPages, 1)
+            XCTAssertEqual(h.engine.lastOutcome?.newPages, 4)
             XCTAssertEqual(h.engine.lastOutcome?.replayed, 64)
             XCTAssertEqual(h.engine.summary.days.map(\.day), ["2026-12-22", "2027-01-02"])
-            XCTAssertEqual(h.engine.summary.days.map(\.pages), [96, 1])
-            XCTAssertEqual(writes, [131, 132])
+            XCTAssertEqual(h.engine.summary.days.map(\.pages), [96, 4])
+            XCTAssertEqual(writes, [131, 135])
             XCTAssertEqual(h.engine.lastConfirmedAutoFree?.remaining, 64)
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: files.path).count, 2)
+            #if canImport(UIKit) && !SWIFT_PACKAGE
+            try await TimelineLayoutTests.checkNewRecordingOnToday(archive: library.archive,
+                support: h.root.appending(path: "Support"), january: january)
+            #endif
         }
     }
 
@@ -15490,6 +15500,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(report.classification, .suspectedEncrypted)
             XCTAssertEqual(report.deviceReport, expected == .needsDeviceReplay)
             XCTAssertEqual(report.encryptedAudio, expected == .encryptedAudio)
+            XCTAssertEqual(report.persistentIssue, expected == .needsDeviceReplay ? nil : expected)
             XCTAssertEqual(try issue(index), expected)
             XCTAssertEqual(expected.repeatedDownloadCannotResolve, expected != .needsDeviceReplay)
         }
@@ -15673,6 +15684,10 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(deferred(window(1000), elapsed: 4 * 86_400))
         XCTAssertFalse(deferred(window(1000, 2, 95_234), elapsed: 4 * 86_400))
         XCTAssertFalse(deferred(window(1000), elapsed: 4 * 86_400, recorder: UUID()))
+        // An old explanation cannot substitute for the matching live format.
+        prior.oldestPageReport = OldestPageReport(realPage(1, session: 3))
+        XCTAssertFalse(deferred(window(1000), elapsed: 4 * 86_400))
+        prior.oldestPageReport = OldestPageReport(raw)
         formatCheck("previous build")
         XCTAssertFalse(deferred(window(1000), elapsed: 4 * 86_400))
         prior.oldestPageReport = nil
