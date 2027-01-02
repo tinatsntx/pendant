@@ -162,6 +162,10 @@ In **Pendant → Sync**, check the download and the storage report separately.
 
 If you only see download progress, clearing space is still unconfirmed for this sync.
 
+**Today still shows an older date.** The latest conversation is dated by when it was recorded. An automatic check or a new transcript of an older recording can happen today without adding a conversation to today. If **Pendant full at last check** appears, tap **View sync and storage**. A full Pendant may be unable to store new audio, even when it reports Listening. Keep it nearby and the iPhone unlocked for Auto-free. Look for a new confirmation and an increase in free space.
+
+If a completed download is waiting for unlock, Keeper can check the same full range without downloading it again. An older build could mistake a device report for encrypted audio. After updating in place, keep the app and its archive. If needed, run **Sync now** once while unlocked so Keeper can compare the incoming report with the saved copy. If the oldest page still contains encrypted audio or has an unsupported format, save a backup and keep the page. Repeating the same transfer won’t change its format.
+
 **Auto-free is on, but nothing was cleared.** Keeper can only clear pages in order. A problem with the oldest page can prevent clearing any space even after the download finishes. A match for an interrupted file confirms only that file. The oldest page can still be missing, have multiple possible copies or use a format Keeper cannot verify.
 
 Open **Pendant → Archive → Pendant storage**. If **Auto-free paused** appears, read the time and reason. After an older download, **Check oldest saved page** can look up its first page on this iPhone without starting a sync or clearing anything. If the same page number appears in multiple recording sessions, keep the files and use **Save backup to Files**. A backup preserves your copies. It cannot tell Keeper which recording the Pendant would clear.

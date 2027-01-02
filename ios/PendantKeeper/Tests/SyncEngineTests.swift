@@ -524,6 +524,12 @@ private func notification(_ pages: [Data]) -> Data {
     pages.reduce(into: Data()) { $0 += message(2, $1) }
 }
 
+/// Printable text spread over enough different bytes to trigger the legacy heuristic.
+private func syntheticDeviceLog() -> Data {
+    let text = Data((32...126).map(UInt8.init))
+    return message(10, message(1, text + text))
+}
+
 // MARK: - Flow helpers
 
 @MainActor
@@ -14878,6 +14884,13 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         try await runAutoFree(.automatic, interrupted: .duplicates, replayCount: min(100_000, max(385, requested)))
     }
 
+    @MainActor
+    func testFullReplayStartingWithHighEntropyTelemetryRetainsTheTailAfterUnlock() async throws {
+        let requested = Int(ProcessInfo.processInfo.environment["KEEPER_TELEMETRY_REPLAY_PAGES"] ?? "") ?? 385
+        try await runAutoFree(.automatic, interrupted: .duplicates, replayCount: min(100_000, max(385, requested)),
+                              deviceLogs: true)
+    }
+
     #endif
 
     @MainActor
@@ -14997,6 +15010,24 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(h.engine.phase, .idle)
             XCTAssertEqual(h.engine.lastOutcome?.id, last?.id)
             XCTAssertEqual(h.engine.autoFreeWaitingForUnlock, waiting)
+            if waiting {
+                // A full recorder can start new sessions without adding any stored page.
+                // Don't lose the completed batch while waiting for an unlocked phone.
+                for elapsed in [1_200, 8 * 3600, 26 * 3600] {
+                    h.clock.date += TimeInterval(elapsed)
+                    let before = h.radio.commands.count
+                    h.engine.wakeAutomatic(.interval)
+                    h.radio.send(.found(device, "Synthetic"))
+                    h.radio.ready()
+                    h.radio.send(.payload(status(oldest: 1, newest: 66, request: h.radio.lastRequest,
+                                                 free: 0, total: 65, session: 9)))
+                    XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.status])
+                    XCTAssertEqual(h.engine.phase, .idle)
+                    XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
+                    XCTAssertEqual(h.engine.lastOutcome?.id, last?.id)
+                    if h.engine.phase != .idle { return }
+                }
+            }
         }
     }
 
@@ -15103,6 +15134,166 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         }
         XCTAssertEqual(h.engine.phase, .receiving)
         XCTAssertEqual(try Data(contentsOf: file), frames[5])
+    }
+
+    @MainActor
+    func testFullRecorderDistinguishesDeviceLogsFromEncryptedAudioAndAcceptsTheNextDay() async throws {
+        let stops: [OldestPageIssue?] = [nil, .encryptedAudio, .unsupportedFormat]
+        for stop in stops {
+            let blocked = stop == .encryptedAudio
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .current
+            let december = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 22, hour: 12)))
+            let january = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 2, hour: 12)))
+            h.clock.date = january + 3600
+            h.engine.launch()
+            h.engine.setStorageForeground(true)
+            try h.store.remember(.init(id: device, name: "Synthetic"))
+            h.engine.reloadJournal()
+            h.engine.setAutoFreeAfterSync(true)
+            let library = try XCTUnwrap(h.engine.library)
+            let frame = Data([0xb8]) + Data(repeating: 0x55, count: 39)
+            let audio = message(3, message(2, message(4, frame)))
+            let marker = message(3, message(2, message(13, message(2, Data(repeating: 0x33, count: 128)))))
+            func pageForTest(_ index: UInt32) -> Data {
+                let date = index < 196 ? december : january
+                var body = scalar(1, UInt64(date.timeIntervalSince1970 * 1000) + UInt64(index) * 20)
+                if index == 100 {
+                    body += message(3, syntheticDeviceLog())
+                    if blocked { body += audio + marker }
+                } else if stop == .unsupportedFormat, index == 108 {
+                    // A short, unsupported packetless record later in the first probe.
+                    body += message(3, message(10, message(1, Data([0xff]))))
+                } else { body += audio }
+                return scalar(2, index < 196 ? 3 : 4) + scalar(5, UInt64(index)) + message(6, body)
+            }
+            let files = h.archiveRoot.appending(path: "recovery/pending")
+            try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+            let pages = Dictionary(uniqueKeysWithValues: (UInt32(100)...196).map { ($0, pageForTest($0)) })
+            for i in UInt32(100)...195 {
+                let bytes = try XCTUnwrap(pages[i])
+                _ = try library.ingest(bytes, device: device)
+                if i == 101 || i == 102 {
+                    try bytes.write(to: files.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)"))
+                }
+            }
+            h.engine.refreshSummary()
+            XCTAssertEqual(h.engine.summary.days.map(\.day), ["2026-12-22"])
+            XCTAssertEqual(h.engine.interruptedCopies?.matched, 2)
+            XCTAssertNil(h.engine.fullStorageObserved)
+            var oldest: UInt32 = 100
+            var writes: [UInt32] = []
+            h.radio.storageWriter = { token in
+                XCTAssertFalse(blocked, "A real encrypted record must stop the entire prefix")
+                if stop == .unsupportedFormat { XCTAssertLessThan(token.upTo, 108) }
+                writes.append(token.upTo)
+            }
+            func complete(_ newest: UInt32, session: UInt32) async throws {
+                func answer() {
+                    h.radio.send(.payload(status(oldest: oldest, newest: newest, request: h.radio.lastRequest,
+                                                 free: 96 - UInt64(newest - oldest), total: 96, session: session)))
+                }
+                startSync(h, oldest: oldest, newest: newest, free: 96 - UInt64(newest - oldest), total: 96, session: session)
+                if oldest == 100 {
+                    XCTAssertNotNil(h.engine.fullStorageObserved)
+                    deliver(h, [100], override: pages)
+                    let report = KeeperDiagnosticReport.build(engine: h.engine)
+                    XCTAssertTrue(report.contains("Current oldest page 100: class=suspectedEncrypted"))
+                    XCTAssertTrue(report.contains("encryptedAudio=\(blocked)"))
+                    XCTAssertTrue(report.contains("deviceReport=\(!blocked)"))
+                    XCTAssertFalse(report.contains("ABCDEFGHIJKLMN"))
+                    XCTAssertEqual(h.engine.currentFormatWarning != nil, blocked)
+                    deliver(h, Array(101..<newest), override: pages)
+                } else {
+                    deliver(h, Array(oldest..<newest), override: pages)
+                }
+                h.radio.send(.wrote(.stopBatch))
+                var replied = h.radio.lastRequest
+                var acknowledged = writes.count
+                answer()
+                let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+                while h.engine.phase != .idle {
+                    if writes.count > acknowledged {
+                        let through = writes[acknowledged]
+                        XCTAssertGreaterThanOrEqual(through, oldest)
+                        XCTAssertLessThanOrEqual(through, newest - 65)
+                        oldest = through + 1
+                        acknowledged += 1
+                        h.radio.send(.storageFreeWritten)
+                    } else if h.radio.lastRequest != replied, h.radio.commands.last == .status {
+                        replied = h.radio.lastRequest
+                        h.radio.send(.statusWritten(replied))
+                        answer()
+                    } else {
+                        guard ContinuousClock.now < deadline else { XCTFail(h.engine.message); return }
+                        try await Task.sleep(for: .milliseconds(1))
+                    }
+                }
+            }
+            try await complete(196, session: 3)
+            XCTAssertEqual(h.engine.lastOutcome?.replayed, 96)
+            XCTAssertEqual(h.engine.lastOutcome?.oldestPageReport?.encryptedAudio, blocked)
+            XCTAssertEqual(h.engine.lastOutcome?.oldestPageReport?.deviceReport, !blocked)
+            XCTAssertEqual(h.engine.interruptedCopies?.matched, 2)
+            if stop == .unsupportedFormat {
+                XCTAssertEqual(writes, [107])
+                XCTAssertEqual(h.engine.lastAutoFreeProgress?.freed, 8)
+                XCTAssertNil(h.engine.lastConfirmedAutoFree)
+                XCTAssertNil(h.engine.fullStorageObserved)
+                XCTAssertTrue(h.engine.storageNoticeForDisplay?.contains("108") == true, h.engine.message)
+                continue
+            }
+            if blocked {
+                XCTAssertTrue(writes.isEmpty)
+                XCTAssertNotNil(h.engine.fullStorageObserved)
+                XCTAssertNil(h.engine.lastConfirmedAutoFree)
+                XCTAssertEqual(h.engine.lastOldestPageStop?.issue, .encryptedAudio)
+                XCTAssertEqual(h.engine.spaceStep, .paused)
+                XCTAssertTrue(KeeperDiagnosticReport.build(engine: h.engine).contains("encryptedAudio=true"))
+                let prior = h.engine.lastOutcome?.id
+                h.clock.date += 3 * 86_400
+                let before = h.radio.commands.count
+                h.engine.wakeAutomatic(.interval)
+                h.radio.send(.found(device, "Synthetic"))
+                h.radio.ready()
+                h.radio.send(.payload(status(oldest: 100, newest: 196, request: h.radio.lastRequest,
+                                             free: 0, total: 96, session: 120)))
+                XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.status])
+                XCTAssertEqual(h.engine.lastOutcome?.id, prior)
+                XCTAssertEqual(h.engine.phase, .idle)
+                XCTAssertTrue(writes.isEmpty)
+                // Keep the fake link idle across unlock so the selected recorder can actually change.
+                h.engine.setAutomaticEnabled(false)
+                h.engine.setProtectedDataAvailable(false)
+                XCTAssertNil(h.engine.fullStorageObserved)
+                XCTAssertFalse(KeeperDiagnosticReport.build(engine: h.engine).contains("encryptedAudio=true"))
+                h.engine.setProtectedDataAvailable(true)
+                let other = UUID()
+                try h.store.remember(.init(id: other, name: "Other"))
+                h.engine.reloadJournal()
+                XCTAssertEqual(h.engine.pendant?.id, other)
+                XCTAssertNil(h.engine.fullStorageObserved)
+                continue
+            }
+            XCTAssertEqual(writes, [131])
+            XCTAssertEqual(h.engine.lastConfirmedAutoFree?.freed, 32)
+            XCTAssertEqual(h.engine.lastConfirmedAutoFree?.remaining, 64)
+            XCTAssertNil(h.engine.fullStorageObserved)
+            XCTAssertEqual(h.engine.summary.days.map(\.day), ["2026-12-22"])
+            h.clock.date += 600
+            try await complete(197, session: 4)
+            h.engine.refreshSummary()
+            XCTAssertEqual(h.engine.lastOutcome?.newPages, 1)
+            XCTAssertEqual(h.engine.lastOutcome?.replayed, 64)
+            XCTAssertEqual(h.engine.summary.days.map(\.day), ["2026-12-22", "2027-01-02"])
+            XCTAssertEqual(h.engine.summary.days.map(\.pages), [96, 1])
+            XCTAssertEqual(writes, [131, 132])
+            XCTAssertEqual(h.engine.lastConfirmedAutoFree?.remaining, 64)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: files.path).count, 2)
+        }
     }
 
     @MainActor
@@ -15283,6 +15474,25 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try issue(100), .multipleCopies)
         XCTAssertFalse(OldestPageIssue.missing.repeatedDownloadCannotResolve)
         XCTAssertFalse(OldestPageIssue.laterSession.repeatedDownloadCannotResolve)
+        XCTAssertFalse(OldestPageIssue.possiblyEncrypted.repeatedDownloadCannotResolve)
+
+        let log = syntheticDeviceLog()
+        let encrypted = message(2, message(13, message(2, Data(repeating: 0x42, count: 160))))
+        let unknown = message(10, message(1, Data((0...255).map(UInt8.init))))
+        let cases: [(UInt32, Data, OldestPageIssue)] = [
+            (102, log, .needsDeviceReplay), (103, encrypted, .encryptedAudio), (104, unknown, .unsupportedFormat)
+        ]
+        for (index, chunk, expected) in cases {
+            let body = scalar(1, 1_796_000_000_000) + message(3, chunk)
+            let bytes = scalar(2, 3) + scalar(5, UInt64(index)) + message(6, body)
+            _ = try library.ingest(bytes, device: device)
+            let report = OldestPageReport(bytes)
+            XCTAssertEqual(report.classification, .suspectedEncrypted)
+            XCTAssertEqual(report.deviceReport, expected == .needsDeviceReplay)
+            XCTAssertEqual(report.encryptedAudio, expected == .encryptedAudio)
+            XCTAssertEqual(try issue(index), expected)
+            XCTAssertEqual(expected.repeatedDownloadCannotResolve, expected != .needsDeviceReplay)
+        }
     }
 
     @MainActor
@@ -15406,7 +15616,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         var prior = SyncOutcome(id: UUID(), peripheral: device, window: window(), started: date - 3600,
                                 finished: date, result: .complete, received: 95_232, replayed: 95_232, missingRanges: [])
         func deferred(_ live: SyncWindow, elapsed: Double = 11, recorder: UUID = device) -> Bool {
-            scheduler.fullReplayDeferredUntil(live, recorder: recorder, history: [prior], now: date + elapsed) != nil
+            scheduler.fullReplayPause(live, recorder: recorder, history: [prior], now: date + elapsed) != nil
         }
         XCTAssertFalse(deferred(window()), "A legacy complete capture could have an unverified START hold")
         prior.fullWindowStopSession = 9
@@ -15421,16 +15631,17 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                                       fullWindowStopSession: 9, missingRanges: [])
             repeated.append(outcome)
             let deadline = end + Double(hours * 3600)
-            XCTAssertEqual(scheduler.fullReplayDeferredUntil(window(10), recorder: device, history: repeated, now: end),
-                           deadline)
-            XCTAssertNil(scheduler.fullReplayDeferredUntil(window(10), recorder: device, history: repeated, now: deadline))
+            XCTAssertEqual(scheduler.fullReplayPause(window(10), recorder: device, history: repeated, now: end),
+                           .until(deadline))
+            XCTAssertNil(scheduler.fullReplayPause(window(10), recorder: device, history: repeated, now: deadline))
         }
         func note(_ issue: String, sync: UUID? = nil, page: UInt32 = 1, checked: Date? = nil) {
             scheduler.noteOldestPageStop(.init(recorder: device, sync: sync ?? prior.id, page: page,
                                                 checked: checked ?? date, reason: issue))
         }
         let conflict = OldestPageIssue.multipleCopies.rawValue
-        for reason in [OldestPageIssue.missing.rawValue, OldestPageIssue.laterSession.rawValue, "future-format"] {
+        for reason in [OldestPageIssue.missing.rawValue, OldestPageIssue.laterSession.rawValue,
+                       OldestPageIssue.possiblyEncrypted.rawValue, OldestPageIssue.needsDeviceReplay.rawValue, "future-format"] {
             note(reason)
             XCTAssertFalse(deferred(window(9), elapsed: 3601))
         }
@@ -15445,9 +15656,28 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         note(conflict)
         XCTAssertTrue(deferred(window(9), elapsed: 86_399))
         XCTAssertFalse(deferred(window(9), elapsed: 86_400))
-        XCTAssertFalse(deferred(window(10), elapsed: 3601))
+        XCTAssertTrue(deferred(window(10), elapsed: 3601))
+        XCTAssertFalse(deferred(window(10), elapsed: 86_400))
+        XCTAssertFalse(deferred(window(8), elapsed: 3601))
         XCTAssertFalse(deferred(window(9, 2, 95_234), elapsed: 3601))
         XCTAssertFalse(deferred(window(9), elapsed: 3601, recorder: UUID()))
+        let unknown = message(3, message(10, message(1, Data([0xff]))))
+        let raw = scalar(2, 3) + scalar(5, 1) + message(6, scalar(1, 1_796_000_000_000) + unknown)
+        prior.oldestPageReport = OldestPageReport(raw)
+        let unsupported = OldestPageIssue.unsupportedFormat.rawValue
+        func formatCheck(_ build: String) {
+            scheduler.noteOldestPageStop(.init(recorder: device, sync: prior.id, page: 1, checked: date,
+                                                reason: unsupported, formatBuild: build))
+        }
+        formatCheck(AutoSyncScheduler.OldestPageStop.currentBuild)
+        XCTAssertTrue(deferred(window(1000), elapsed: 4 * 86_400))
+        XCTAssertFalse(deferred(window(1000, 2, 95_234), elapsed: 4 * 86_400))
+        XCTAssertFalse(deferred(window(1000), elapsed: 4 * 86_400, recorder: UUID()))
+        formatCheck("previous build")
+        XCTAssertFalse(deferred(window(1000), elapsed: 4 * 86_400))
+        prior.oldestPageReport = nil
+        formatCheck(AutoSyncScheduler.OldestPageStop.currentBuild)
+        XCTAssertFalse(deferred(window(1000), elapsed: 4 * 86_400))
         scheduler.observeStorage(freePages: 1, totalPages: 95_232, at: date + 10,
                                  autoFreeProgress: .init(recorder: device, sync: prior.id, confirmedAt: date + 10,
                                                          freed: 1, remaining: 95_231))
@@ -15548,7 +15778,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
 
     @MainActor
     private func runAutoFree(_ scenario: AutoFreeCase, backgroundAtCommit: Bool? = nil,
-                             interrupted: InterruptedCopies? = nil, replayCount: Int = 100) async throws {
+                             interrupted: InterruptedCopies? = nil, replayCount: Int = 100,
+                             deviceLogs: Bool = false) async throws {
         var h = try Harness()
         let root = h.root
         defer { h.close(); try? FileManager.default.removeItem(at: root) }
@@ -15574,7 +15805,13 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         func makePage(_ index: UInt32, session: UInt32) -> Data {
             let frame = Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39)
             let audioChunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
-            let chunk = interrupted != nil && index == 1000 ? message(9, scalar(1, 1)) : audioChunk
+            let chunk: Data
+            if deviceLogs && (index - 1000).isMultiple(of: 47) {
+                // A framed device log, without any audio field, which trips the entropy heuristic.
+                chunk = syntheticDeviceLog()
+            } else {
+                chunk = interrupted != nil && index == 1000 ? message(9, scalar(1, 1)) : audioChunk
+            }
             let body = scalar(1, 1_700_000_000_000 + UInt64(index) * 1_000) + message(3, chunk)
             return scalar(2, UInt64(session)) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
         }
@@ -15588,7 +15825,9 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         if let interrupted, interrupted != .statusOnly {
             let pending = h.archiveRoot.appending(path: "recovery/pending")
             try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
-            for index in UInt32(1000)...1001 {
+            // The interrupted saves matched the phone independently of the oldest-page refusal.
+            let pendingRange: ClosedRange<UInt32> = deviceLogs ? 1001...1002 : 1000...1001
+            for index in pendingRange {
                 let file = pending.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)")
                 var bytes = makePage(index, session: 50)
                 // Exercise a fresh replay for both pages, not just a first-time capture.
@@ -15608,7 +15847,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             }
             if fullReplay {
                 let library = try XCTUnwrap(h.engine.library)
-                for i in UInt32(1002)..<simNewest {
+                for i in UInt32(1000)..<simNewest where !pendingRange.contains(i) {
                     _ = try library.ingest(makePage(i, session: i < 1050 ? 50 : 51), device: device)
                 }
                 if replayCount > 100 {

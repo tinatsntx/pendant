@@ -685,7 +685,8 @@ public final class KeeperArchive: @unchecked Sendable {
             try preserve(bytes, index: unique ?? FlashPage.trialIndexCandidates(of: bytes).first ?? 0, conflict: false)
             return (.unverified(unique), nil)
         }
-        if let window, window.contains(index), page.frames.isEmpty, page.classification == .unverified,
+        if let window, window.contains(index), page.frames.isEmpty, !page.hasEncryptedAudioRecord,
+           page.classification == .unverified || page.classification == .suspectedEncrypted,
            observedCopies[index] == nil, bytes.count <= 8 * 1024 * 1024 - observedBytes {
             observedCopies[index] = bytes
             observedBytes += bytes.count

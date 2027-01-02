@@ -176,6 +176,62 @@ final class TimelineLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testTodayMovesToNewYearEvenWhenAnOlderClipFinishesLast() async throws {
+        let support = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let store = try TranscriptStore(directory: support.appending(path: "Transcript Library"), timeZone: .gmt)
+        let reader = ConversationCardReader(store: store, cache: ConversationCache(support: support), marks: SampleMarks())
+        let formatter = ISO8601DateFormatter()
+        for (page, day, latest) in [(1, "2026-12-22", "2026-12-22"), (2, "2027-01-02", "2027-01-02"),
+                                     (3, "2026-12-21", "2027-01-02")] {
+            let date = try XCTUnwrap(formatter.date(from: "\(day)T12:00:00Z"))
+            let transcript = Transcript(recordingID: "synthdev:1:epoch1:\(page):0", recordingStart: date,
+                segments: [.init(startOffset: 0, endOffset: 20, text: "We checked the lanterns at the pier.")],
+                engine: .speechAnalyzer, localeIdentifier: "en_US")
+            try await store.save(transcript, sourceRevision: .init(start: date, duration: 20, revision: "\(page):\(page):1"),
+                                 wallClockAt: nil)
+            let dates = try await store.conversationDays()
+            let first = try XCTUnwrap(dates.first)
+            XCTAssertEqual(first.day, latest)
+            let conversations = try await reader.recent(on: first.day)
+            let group = await TimelineDay.group(conversations, on: first.day, zone: .gmt)
+            XCTAssertEqual(group.id, latest)
+            XCTAssertEqual(group.conversations.first?.passages.first?.recordingID,
+                           "synthdev:1:epoch1:\(min(page, 2)):0")
+        }
+    }
+
+    @MainActor
+    func testFullPendantDetailsFitAndOpenSyncFromToday() throws {
+        let navigation = KeeperNavigation()
+        navigation.pendantSelection.section = .archive
+        navigation.openPendantSync()
+        XCTAssertEqual(navigation.tab, .pendant)
+        XCTAssertEqual(navigation.pendantSelection.section, .sync)
+        let detail = OldestPageIssue.encryptedAudio.explanation(page: 1_000_000)
+        for (width, size) in [(CGFloat(260), DynamicTypeSize.large), (CGFloat(302), .accessibility2)] {
+            let content = FullPendantMessage(checked: Date(timeIntervalSince1970: 1_798_905_600),
+                                             latestDay: "Tuesday, Dec 22, 2026", detail: detail)
+                .environment(\.dynamicTypeSize, size)
+                .environment(\.locale, Locale(identifier: "en_US"))
+                .frame(width: width, alignment: .leading)
+                .padding(12)
+                .background(Color(uiColor: .systemBackground))
+            let renderer = ImageRenderer(content: content)
+            renderer.scale = 2
+            let image = try XCTUnwrap(renderer.uiImage)
+            XCTAssertEqual(image.size.width, width + 24, accuracy: 1)
+            XCTAssertGreaterThan(image.size.height, 140)
+            XCTAssertLessThan(image.size.height, size == .large ? 510 : 1700)
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "Full Pendant on Today \(Int(width))pt \(size)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    @MainActor
     func testDownloadAndConfirmedStorageRowsFitSmallPhonesAndLargeText() throws {
         let start = Date(timeIntervalSince1970: 1_750_000_000)
         let window = SyncWindow(oldest: 1000, newest: 96_232, session: 52, freePages: 0, totalPages: 95_232)

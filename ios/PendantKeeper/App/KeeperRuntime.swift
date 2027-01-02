@@ -476,6 +476,9 @@ enum KeeperDiagnosticReport {
             lines.append("Current download: received=\(active.received)/\(active.window.count) new=\(active.newPages) replay=\(active.replayed) conflicts=\(active.conflicts) unverified=\(active.unverified)")
         }
         if engine.protectedDataAvailable, device?.protectedDataAvailable != false {
+            if let active = engine.progress, let report = active.oldestPageReport {
+                lines.append("Current oldest page \(active.window.oldest): \(report.description)")
+            }
             if let review = engine.interruptedCopies {
                 lines.append("Interrupted files: local matches=\(review.matched)/\(review.copies.count) lastChecked=\(engine.lastCopyInspection.map(ts) ?? "unknown")")
             }
@@ -592,7 +595,11 @@ enum KeeperDiagnosticReport {
         }
         lines.append("Recent sync outcomes (last \(min(20, engine.journal.history.count)) of \(engine.journal.history.count)):")
         for outcome in engine.journal.history.suffix(20) {
-            let win = outcome.window.map { "[\($0.oldest)-\($0.newest) s=\($0.session) free=\($0.freePages)/\($0.totalPages)]" } ?? "no-window"
+            var win = outcome.window.map { "[\($0.oldest)-\($0.newest) s=\($0.session) free=\($0.freePages)/\($0.totalPages)]" } ?? "no-window"
+            if engine.protectedDataAvailable, device?.protectedDataAvailable != false {
+                if let stop = outcome.fullWindowStopSession { win += " stopSession=\(stop)" }
+                if let report = outcome.oldestPageReport { win += " oldest={\(report.description)}" }
+            }
             lines.append("  \(ts(outcome.started)) -> \(ts(outcome.finished)) \(outcome.result.rawValue) \(win) origin=\(outcome.origin?.rawValue ?? "unknown") outsideWindow=\(outcome.outsideWindow) confirmedGrowth=\(outcome.confirmedRecordingGrowth.map { String($0) } ?? "unknown") rx=\(outcome.received) new=\(outcome.newPages) replay=\(outcome.replayed) missing=\(outcome.missing) unverified=\(outcome.unverified) conflicts=\(outcome.conflicts) note=\(outcome.note)")
         }
 
