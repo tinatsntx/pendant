@@ -15106,6 +15106,186 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testTwoMatchingInterruptedCopiesDoNotClearAnAmbiguousOldestPage() async throws {
+        // Opt in to a full pre-saved range on an isolated test volume.
+        let requested = Int(ProcessInfo.processInfo.environment["KEEPER_BLOCKED_REPLAY_PAGES"] ?? "") ?? 65
+        let pageCount = min(100_000, max(65, requested))
+        let newest = 100 + UInt32(pageCount)
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        h.engine.setStorageForeground(true)
+        try h.store.remember(.init(id: device, name: "Synthetic"))
+        h.engine.reloadJournal()
+        h.engine.setAutoFreeAfterSync(true)
+        let library = try XCTUnwrap(h.engine.library)
+        let indices = Array(UInt32(100)..<newest)
+        let frames = Dictionary(uniqueKeysWithValues: indices.map { ($0, realPage($0, session: 3)) })
+        _ = try library.ingest(realPage(100, session: 2), device: device)
+        if pageCount > 65 {
+            for i in indices where i != 101 && i != 102 {
+                _ = try library.ingest(try XCTUnwrap(frames[i]), device: device)
+            }
+        }
+        let pending = h.archiveRoot.appending(path: "recovery/pending")
+        try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+        for i: UInt32 in [101, 102] {
+            let saved = try XCTUnwrap(frames[i])
+            _ = try library.ingest(saved, device: device)
+            try saved.write(to: pending.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)"))
+        }
+        h.engine.refreshSummary()
+        XCTAssertEqual(h.engine.interruptedCopies?.matched, 2)
+        h.radio.storageWriter = { _ in XCTFail("Ambiguous oldest page must prevent every storage write") }
+        func answer() {
+            h.radio.send(.payload(status(oldest: 100, newest: newest, request: h.radio.lastRequest,
+                                         free: 0, total: UInt64(pageCount))))
+        }
+        let replayStart = ContinuousClock.now
+        startSync(h, oldest: 100, newest: newest, free: 0, total: UInt64(pageCount))
+        deliver(h, indices, override: frames)
+        h.radio.send(.wrote(.stopBatch))
+        answer()
+        let count = h.radio.commands.count
+        for _ in 0..<200 where h.radio.commands.count == count { await Task.yield() }
+        XCTAssertEqual(h.radio.commands.count, count + 1)
+        h.radio.send(.statusWritten(h.radio.lastRequest))
+        answer()
+        for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+        XCTAssertEqual(h.engine.phase, .idle)
+        let completed = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertTrue(completed.isClean)
+        let replayTime = replayStart.duration(to: .now)
+        XCTAssertEqual(completed.received, pageCount)
+        if pageCount > 65 { XCTAssertEqual(completed.replayed, pageCount) }
+        XCTAssertTrue(h.engine.autoFreeAfterSync)
+        XCTAssertEqual(h.engine.interruptedCopies?.matched, 2)
+        XCTAssertNil(h.engine.lastConfirmedAutoFree)
+        XCTAssertNil(h.engine.lastAutoFreeProgress)
+        let notice = try XCTUnwrap(h.engine.storageNoticeForDisplay)
+        XCTAssertTrue(notice.contains("page 100"), notice)
+        XCTAssertTrue(notice.contains("recording sessions"), notice)
+        XCTAssertTrue(notice.contains("Nothing was cleared"), notice)
+        XCTAssertEqual(h.engine.lastOldestPageStop?.issue, .multipleCopies)
+        XCTAssertEqual(h.engine.lastOldestPageStop?.page, 100)
+        XCTAssertEqual(h.engine.spaceStep, .paused)
+        XCTAssertFalse(h.engine.offerVerificationSync)
+        XCTAssertNil(h.engine.pageReviewTarget)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: pending.path).count, 2)
+        h.clock.date = completed.finished + 3601
+        let before = h.radio.commands.count
+        let pollStart = ContinuousClock.now
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        answer()
+        let pollTime = pollStart.duration(to: .now)
+        XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.status])
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.lastOutcome?.id, completed.id)
+        XCTAssertTrue(h.engine.message.contains("oldest page"), h.engine.message)
+        if pageCount > 65 {
+            print("BLOCKED REPLAY pages=\(pageCount) replay=\(replayTime) statusOnly=\(pollTime)")
+        }
+        XCTAssertEqual(h.engine.lastOldestPageStop?.issue, .multipleCopies)
+        h.engine.setProtectedDataAvailable(false)
+        XCTAssertNil(h.engine.lastOldestPageStop)
+        XCTAssertNil(h.engine.storageNoticeForDisplay)
+        XCTAssertNil(h.engine.pageReviewTarget)
+
+        // Round-trip the actual saved scheduler state and reopen the same archive.
+        // A manual sync must still work during the automatic retry delay.
+        h.close()
+        services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self,
+                                                   from: JSONEncoder().encode(services.state))
+        let next = try Harness(root: h.root, services: services)
+        defer { next.close() }
+        next.clock.date = completed.finished + 3700
+        XCTAssertEqual(next.engine.lastOldestPageStop?.issue, .multipleCopies)
+        XCTAssertEqual(next.engine.storageNoticeForDisplay, notice)
+        next.radio.storageWriter = { _ in XCTFail("Reopening the app cannot authorize a write") }
+        startSync(next, oldest: 100, newest: newest, free: 0, total: UInt64(pageCount))
+        XCTAssertNil(next.engine.lastOldestPageStop)
+        XCTAssertNil(next.engine.storageNoticeForDisplay)
+        next.engine.cancel()
+        confirmStop(next)
+    }
+
+    @MainActor
+    func testReviewOfOldDownloadNeverUsesRadioOrSchedulesAStorageWrite() async throws {
+        let services = AutomationSpy()
+        let work = BufferedWork()
+        let h = try Harness(work: work, services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        h.engine.setStorageForeground(true)
+        h.radio.storageWriter = { _ in XCTFail("Read-only review sent a storage request") }
+        startSync(h, oldest: 100, newest: 165, free: 0, total: 65)
+        let indices = Array(UInt32(100)...164)
+        let frames = Dictionary(uniqueKeysWithValues: indices.map { ($0, realPage($0, session: 3)) })
+        deliver(h, indices, override: frames)
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(status(oldest: 100, newest: 165, request: h.radio.lastRequest, free: 0, total: 65)))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertNil(h.engine.pageReviewTarget)
+        h.engine.setAutoFreeAfterSync(true)
+        let target = try XCTUnwrap(h.engine.pageReviewTarget)
+        let library = try XCTUnwrap(h.engine.library)
+        let before = h.radio.commands
+        let prior = h.engine.lastOutcome
+        let clear = await h.engine.reviewSavedPage(target)
+        XCTAssertTrue(clear?.contains("one record") == true)
+        _ = try library.ingest(realPage(100, session: 2), device: device)
+        let ambiguous = await h.engine.reviewSavedPage(target)
+        XCTAssertTrue(ambiguous?.contains("recording sessions") == true)
+        XCTAssertNil(services.state.oldestPageStop)
+        XCTAssertNil(h.engine.lastConfirmedAutoFree)
+        XCTAssertNil(h.engine.lastAutoFreeProgress)
+        XCTAssertEqual(h.engine.lastOutcome, prior)
+        XCTAssertEqual(h.radio.commands, before)
+        XCTAssertEqual(library.archive.entries.count, 66)
+        let stale = SyncEngine.PageReviewTarget(sync: UUID(), recorder: device, page: 100, session: 3)
+        let staleResult = await h.engine.reviewSavedPage(stale)
+        XCTAssertNil(staleResult)
+        work.hold = true
+        let inFlight = Task { await h.engine.reviewSavedPage(target) }
+        for _ in 0..<200 where work.pendingCount == 0 { await Task.yield() }
+        XCTAssertGreaterThan(work.pendingCount, 0)
+        h.engine.setProtectedDataAvailable(false)
+        work.drain()
+        let interrupted = await inFlight.value
+        XCTAssertNil(interrupted)
+        let locked = await h.engine.reviewSavedPage(target)
+        XCTAssertNil(locked)
+        XCTAssertEqual(h.radio.commands, before)
+    }
+
+    @MainActor
+    func testOldestPageInspectionDistinguishesMissingSessionArchiveAndAudio() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        func issue(_ page: UInt32, session: UInt32 = 3, epoch: String = KeeperArchive.epoch) throws -> OldestPageIssue? {
+            try OldestPageIssue.inspect(archive: library.archive, device: device.uuidString, epoch: epoch,
+                                        sessionLimit: session, index: page)
+        }
+        XCTAssertEqual(try issue(100), .missing)
+        _ = try library.ingest(realPage(100, session: 3), device: UUID())
+        XCTAssertEqual(try issue(100), .missing)
+        _ = try library.ingest(realPage(100, session: 3), device: device)
+        XCTAssertNil(try issue(100))
+        XCTAssertEqual(try issue(100, session: 2), .laterSession)
+        XCTAssertEqual(try issue(100, epoch: "different"), .differentArchive)
+        _ = try library.ingest(page(101), device: device)
+        XCTAssertEqual(try issue(101), .noAudio)
+        _ = try library.ingest(realPage(100, session: 2), device: device)
+        XCTAssertEqual(try issue(100), .multipleCopies)
+        XCTAssertFalse(OldestPageIssue.missing.repeatedDownloadCannotResolve)
+        XCTAssertFalse(OldestPageIssue.laterSession.repeatedDownloadCannotResolve)
+    }
+
+    @MainActor
     func testFullDownloadRetriesAfterHintWriteFailureOrMatchedCopyEvidenceError() async throws {
         for failHint in [false, true] {
             let services = AutomationSpy()
@@ -15245,6 +15425,36 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                            deadline)
             XCTAssertNil(scheduler.fullReplayDeferredUntil(window(10), recorder: device, history: repeated, now: deadline))
         }
+        func note(_ issue: String, sync: UUID? = nil, page: UInt32 = 1, checked: Date? = nil) {
+            scheduler.noteOldestPageStop(.init(recorder: device, sync: sync ?? prior.id, page: page,
+                                                checked: checked ?? date, reason: issue))
+        }
+        let conflict = OldestPageIssue.multipleCopies.rawValue
+        for reason in [OldestPageIssue.missing.rawValue, OldestPageIssue.laterSession.rawValue, "future-format"] {
+            note(reason)
+            XCTAssertFalse(deferred(window(9), elapsed: 3601))
+        }
+        note(conflict, sync: UUID())
+        XCTAssertFalse(deferred(window(9), elapsed: 3601))
+        note(conflict, page: 2)
+        XCTAssertFalse(deferred(window(9), elapsed: 3601))
+        note(conflict, checked: date - 1)
+        XCTAssertFalse(deferred(window(9), elapsed: 3601))
+        note(conflict, checked: date + 7200)
+        XCTAssertFalse(deferred(window(9), elapsed: 3601))
+        note(conflict)
+        XCTAssertTrue(deferred(window(9), elapsed: 86_399))
+        XCTAssertFalse(deferred(window(9), elapsed: 86_400))
+        XCTAssertFalse(deferred(window(10), elapsed: 3601))
+        XCTAssertFalse(deferred(window(9, 2, 95_234), elapsed: 3601))
+        XCTAssertFalse(deferred(window(9), elapsed: 3601, recorder: UUID()))
+        scheduler.observeStorage(freePages: 1, totalPages: 95_232, at: date + 10,
+                                 autoFreeProgress: .init(recorder: device, sync: prior.id, confirmedAt: date + 10,
+                                                         freed: 1, remaining: 95_231))
+        XCTAssertNil(scheduler.state.oldestPageStop)
+        note(conflict)
+        scheduler.downloadCommitted(prior)
+        XCTAssertNil(scheduler.state.oldestPageStop)
         scheduler.noteInterruptedMismatch(after: prior.id)
         XCTAssertTrue(deferred(window(200), elapsed: 86_399))
         XCTAssertFalse(deferred(window(200), elapsed: 86_400))

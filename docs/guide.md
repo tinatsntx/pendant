@@ -162,6 +162,10 @@ In **Pendant → Sync**, check the download and the storage report separately.
 
 If you only see download progress, clearing space is still unconfirmed for this sync.
 
+**Auto-free is on, but nothing was cleared.** Keeper can only clear pages in order. A problem with the oldest page can prevent clearing any space even after the download finishes. A match for an interrupted file confirms only that file. The oldest page can still be missing, have multiple possible copies or use a format Keeper cannot verify.
+
+Open **Pendant → Archive → Pendant storage**. If **Auto-free paused** appears, read the time and reason. After an older download, **Check oldest saved page** can look up its first page on this iPhone without starting a sync or clearing anything. If the same page number appears in multiple recording sessions, keep the files and use **Save backup to Files**. A backup preserves your copies. It cannot tell Keeper which recording the Pendant would clear.
+
 Keeper separates [skipped files](#when-something-goes-wrong) from interrupted saves. Check **Archive → Review skipped files** for the first group and **Sync → Check saved copies** for the second.
 
 - **Unverified packets, differing copies or quarantined files** stop both kinds of freeing until they are dealt with.

@@ -1,6 +1,60 @@
 import Foundation
 @_spi(KeeperStorageFreeing) import PendantCore
 
+/// A read-only explanation of a stop at the oldest page. No file contents,
+/// authorization token, radio connection or permission to release a page.
+enum OldestPageIssue: String, Sendable {
+    case missing, differentArchive, laterSession, multipleCopies, unverified, noAudio, possiblyEncrypted, malformed
+
+    /// Only immutable ledger conflicts can justify spacing repeated downloads.
+    /// A missing page or changing recorder session may be fixed on the next try.
+    var repeatedDownloadCannotResolve: Bool {
+        switch self {
+        case .multipleCopies, .differentArchive, .noAudio, .possiblyEncrypted, .malformed: true
+        case .unverified, .missing, .laterSession: false
+        }
+    }
+
+    func explanation(page: UInt32) -> String {
+        let number = page.formatted()
+        switch self {
+        case .missing: return "Keeper can’t find page \(number) in this Pendant’s saved index. Sync again with the same Pendant nearby."
+        case .differentArchive: return "The saved record for page \(number) belongs to a different or repaired archive."
+        case .laterSession: return "The saved copy of page \(number) comes from a later recording session than the Pendant reported."
+        case .multipleCopies: return "Different recording sessions or archive versions use page \(number). Keeper can’t safely choose which copy to use."
+        case .unverified: return "The saved record for page \(number) hasn’t been verified."
+        case .noAudio: return "Keeper saved page \(number) but found no audio it could verify on that page."
+        case .possiblyEncrypted: return "Keeper saved page \(number) but couldn’t verify its contents. The page may be encrypted."
+        case .malformed: return "Keeper couldn’t read the format of the saved copy of page \(number)."
+        }
+    }
+
+    /// Inspect the committed index only. Never use this result to select a
+    /// recording for an ACK. The Core planner still owns every eligibility check.
+    static func inspect(archive: Archive, device: String, epoch: String, sessionLimit: UInt32,
+                        index: UInt32) throws -> Self? {
+        var saved: LedgerEntry?
+        var multiple = false
+        try archive.forEachEntry { entry in
+            guard entry.index == index, entry.scope.device == device else { return }
+            if let saved, saved != entry { multiple = true }
+            else { saved = entry }
+        }
+        guard let saved else { return .missing }
+        if multiple { return .multipleCopies }
+        guard saved.scope.epoch == epoch else { return .differentArchive }
+        guard saved.scope.session <= sessionLimit else { return .laterSession }
+        guard saved.verified else { return .unverified }
+        switch saved.classification {
+        case .noAudio: return .noAudio
+        case .suspectedEncrypted: return .possiblyEncrypted
+        case .malformed: return .malformed
+        case .audio, .unverified: return nil
+        @unknown default: return .unverified
+        }
+    }
+}
+
 /// Read-only results. This cannot be converted into a storage-freeing plan.
 struct InterruptedCopyReview: Equatable, Sendable {
     static let limit = Archive.maximumPendingFiles
@@ -115,9 +169,15 @@ final class KeeperFreeing {
     nonisolated static func prepareBacklogPlan(archive: Archive, device: String, epoch: String,
                                                sessionLimit: UInt32, range: ClosedRange<UInt32>,
                                                completedSyncStatusCopies: [UInt32: Data]? = nil) throws -> KeeperBacklogPlan {
-        KeeperBacklogPlan(core: try archive.prepareBacklogFreeing(device: device, epoch: epoch,
-                                                                  sessionLimit: sessionLimit, range: range,
-                                                                  completedSyncStatusCopies: completedSyncStatusCopies))
+        let core = try archive.prepareBacklogFreeing(device: device, epoch: epoch,
+                                                     sessionLimit: sessionLimit, range: range,
+                                                     completedSyncStatusCopies: completedSyncStatusCopies)
+        // Run only on refusal, off the main thread, before returning the unchanged plan.
+        let issue = core.eligibleCount == 0
+            ? try? OldestPageIssue.inspect(archive: archive, device: device, epoch: epoch,
+                                           sessionLimit: sessionLimit, index: range.lowerBound)
+            : nil
+        return KeeperBacklogPlan(core: core, oldestIssue: issue)
     }
 
     static func authorizeBacklogAck(archive: Archive, status: StorageFreeingStatus,
@@ -134,6 +194,7 @@ final class KeeperFreeing {
 /// Non-SPI handle over `Archive.BacklogFreeingPlan` so `@_spi(KeeperStorageFreeing)` stays confined to `StorageFreeing.swift`.
 struct KeeperBacklogPlan: Sendable {
     fileprivate let core: Archive.BacklogFreeingPlan
+    let oldestIssue: OldestPageIssue?
     var eligibleUpTo: UInt32? { core.eligibleUpTo }
     var eligibleCount: Int { core.eligibleCount }
     var verifiedPendingCount: Int { core.verifiedPendingCount }

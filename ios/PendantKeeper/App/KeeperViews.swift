@@ -233,6 +233,7 @@ struct SyncTab: View {
                                 .foregroundStyle(.secondary)
                         }
                         if engine.autoFreeAfterSync, engine.phase == .idle, !engine.autoFreeWaitingForUnlock,
+                           engine.lastOldestPageStop == nil,
                            let notice = engine.storageNoticeForDisplay, !engine.syncStatusMessage.contains(notice) {
                             Text(notice).font(.footnote).foregroundStyle(.secondary)
                         }
@@ -425,6 +426,8 @@ private struct InterruptedCopiesView: View {
                     Text(engine.message)
                 } else if engine.phase == .receiving {
                     Text(engine.verificationDownloadMessage ?? "Keeper is downloading pages from the Pendant.")
+                } else if let stop = engine.lastOldestPageStop {
+                    OldestPageWarning(stop: stop)
                 } else if engine.lastAutoFreeKeptTail {
                     Label("The last storage check verified the files and left the newest 64 pages on the Pendant.", systemImage: "checkmark.circle")
                 } else if engine.lastUnresolvedCopyCheck != nil || engine.interruptedCopies?.requiresLocalRepair == true ||
@@ -438,7 +441,8 @@ private struct InterruptedCopiesView: View {
                 } else if let reason = engine.manualFreeBlock {
                     Text(reason)
                 }
-                if let notice = engine.storageNoticeForDisplay, engine.phase == .idle, !engine.autoFreeWaitingForUnlock {
+                if let notice = engine.storageNoticeForDisplay, engine.phase == .idle, !engine.autoFreeWaitingForUnlock,
+                   notice != engine.oldestPageNotice {
                     Text(notice).font(.callout)
                 }
             }
@@ -506,7 +510,9 @@ private struct SyncProgressRows: View {
         if engine.phase == .receiving || engine.phase == .stopping, let progress = engine.displayedProgress {
             ProgressRows(progress: progress, running: engine.phase == .receiving)
         }
-        if let step = engine.spaceStep {
+        if let stop = engine.lastOldestPageStop {
+            OldestPageWarning(stop: stop)
+        } else if let step = engine.spaceStep {
             PendantSpaceStage(step: step, verification: engine.verificationDownloadMessage, freeing: engine.backlogFreeingProgress)
         }
         if let last = engine.lastAutoFreeProgress {
